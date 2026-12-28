@@ -1,5 +1,6 @@
 import { CIRKITRA_PLANS, type CirkitraPlanId } from "./plans.ts";
 import { isAllowedEmailAddress } from "../../functions/email-domain-policy.mjs";
+import { isLocalPreviewRequest, localPreviewUserId } from "../security/local-preview.ts";
 
 export type AiUsageSnapshot = {
   planId: CirkitraPlanId;
@@ -57,16 +58,18 @@ function cookieValue(request: Request, name: string): string | null {
 export async function authenticateAiRequest(request: Request): Promise<string | null> {
   if (testAdapter) return testAdapter.authenticate(request);
   const sessionCookie = cookieValue(request, "__cirkitra_session");
-  if (!sessionCookie) return null;
-
-  try {
-    const { getFirebaseAdminAuth, isFirebaseAdminConfigured } = await import("../firebase/admin");
-    if (!isFirebaseAdminConfigured()) return null;
-    const session = await getFirebaseAdminAuth().verifySessionCookie(sessionCookie, true);
-    return session.email_verified === true && isAllowedEmailAddress(session.email) ? session.uid : null;
-  } catch {
-    return null;
+  if (sessionCookie) {
+    try {
+      const { getFirebaseAdminAuth, isFirebaseAdminConfigured } = await import("../firebase/admin");
+      if (isFirebaseAdminConfigured()) {
+        const session = await getFirebaseAdminAuth().verifySessionCookie(sessionCookie, true);
+        if (session.email_verified === true && isAllowedEmailAddress(session.email)) return session.uid;
+      }
+    } catch {
+      // An invalid session falls through to the local preview check below.
+    }
   }
+  return isLocalPreviewRequest(request) ? localPreviewUserId() : null;
 }
 
 function planDetails(planId: CirkitraPlanId) {

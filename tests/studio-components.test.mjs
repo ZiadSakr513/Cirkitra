@@ -65,11 +65,33 @@ test("Arduino Uno pin names and terminals stay readable beside its board artwork
   const labelRule = styles.match(/\.component-arduino-uno \.schematic-pin \{([^}]+)\}/)?.[1];
 
   assert.ok(labelRule, "Uno pin label rule should be present");
+  assert.match(labelRule, /--pin-dot: 11px/);
   assert.match(labelRule, /font-size: 10px/);
   assert.match(labelRule, /font-weight: 600/);
   assert.match(labelRule, /text-shadow:/);
   assert.match(styles, /\.component-arduino-uno \.schematic-pin i \{[^}]*width: 9px; height: 9px/);
   assert.match(styles, /\.component-arduino-uno \.schematic-pin\.connected i \{\s*width: 11px;\s*height: 11px/);
+});
+
+test("pin dots stay centered on their terminals so wires meet the visible dot", async () => {
+  const styles = (await readFile(symbolStylesUrl, "utf8")).replace(/\r\n/g, "\n");
+  const pinRule = styles.match(/\.schematic-pin \{([^}]+)\}/)?.[1];
+  const dotRule = styles.match(/\.schematic-pin i \{([^}]+)\}/)?.[1];
+
+  assert.ok(pinRule, "base pin rule should be present");
+  assert.ok(dotRule, "pin dot rule should be present");
+  assert.match(pinRule, /width: 0;/);
+  assert.match(pinRule, /height: 0;/);
+  assert.match(dotRule, /position: absolute;/);
+  assert.match(dotRule, /left: 0;/);
+  assert.match(dotRule, /top: 0;/);
+  assert.match(dotRule, /transform: translate\(-50%, -50%\)/);
+  assert.match(styles, /\.schematic-pin\.side-left span \{ left: var\(--pin-label-offset\); \}/);
+  assert.match(styles, /\.schematic-pin\.side-right span \{ right: var\(--pin-label-offset\); \}/);
+  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-left span \{ left: auto; right: var\(--pin-label-offset\); \}/);
+  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-right span \{ right: auto; left: var\(--pin-label-offset\); \}/);
+  assert.doesNotMatch(styles, /\.is-board-component \.schematic-pin\.side-right \{ transform: translate\(0, -50%\); \}/);
+  assert.doesNotMatch(styles, /\.schematic-pin\.side-right \{ flex-direction: row-reverse; transform: translate\(-100%, -50%\); \}/);
 });
 
 test("all registered boards render readable pin names over their board artwork", async () => {

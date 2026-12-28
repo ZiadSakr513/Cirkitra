@@ -6,6 +6,7 @@ import { getFirebaseAdminAuth, isFirebaseAdminConfigured } from "../firebase/adm
 import { FIREBASE_SESSION_COOKIE } from "../firebase/session";
 import { isAllowedEmailAddress } from "../../functions/email-domain-policy.mjs";
 import { isSupabaseAdminConfigured } from "./admin";
+import { isLocalPreviewRequest } from "../security/local-preview";
 
 function isProtectedPath(pathname: string) {
   return pathname === "/studio"
@@ -23,6 +24,8 @@ function isApiPath(pathname: string) {
 export async function updateSession(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
   const isProtected = isProtectedPath(pathname);
+  // Development-only loopback shortcut for inspecting the studio without a sign-in.
+  if (isLocalPreviewRequest(request)) return NextResponse.next({ request });
   const configured = Boolean(
     getFirebasePublicConfig()
     && isFirebaseAdminConfigured()

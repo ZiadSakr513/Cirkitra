@@ -214,13 +214,15 @@
 .symbol-caption small { display: block; margin-top: 2px; color: #708390; font: 7px var(--font-mono); letter-spacing: .08em; }
 .component-arduino-uno .symbol-caption { top: -35px; }
 
-/* Pin labels sit inside each physical outline; terminal dots sit on its edge. */
+/* Each pin button is a zero-size anchor at the electrical terminal; its dot is
+   centered on that terminal so routed wires and junction dots meet the dot. */
 .schematic-pin {
+  --pin-dot: 9px;
+  --pin-label-offset: calc(var(--pin-dot) / 2 + 4px);
   position: absolute;
   z-index: 15;
-  display: flex;
-  align-items: center;
-  gap: 4px;
+  width: 0;
+  height: 0;
   min-width: 0;
   min-height: 0;
   padding: 0;
@@ -231,15 +233,34 @@
   white-space: nowrap;
 }
 .schematic-pin i {
+  position: absolute;
+  top: 0;
+  left: 0;
   display: block;
-  flex: none;
   width: 7px;
   height: 7px;
   border: 1px solid #a6b3ba;
   border-radius: 50%;
   background: #0a1118;
+  transform: translate(-50%, -50%);
 }
-.schematic-pin span { opacity: .86; }
+.schematic-pin span {
+  position: absolute;
+  top: 0;
+  opacity: .86;
+  transform: translateY(-50%);
+}
+.schematic-pin.side-left span { left: var(--pin-label-offset); }
+.schematic-pin.side-right span { right: var(--pin-label-offset); }
+.schematic-pin.side-top span,
+.schematic-pin.side-bottom span {
+  left: 0;
+  font-size: 6px;
+  writing-mode: vertical-rl;
+  transform: translateX(-50%);
+}
+.schematic-pin.side-top span { top: var(--pin-label-offset); }
+.schematic-pin.side-bottom span { top: auto; bottom: var(--pin-label-offset); }
 .schematic-pin:hover { z-index: 22; color: #ffd88f; }
 .schematic-pin:hover i,
 .schematic-pin.active i { border-color: #ffb547; background: #ffb547; box-shadow: 0 0 7px #ffb547; }
@@ -254,16 +275,10 @@
 }
 .schematic-pin.wire-highlighted { z-index: 24; color: #fff; text-shadow: 0 0 8px var(--pin-wire-color, #42d7bd); }
 .schematic-pin.wire-highlighted i {
-  transform: scale(1.25);
+  transform: translate(-50%, -50%) scale(1.25);
   box-shadow: 0 0 0 2px #071018, 0 0 15px var(--pin-wire-color, #42d7bd);
 }
-.schematic-pin.side-left { transform: translate(0, -50%); }
-.schematic-pin.side-right { flex-direction: row-reverse; transform: translate(-100%, -50%); }
-.schematic-pin.side-top { flex-direction: column; transform: translate(-50%, 0); }
-.schematic-pin.side-bottom { flex-direction: column-reverse; transform: translate(-50%, -100%); }
-.schematic-pin.side-top span,
-.schematic-pin.side-bottom span { font-size: 6px; writing-mode: vertical-rl; }
-.component-arduino-uno .schematic-pin { gap: 4px; color: #f1fffc; font-size: 10px; font-weight: 600; line-height: 1; text-shadow: 0 1px 2px #071015, 0 0 4px #071015; }
+.component-arduino-uno .schematic-pin { --pin-dot: 11px; color: #f1fffc; font-size: 10px; font-weight: 600; line-height: 1; text-shadow: 0 1px 2px #071015, 0 0 4px #071015; }
 .component-arduino-uno .schematic-pin span { opacity: 1; }
 .component-arduino-uno .schematic-pin i { width: 9px; height: 9px; border: 2px solid #e4f1ee; background: #10191e; }
 .component-arduino-mega-2560 .schematic-pin,
@@ -578,11 +593,9 @@
 .schematic-pin-layer .schematic-pin { pointer-events:auto; }
 .schematic-pin-group.has-hardware-artwork .schematic-pin { z-index:9; }
 .schematic-pin-group.has-hardware-artwork .schematic-pin.side-bottom span { font-size:6.5px; }
-.component-breadboard-half .schematic-pin.side-left { flex-direction: row-reverse; }
-.component-breadboard-half .schematic-pin.side-right { flex-direction: row; transform: translate(0, -50%); }
-.component-freenove-esp32s3-wroom .schematic-pin.side-left { flex-direction: row-reverse; }
-.schematic-pin-group.is-board-component .schematic-pin.side-left { flex-direction: row-reverse; transform: translate(-100%, -50%); }
-.schematic-pin-group.is-board-component .schematic-pin.side-right { transform: translate(0, -50%); }
+/* Board pin labels sit outside the board outline, opposite the part interior. */
+.schematic-pin-group.is-board-component .schematic-pin.side-left span { left: auto; right: var(--pin-label-offset); }
+.schematic-pin-group.is-board-component .schematic-pin.side-right span { right: auto; left: var(--pin-label-offset); }
 .part-glyph.has-hardware-artwork { padding:2px; }
 .part-glyph.has-hardware-artwork svg { position:relative; display:block; width:100%; height:100%; overflow:visible; }
 @media (prefers-reduced-motion: reduce) { .hardware-part-artwork--running .hardware-artwork__rotor { animation:none !important; } }

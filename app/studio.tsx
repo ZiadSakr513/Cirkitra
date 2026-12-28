@@ -870,7 +870,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
+      const target = event.target instanceof Element ? event.target : null;
       const editing = Boolean(target?.closest("input, textarea, [contenteditable='true']"));
       const interactive = Boolean(target?.closest("input, textarea, button, select, [role='separator'], [contenteditable='true']"));
       if (!interactive && event.code === "Space") {

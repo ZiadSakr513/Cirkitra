@@ -30,6 +30,13 @@ GEMINI_API_KEY=your_replacement_key
 
 Never commit `.env.local`; environment files are ignored by Git.
 
+### Local preview without sign-in
+
+For local development only, set `CIRKITRA_LOCAL_PREVIEW=true` in `.env.local` (and a
+real `CIRKITRA_OWNER_UID` to read that account's projects). Requests from
+`localhost` / `127.0.0.1` then reach `/projects` and `/studio` without a Firebase
+session. The shortcut is ignored in production builds and for non-loopback hosts.
+
 ## Validation
 
 ```bash

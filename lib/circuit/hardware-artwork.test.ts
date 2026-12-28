@@ -166,10 +166,8 @@ test("the same dedicated artwork is wired into the schematic and component-libra
   assert.match(studio, /<div className="schematic-pin-layer"/);
   assert.match(styles, /\.hardware-part-artwork \{/);
   assert.match(styles, /\.hardware-board-artwork \{/);
-  assert.match(styles, /\.component-breadboard-half \.schematic-pin\.side-left \{ flex-direction: row-reverse; \}/);
-  assert.match(styles, /\.component-breadboard-half \.schematic-pin\.side-right \{ flex-direction: row; transform: translate\(0, -50%\); \}/);
-  assert.match(styles, /\.component-freenove-esp32s3-wroom \.schematic-pin\.side-left \{ flex-direction: row-reverse; \}/);
-  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-left \{ flex-direction: row-reverse; transform: translate\(-100%, -50%\); \}/);
+  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-left span \{ left: auto; right: var\(--pin-label-offset\); \}/);
+  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-right span \{ right: auto; left: var\(--pin-label-offset\); \}/);
   assert.match(styles, /\.schematic-pin-layer \{ position:absolute; z-index:8;/);
   assert.doesNotMatch(styles, /pin-label-spread|pin-label-hover|pin-leader/);
   assert.match(styles, /schematic-pin-group\.has-hardware-artwork \.schematic-pin\.side-bottom span \{ font-size:6\.5px/);
