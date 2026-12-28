@@ -512,6 +512,8 @@ select:focus-visible {
   will-change: transform;
   backface-visibility: hidden;
 }
+/* Pointer panning moves the grid directly on every animation frame. */
+.canvas-viewport.is-panning .schematic-grid { transition: none; }
 
 .canvas-origin { position: absolute; top: 4px; left: 6px; color: #33404d; font: 8px var(--font-mono); }
 

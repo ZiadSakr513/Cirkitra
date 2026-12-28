@@ -6,6 +6,21 @@ import { DeviceWiring } from "./device-wiring.ts";
 import { ArduinoSimulator } from "./engine.ts";
 import type { ArduinoSimulatorOptions, SimulatorDiagnostic, SimulatorListener, SimulatorSnapshot } from "./types.ts";
 
+/** Structural comparison for the frozen, JSON-like snapshot tree. */
+function sameSnapshotValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    return a.every((value, index) => sameSnapshotValue(value, b[index]));
+  }
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRecord);
+  if (aKeys.length !== Object.keys(bRecord).length) return false;
+  return aKeys.every((key) => Object.hasOwn(bRecord, key) && sameSnapshotValue(aRecord[key], bRecord[key]));
+}
+
 /** Runs each placed controller on its own interpreter while sharing circuit wiring. */
 export class MultiBoardSimulator {
   private project?: CircuitProject;
@@ -115,8 +130,9 @@ export class MultiBoardSimulator {
 
   applyCircuitState(_input: { digital?: Readonly<Record<number, 0 | 1>>; analog?: Readonly<Record<number, number>>; components?: Readonly<Record<string, import("./types.ts").SimulatedComponentState>> }): SimulatorSnapshot {
     void _input;
+    // Each runtime commits and publishes through its listener only when its
+    // state actually changed, so an unchanged circuit stays silent.
     this.reconcileNetwork();
-    this.publish();
     return this.snapshot;
   }
 
@@ -300,7 +316,11 @@ export class MultiBoardSimulator {
   }
 
   private publish() {
-    this.snapshot = this.composeSnapshot();
+    const next = this.composeSnapshot();
+    // Runtimes notify on every commit, including no-op network pin refreshes.
+    // Skip listener work (React state updates) when the composed state is identical.
+    if (sameSnapshotValue(next, this.snapshot)) return;
+    this.snapshot = next;
     for (const listener of this.listeners) listener(this.snapshot);
   }
 }

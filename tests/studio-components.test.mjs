@@ -310,3 +310,22 @@ test("mobile users can open both workspace side panels", async () => {
   assert.doesNotMatch(styles, /\.zoom-controls button:first-child[\s\S]*?display: none/);
   assert.doesNotMatch(styles, /\.zoom-controls button:nth-child\(3\)[\s\S]*?display: none/);
 });
+
+test("canvas panning updates the grid directly without re-rendering the studio each frame", async () => {
+  const [studio, styles] = await Promise.all([
+    readFile(studioUrl, "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+  ]);
+  const panMove = studio.match(/const moveCanvasPan = [\s\S]*?\n  const endCanvasPan =/)?.[0];
+  assert.ok(panMove, "moveCanvasPan should be present");
+  assert.doesNotMatch(panMove, /setPan\(/, "pointer moves must not set React pan state");
+  assert.match(panMove, /livePanRef\.current = nextPan/);
+  assert.match(panMove, /requestAnimationFrame\(/);
+  assert.match(studio, /grid\.style\.transform = `translate\(\$\{nextPan\.x\}px, \$\{nextPan\.y\}px\) scale\(\$\{nextZoom\}\)`/);
+  assert.match(styles, /\.canvas-viewport\.is-panning \.schematic-grid \{ transition: none; \}/);
+});
+
+test("the idle simulation loop does not solve or publish circuit state every frame", async () => {
+  const studio = await readFile(studioUrl, "utf8");
+  assert.match(studio, /if \(simulator\.getSnapshot\(\)\.status === "running"\) \{/);
+});

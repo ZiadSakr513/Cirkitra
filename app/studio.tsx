@@ -442,6 +442,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const [wireRoutingError, setWireRoutingError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  const panReadoutRef = useRef<HTMLDivElement>(null);
+  const panFrameRef = useRef<number | null>(null);
+  const livePanRef = useRef<{ x: number; y: number } | null>(null);
   const ultrasonicEchoPinsRef = useRef<Set<string>>(new Set());
   const [simulator] = useState(() => new MultiBoardSimulator(initialProject.code));
   const [snapshot, setSnapshot] = useState<SimulatorSnapshot>(() => simulator.getSnapshot());
@@ -449,6 +453,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   useEffect(() => {
     projectRef.current = project;
   }, [project]);
+
+  useEffect(() => () => {
+    if (panFrameRef.current !== null) cancelAnimationFrame(panFrameRef.current);
+  }, []);
 
   useEffect(() => {
     const previous = lastObservedProjectRef.current;
@@ -747,20 +755,25 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     const tick = (now: number) => {
       const delta = Math.max(0, Math.min(MAX_DELTA, now - last));
       last = now;
-      accumulator += delta;
-      
-      // Limit simulation updates to reduce CPU usage with complex circuits
-      if (accumulator >= SIMULATION_STEP) {
-        const solved = solveCircuit(circuitProject, simulator.getSnapshot());
-        simulator.applyCircuitState({ 
-          digital: solved.digitalInputs, 
-          analog: solved.analogInputs, 
-          components: solved.componentStates 
-        });
-        simulator.advance(accumulator);
+
+      // Idle and paused simulations do not need per-frame solving or state
+      // commits; only a running simulation advances.
+      if (simulator.getSnapshot().status === "running") {
+        accumulator += delta;
+        if (accumulator >= SIMULATION_STEP) {
+          const solved = solveCircuit(circuitProject, simulator.getSnapshot());
+          simulator.applyCircuitState({
+            digital: solved.digitalInputs,
+            analog: solved.analogInputs,
+            components: solved.componentStates
+          });
+          simulator.advance(accumulator);
+          accumulator = 0;
+        }
+      } else {
         accumulator = 0;
       }
-      
+
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
@@ -1129,6 +1142,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       return;
     }
     setSelectedIds([]);
+    if (panFrameRef.current !== null) {
+      cancelAnimationFrame(panFrameRef.current);
+      panFrameRef.current = null;
+    }
+    livePanRef.current = null;
     setPanDrag({
       pointerId: event.pointerId,
       clientX: event.clientX,
@@ -1137,6 +1155,20 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       panY: pan.y,
     });
     event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  /** Apply one live pan frame straight to the DOM so pointer moves never re-render the studio. */
+  const previewPan = (nextPan: { x: number; y: number }, nextZoom: number) => {
+    const grid = gridRef.current;
+    if (grid) grid.style.transform = `translate(${nextPan.x}px, ${nextPan.y}px) scale(${nextZoom})`;
+    const viewport = viewportRef.current;
+    if (viewport) {
+      viewport.style.setProperty("--grid-pan-x", `${nextPan.x}px`);
+      viewport.style.setProperty("--grid-pan-y", `${nextPan.y}px`);
+    }
+    if (panReadoutRef.current) {
+      panReadoutRef.current.textContent = `X ${Math.round(-nextPan.x / nextZoom)}   Y ${Math.round(-nextPan.y / nextZoom)}`;
+    }
   };
 
   const moveCanvasPan = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -1168,10 +1200,17 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       return;
     }
     if (!panDrag || event.pointerId !== panDrag.pointerId) return;
-    setPan({
+    const nextPan = {
       x: panDrag.panX + event.clientX - panDrag.clientX,
       y: panDrag.panY + event.clientY - panDrag.clientY,
-    });
+    };
+    livePanRef.current = nextPan;
+    if (panFrameRef.current === null) {
+      panFrameRef.current = requestAnimationFrame(() => {
+        panFrameRef.current = null;
+        if (livePanRef.current) previewPan(livePanRef.current, zoom);
+      });
+    }
   };
 
   const endCanvasPan = (event: ReactPointerEvent<HTMLDivElement>) => {
@@ -1186,6 +1225,14 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+    if (panFrameRef.current !== null) {
+      cancelAnimationFrame(panFrameRef.current);
+      panFrameRef.current = null;
+    }
+    const finalPan = livePanRef.current ?? { x: panDrag.panX, y: panDrag.panY };
+    livePanRef.current = null;
+    previewPan(finalPan, zoom);
+    setPan(finalPan);
     setPanDrag(null);
   };
 
@@ -1623,7 +1670,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             onPointerCancel={endCanvasPan}
             onWheel={handleCanvasWheel}
           >
-            <div className={`schematic-grid ${tracedWire ? "tracing-wire" : ""}`} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
+            <div ref={gridRef} className={`schematic-grid ${tracedWire ? "tracing-wire" : ""}`} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
               {project.connections.map((connection, wireIndex) => {
                 const fromComponent = componentById.get(connection.from.componentId);
                 const toComponent = componentById.get(connection.to.componentId);
@@ -1780,7 +1827,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
               <span className={pendingPin ? "active" : ""}>{pendingPin ? `Wiring from ${pendingPin.pin} — choose a destination pin` : "Click a wire to trace · Connections lists every endpoint"}</span>
               <span>{selectedIds.length > 1 ? `${selectedIds.length} parts selected · Delete removes all` : "Drag empty space to select · Space or middle-drag to pan"}</span>
             </div>
-            <div className="pan-readout" aria-hidden="true">X {Math.round(-pan.x / zoom)} &nbsp; Y {Math.round(-pan.y / zoom)}</div>
+            <div ref={panReadoutRef} className="pan-readout" aria-hidden="true">X {Math.round(-pan.x / zoom)} &nbsp; Y {Math.round(-pan.y / zoom)}</div>
           </div>
         </section>
 

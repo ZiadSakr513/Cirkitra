@@ -45,6 +45,23 @@ test("mixed-board circuit solving keeps identically named GPIOs isolated by boar
   assert.equal(solveCircuit(project, reversed).componentStates.led.powered, false);
 });
 
+test("unchanged circuit refreshes do not emit redundant snapshots", () => {
+  const project = mixedBoardProject();
+  project.code = "void setup(){pinMode(13,OUTPUT);} void loop(){digitalWrite(13,HIGH);}";
+  const simulator = new MultiBoardSimulator();
+  simulator.attachProject(project);
+  let notifications = 0;
+  const unsubscribe = simulator.subscribe(() => { notifications += 1; });
+  const solved = solveCircuit(project, simulator.getSnapshot());
+  for (let index = 0; index < 5; index += 1) {
+    simulator.applyCircuitState({ digital: solved.digitalInputs, analog: solved.analogInputs, components: solved.componentStates });
+  }
+  assert.equal(notifications, 0, "identical circuit refreshes should not publish new snapshots");
+  simulator.run();
+  assert.ok(notifications >= 1, "explicit run publishes");
+  unsubscribe();
+});
+
 test("board sketches persist independently while legacy `code` follows the selected board", () => {
   const project = mixedBoardProject();
   const mega = updateActiveBoardProgram(project, "void setup(){pinMode(13,OUTPUT);} void loop(){digitalWrite(13,HIGH);}");
