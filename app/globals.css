@@ -522,7 +522,10 @@ select:focus-visible {
   z-index: 1;
   inset: 0;
   pointer-events: none;
+  transition: opacity .12s ease;
 }
+/* Tracing one wire fades the rest of the harness so repeated colors stay readable. */
+.schematic-grid.tracing-wire .wire-route:not(.highlighted) { opacity: .28; }
 
 .wire-segment {
   position: absolute;
@@ -535,24 +538,23 @@ select:focus-visible {
   pointer-events: auto;
 }
 
+/* Solid color with a crisp dark casing keeps each wire readable next to its neighbours. */
 .wire-segment::before {
   position: absolute;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--wire-color, #42d7bd) 55%, white);
-  box-shadow:
-    0 0 0 1px #02070be6,
-    0 0 7px color-mix(in srgb, var(--wire-color, #42d7bd) 45%, white);
+  background: color-mix(in srgb, var(--wire-color, #42d7bd) 88%, white);
+  box-shadow: 0 0 0 1.5px #03080d;
   content: "";
 }
 
-.wire-segment.horizontal::before { inset: 3px 0; }
-.wire-segment.vertical::before { inset: 0 3px; }
+.wire-segment.horizontal::before { inset: 2.5px 0; }
+.wire-segment.vertical::before { inset: 0 2.5px; }
 .wire-segment:hover::before,
 .wire-segment:focus-visible::before {
-  background: color-mix(in srgb, var(--wire-color, #42d7bd) 55%, white);
+  background: color-mix(in srgb, var(--wire-color, #42d7bd) 78%, white);
   box-shadow:
-    0 0 0 1px #05090d,
-    0 0 10px color-mix(in srgb, var(--wire-color, #42d7bd) 70%, transparent);
+    0 0 0 1.5px #03080d,
+    0 0 10px color-mix(in srgb, var(--wire-color, #42d7bd) 75%, transparent);
 }
 .wire-segment.horizontal:hover::before,
 .wire-segment.horizontal:focus-visible::before { inset: 2px 0; }
@@ -560,10 +562,10 @@ select:focus-visible {
 .wire-segment.vertical:focus-visible::before { inset: 0 2px; }
 
 .wire-route.highlighted .wire-segment::before {
-  background: color-mix(in srgb, var(--wire-color, #42d7bd) 78%, white);
+  background: color-mix(in srgb, var(--wire-color, #42d7bd) 80%, white);
   box-shadow:
-    0 0 0 1px #05090d,
-    0 0 12px color-mix(in srgb, var(--wire-color, #42d7bd) 88%, transparent);
+    0 0 0 1.5px #03080d,
+    0 0 12px color-mix(in srgb, var(--wire-color, #42d7bd) 90%, transparent);
 }
 .wire-route.highlighted .wire-segment.horizontal::before { inset: 2px 0; }
 .wire-route.highlighted .wire-segment.vertical::before { inset: 0 2px; }
@@ -577,7 +579,6 @@ select:focus-visible {
   border-bottom: 0;
   border-radius: 10px 10px 0 0;
   background: #09131d;
-  box-shadow: 0 -2px 5px color-mix(in srgb, var(--wire-color, #42d7bd) 35%, transparent);
   pointer-events: none;
   transform: translate(-50%, -70%);
 }

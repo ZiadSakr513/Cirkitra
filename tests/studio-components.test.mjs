@@ -88,10 +88,20 @@ test("pin dots stay centered on their terminals so wires meet the visible dot", 
   assert.match(dotRule, /transform: translate\(-50%, -50%\)/);
   assert.match(styles, /\.schematic-pin\.side-left span \{ left: var\(--pin-label-offset\); \}/);
   assert.match(styles, /\.schematic-pin\.side-right span \{ right: var\(--pin-label-offset\); \}/);
-  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-left span \{ left: auto; right: var\(--pin-label-offset\); \}/);
-  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-right span \{ right: auto; left: var\(--pin-label-offset\); \}/);
+  assert.doesNotMatch(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-(left|right) span \{/, "board labels stay inside the outline so wires never cross them");
   assert.doesNotMatch(styles, /\.is-board-component \.schematic-pin\.side-right \{ transform: translate\(0, -50%\); \}/);
   assert.doesNotMatch(styles, /\.schematic-pin\.side-right \{ flex-direction: row-reverse; transform: translate\(-100%, -50%\); \}/);
+});
+
+test("wires use saturated colors with a crisp dark casing and no idle glow", async () => {
+  const styles = (await readFile(globalStylesUrl, "utf8")).replace(/\r\n/g, "\n");
+  const segmentRule = styles.match(/\.wire-segment::before \{([^}]+)\}/)?.[1];
+  assert.ok(segmentRule, "wire segment style should be present");
+  assert.match(segmentRule, /color-mix\(in srgb, var\(--wire-color, #42d7bd\) 88%, white\)/);
+  assert.match(segmentRule, /box-shadow: 0 0 0 1\.5px #03080d;/);
+  assert.doesNotMatch(segmentRule, /0 0 7px|0 0 10px/, "idle wires should not bleed a glow into their neighbors");
+  assert.match(styles, /\.wire-segment\.horizontal::before \{ inset: 2\.5px 0; \}/);
+  assert.match(styles, /\.wire-segment\.vertical::before \{ inset: 0 2\.5px; \}/);
 });
 
 test("all registered boards render readable pin names over their board artwork", async () => {

@@ -166,8 +166,7 @@ test("the same dedicated artwork is wired into the schematic and component-libra
   assert.match(studio, /<div className="schematic-pin-layer"/);
   assert.match(styles, /\.hardware-part-artwork \{/);
   assert.match(styles, /\.hardware-board-artwork \{/);
-  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-left span \{ left: auto; right: var\(--pin-label-offset\); \}/);
-  assert.match(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-right span \{ right: auto; left: var\(--pin-label-offset\); \}/);
+  assert.doesNotMatch(styles, /\.schematic-pin-group\.is-board-component \.schematic-pin\.side-(left|right) span \{/);
   assert.match(styles, /\.schematic-pin-layer \{ position:absolute; z-index:8;/);
   assert.doesNotMatch(styles, /pin-label-spread|pin-label-hover|pin-leader/);
   assert.match(styles, /schematic-pin-group\.has-hardware-artwork \.schematic-pin\.side-bottom span \{ font-size:6\.5px/);

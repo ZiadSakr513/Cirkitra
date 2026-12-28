@@ -87,6 +87,9 @@ const DEFAULT_COMPONENT_SIZE: Readonly<ComponentSize> = {
   height: 80,
 };
 
+/** Minimum center-to-center spacing between parallel routed wires. */
+const WIRE_LANE_SPACING = 16;
+
 /**
  * Physical-symbol footprints used by the Proteus-like schematic renderer.
  * These are deliberately roomier than the previous card UI so dense pin
@@ -289,7 +292,7 @@ function candidateMiddleRoutes(
   const maxBottom = Math.max(start.y, end.y, ...obstacles.map((bounds) => bounds.bottom)) + clearance;
   const xBases = [start.x, end.x, (start.x + end.x) / 2, minLeft, maxRight, ...obstacles.flatMap((bounds) => [bounds.left, bounds.right])];
   const yBases = [start.y, end.y, (start.y + end.y) / 2, minTop, maxBottom, ...obstacles.flatMap((bounds) => [bounds.top, bounds.bottom])];
-  const laneOffsets = [0, -12, 12, -24, 24, -36, 36, -48, 48];
+  const laneOffsets = [0, -1, 1, -2, 2, -3, 3, -4, 4].map((step) => step * WIRE_LANE_SPACING);
   const xChannels = [...new Set(xBases.flatMap((value) => laneOffsets.map((offset) => value + offset)))];
   const yChannels = [...new Set(yBases.flatMap((value) => laneOffsets.map((offset) => value + offset)))];
   const candidates: Point[][] = [
@@ -318,11 +321,11 @@ function routeScore(candidate: readonly WireSegment[], occupied: readonly WireSe
         const overlap = horizontal
           ? rangesOverlap(segment.from.x, segment.to.x, other.from.x, other.to.x)
           : rangesOverlap(segment.from.y, segment.to.y, other.from.y, other.to.y);
-        if (overlap && distance < 12) crowding += (12 - distance) * segmentLength(segment);
+        if (overlap && distance < WIRE_LANE_SPACING) crowding += (WIRE_LANE_SPACING - distance) * segmentLength(segment);
       }
     }
   }
-  return overlaps * 1_000_000 + crowding * 20 + crossings * 40 + candidate.length * 24 + length;
+  return overlaps * 1_000_000 + crowding * 30 + crossings * 50 + candidate.length * 24 + length;
 }
 
 /** Visibility-grid A*: turns can be made around every obstacle, not just twice.
@@ -337,9 +340,9 @@ function channelRoute(start: Point, end: Point, obstacles: readonly Bounds[], oc
   }
   for (const segment of occupied) {
     if (segment.from.y === segment.to.y) {
-      ys.add(segment.from.y - 12); ys.add(segment.from.y + 12);
+      ys.add(segment.from.y - WIRE_LANE_SPACING); ys.add(segment.from.y + WIRE_LANE_SPACING);
     } else {
-      xs.add(segment.from.x - 12); xs.add(segment.from.x + 12);
+      xs.add(segment.from.x - WIRE_LANE_SPACING); xs.add(segment.from.x + WIRE_LANE_SPACING);
     }
   }
   xs.add(Math.min(...xs) - 24); xs.add(Math.max(...xs) + 24);

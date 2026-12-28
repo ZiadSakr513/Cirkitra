@@ -593,9 +593,8 @@
 .schematic-pin-layer .schematic-pin { pointer-events:auto; }
 .schematic-pin-group.has-hardware-artwork .schematic-pin { z-index:9; }
 .schematic-pin-group.has-hardware-artwork .schematic-pin.side-bottom span { font-size:6.5px; }
-/* Board pin labels sit outside the board outline, opposite the part interior. */
-.schematic-pin-group.is-board-component .schematic-pin.side-left span { left: auto; right: var(--pin-label-offset); }
-.schematic-pin-group.is-board-component .schematic-pin.side-right span { right: auto; left: var(--pin-label-offset); }
+/* Pin labels sit inside the part outline on every side, so wires leave the
+   terminal outward into empty canvas instead of crossing their own names. */
 .part-glyph.has-hardware-artwork { padding:2px; }
 .part-glyph.has-hardware-artwork svg { position:relative; display:block; width:100%; height:100%; overflow:visible; }
 @media (prefers-reduced-motion: reduce) { .hardware-part-artwork--running .hardware-artwork__rotor { animation:none !important; } }
