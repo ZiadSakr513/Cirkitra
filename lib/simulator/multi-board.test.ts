@@ -62,6 +62,47 @@ test("unchanged circuit refreshes do not emit redundant snapshots", () => {
   unsubscribe();
 });
 
+test("updateLiveProject feeds live potentiometer values without resetting the running sketch", () => {
+  const project: CircuitProject = {
+    ...createDefaultBlinkProject(),
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Uno", x: 0, y: 0 },
+      { id: "pot", type: "potentiometer", label: "Pot", x: 200, y: 0, properties: { value: 20 } },
+      { id: "servo", type: "servo", label: "Servo", x: 400, y: 0 },
+    ],
+    connections: [
+      { id: "w1", from: { componentId: "pot", pin: "VCC" }, to: { componentId: "uno", pin: "5V" } },
+      { id: "w2", from: { componentId: "pot", pin: "GND" }, to: { componentId: "uno", pin: "GND" } },
+      { id: "w3", from: { componentId: "pot", pin: "SIG" }, to: { componentId: "uno", pin: "A0" } },
+      { id: "w4", from: { componentId: "servo", pin: "VCC" }, to: { componentId: "uno", pin: "5V" } },
+      { id: "w5", from: { componentId: "servo", pin: "GND" }, to: { componentId: "uno", pin: "GND2" } },
+      { id: "w6", from: { componentId: "servo", pin: "SIG" }, to: { componentId: "uno", pin: "D9" } },
+    ],
+    code: "#include <Servo.h>\nServo s;\nvoid setup(){ s.attach(9); }\nvoid loop(){ int a = map(analogRead(A0), 0, 1023, 0, 180); s.write(a); delay(5); }",
+  };
+  const simulator = new MultiBoardSimulator();
+  simulator.attachProject(project);
+  simulator.run();
+  for (let step = 0; step < 30; step += 1) simulator.advance(20);
+  const before = simulator.getSnapshot();
+  const angleBefore = before.servos[0]?.angle ?? -1;
+  assert.ok(Math.abs(angleBefore - 36) <= 4, `expected ~36° at 20%, got ${angleBefore}`);
+
+  const live: CircuitProject = {
+    ...project,
+    components: project.components.map((component) => component.id === "pot"
+      ? { ...component, properties: { ...component.properties, value: 80 } }
+      : component),
+  };
+  simulator.updateLiveProject(live);
+  assert.equal(simulator.getSnapshot().timeMs, before.timeMs, "live update must not reset or advance the clock");
+  for (let step = 0; step < 30; step += 1) simulator.advance(20);
+  const after = simulator.getSnapshot();
+  const angleAfter = after.servos[0]?.angle ?? -1;
+  assert.ok(Math.abs(angleAfter - 144) <= 4, `expected ~144° at 80%, got ${angleAfter}`);
+  assert.ok(after.timeMs > before.timeMs, "the running sketch keeps advancing without a reset");
+});
+
 test("board sketches persist independently while legacy `code` follows the selected board", () => {
   const project = mixedBoardProject();
   const mega = updateActiveBoardProgram(project, "void setup(){pinMode(13,OUTPUT);} void loop(){digitalWrite(13,HIGH);}");

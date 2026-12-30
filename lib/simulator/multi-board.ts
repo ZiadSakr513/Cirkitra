@@ -66,6 +66,17 @@ export class MultiBoardSimulator {
     this.publish();
   }
 
+  /**
+   * Update the project view used by network solving for live inputs (e.g. a
+   * potentiometer being dragged) without reconfiguring device runtimes,
+   * resetting sketch state, or publishing a separate snapshot per change.
+   * The next advance()/reconcileNetwork() tick picks up the new values.
+   */
+  updateLiveProject(project: CircuitProject) {
+    this.project = project;
+    this.runtimes.forEach((runtime) => runtime.updateLiveProject(project));
+  }
+
   selectBoard(boardComponentId: string): SimulatorSnapshot {
     if (!this.runtimes.has(boardComponentId)) throw new Error(`Board ${boardComponentId} is not present in the attached project.`);
     this.activeBoardId = boardComponentId;

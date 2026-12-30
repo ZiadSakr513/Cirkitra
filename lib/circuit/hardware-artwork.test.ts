@@ -219,8 +219,8 @@ test("2D servo artwork displays smoothed sketch commands without a scene runtime
 
   assert.match(studio, /snapshot\.servos\.find\(\(servo\) => servo\.attached && resolveComponentBoardPinEndpoints/,
     "2D servo targets are matched to the attached sketch command");
-  assert.match(studio, /const servoCommandActive = Boolean\(servoState && electricalState\?\.powered\)/,
-    "only a powered servo signal drives the schematic animation");
+  assert.match(studio, /const servoCommandActive = Boolean\(servoState && electricalState\?\.powered !== false\)/,
+    "an attached wired servo drives the schematic animation; only an explicit powered:false (or absent servo state) disables it, since plain servo components have no solver componentStates entry");
   assert.match(studio, /resolveComponentBoardPinEndpoints\(project, component\.id, "SIG"\)/);
   assert.match(studio, /resolveBoardPin\(pin\.boardId, pin\.pin\) === servo\.pin/,
     "servo targets must match the wired board pin");

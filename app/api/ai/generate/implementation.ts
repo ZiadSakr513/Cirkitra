@@ -27,6 +27,8 @@ import { AI_CHAT_REQUESTS_PER_MINUTE, reserveAiChatRequest } from "../../../../l
 import { AI_GENERATION_REQUESTS_PER_MINUTE, reserveAiGenerationAttempt } from "../../../../lib/billing/ai-generation-rate-limit.ts";
 import { readBoundedJson } from "../../../../lib/http/bounded-json.ts";
 import { CIRKITRA_PLANS, formatMonthlyPrice } from "../../../../lib/billing/plans.ts";
+import { decideRoboticsGeneration, generateRoboticsProject, logRoboticsStageFailure } from "../../../../lib/robotics/generation.ts";
+import { safeParseRoboticsProject, type RoboticsProject } from "../../../../lib/robotics/schema.ts";
 
 type GenerationContext = { target: GenerationTarget; prompt: string; components: ReturnType<typeof selectGenerationComponents>; multipleBoards: boolean; projectId: string };
 const WIRING_GUIDANCE: Record<string, string> = {
@@ -1940,7 +1942,7 @@ type RawGenerationAttemptResult =
   | { kind: "truncated" }
   | { kind: "terminal"; response: Response };
 
-type GenerationProgressStage = "planning" | "classifying" | "generating" | "assembling" | "validating" | "repairing" | "retry-wait";
+type GenerationProgressStage = "planning" | "classifying" | "generating" | "assembling" | "validating" | "repairing" | "retry-wait" | "robot-model";
 type GenerationProgress = (stage: GenerationProgressStage, detail?: string, progress?: { completed: number; total: number }) => void;
 
 function jsonResponse(body: unknown, status = 200, responseHeaders?: HeadersInit) {
@@ -5410,7 +5412,19 @@ async function processGenerationRequest(request: Request, onProgress?: Generatio
     if (generationTestLimits?.classificationOnly) return jsonResponse({ kind: "intent-test-result", intent: mode, model });
 
     const projectId = projectIdentity(submittedProject) ?? createProjectIdentity();
-    const currentProject = mode === "edit" ? submittedProject : undefined;
+    const previousProjectForRobotics = mode === "edit" && isRecord(submittedProject)
+      ? submittedProject as unknown as SharedCircuitProject
+      : undefined;
+    const parsedPreviousRobotics = previousProjectForRobotics?.robotics
+      ? safeParseRoboticsProject(previousProjectForRobotics.robotics)
+      : null;
+    const previousRobotics = parsedPreviousRobotics?.success ? parsedPreviousRobotics.data : undefined;
+    const rawCurrentProject = mode === "edit" ? submittedProject : undefined;
+    // The circuit pipeline owns only the electrical project; the robotics stage
+    // reattaches or regenerates the 3D model after circuit validation succeeds.
+    const currentProject = isRecord(rawCurrentProject) && Object.hasOwn(rawCurrentProject, "robotics")
+      ? Object.fromEntries(Object.entries(rawCurrentProject).filter(([key]) => key !== "robotics"))
+      : rawCurrentProject;
     const currentTypes = isRecord(currentProject) && Array.isArray(currentProject.components) ? currentProject.components.filter(isRecord).map(part => String(part.type)) : [];
     const currentBoardTypes = currentTypes.filter(isBoardType);
     const requestedBoardTypes = namedBoardTypes(prompt);
@@ -5515,8 +5529,65 @@ async function processGenerationRequest(request: Request, onProgress?: Generatio
         }
         finalEnvelope = finalValidation.value;
       }
+
+      // Post-circuit robotics stage: generate (or keep) the kinematic 3D model
+      // bound to this circuit. Failures degrade to a warning; the circuit is
+      // always published when it passed validation above.
+      const validatedProject = finalEnvelope.project as unknown as SharedCircuitProject;
+      const circuitOnly = Object.fromEntries(
+        Object.entries(validatedProject as unknown as Record<string, unknown>).filter(([key]) => key !== "robotics"),
+      ) as unknown as SharedCircuitProject;
+      const decision = decideRoboticsGeneration({
+        prompt,
+        project: validatedProject,
+        mode,
+        ...(previousProjectForRobotics ? { previousProject: previousProjectForRobotics } : {}),
+        previousRobotics: previousRobotics ?? null,
+      });
+      let robotics: RoboticsProject | undefined;
+      const roboticsWarnings: string[] = [];
+      const fallbackRobotics = decision.run
+        ? decision.previousRobotics
+        : decision.keepPrevious;
+      if (decision.run) {
+        onProgress?.("robot-model", "Building the 3D robot model.");
+        const roboticsStartedAt = Date.now();
+        try {
+          const generated = await generateRoboticsProject({
+            prompt,
+            project: circuitOnly,
+            ...(decision.previousRobotics ? { previousRobotics: decision.previousRobotics } : {}),
+            mode,
+            model,
+            apiKey,
+            deadline,
+            ...(signal ? { signal } : {}),
+            onProviderUsage: collectUsage,
+            onProgress: (detail) => onProgress?.("robot-model", detail),
+          });
+          logRoboticsStageFailure(generated, Date.now() - roboticsStartedAt);
+          if (generated.ok) {
+            robotics = generated.robotics;
+          } else {
+            roboticsWarnings.push("The circuit is ready, but the 3D robot model could not be generated.");
+            if (fallbackRobotics) robotics = fallbackRobotics;
+          }
+        } catch {
+          console.warn("[ai-robotics-stage]", JSON.stringify({ reason: "exception", latencyMs: Date.now() - roboticsStartedAt }));
+          roboticsWarnings.push("The circuit is ready, but the 3D robot model could not be generated.");
+          if (fallbackRobotics) robotics = fallbackRobotics;
+        }
+      } else {
+        if (fallbackRobotics) robotics = fallbackRobotics;
+        if (decision.warning) roboticsWarnings.push(decision.warning);
+      }
+      finalEnvelope = {
+        ...finalEnvelope,
+        project: { ...circuitOnly, ...(robotics ? { robotics } : {}) } as unknown as typeof finalEnvelope.project,
+        warnings: [...new Set([...(finalEnvelope.warnings ?? []), ...roboticsWarnings])].slice(0, 12),
+      };
       succeeded = true;
-      return jsonResponse({ ...finalEnvelope, model, target, generationMode: mode });
+      return jsonResponse({ ...finalEnvelope, ...(robotics ? { robotics } : {}), model, target, generationMode: mode });
     }
     if (result.kind === "truncated") return errorResponse(
       502,

@@ -13,6 +13,7 @@ import { greenhouseExample, greenhousePrompt } from "../../../../tests/fixtures/
 import { ArduinoSimulator } from "../../../../lib/simulator/index.ts";
 import { MultiBoardSimulator } from "../../../../lib/simulator/index.ts";
 import { validationCandidateWithBoardPrograms } from "./implementation.ts";
+import { configureRoboticsGenerationTestLimitsForTests } from "../../../../lib/robotics/generation.ts";
 
 let testReservationId = 0;
 let testAiReservations = 0;
@@ -4629,4 +4630,207 @@ test("inserts NeoPixel begin() once before output when a generated setup omitted
   assert.match(repaired.code, /void setup\(\) \{\s*\n\s*pixels\.begin\(\);\s*\n\s*pixels\.setBrightness/);
   assert.deepEqual(repairMissingNeoPixelBegin(repaired.code).initialized, []);
   assert.equal(repairMissingNeoPixelBegin(input.replace("pixels.setBrightness(40);", "pixels.begin();\n  pixels.setBrightness(40);")).initialized.length, 0);
+});
+
+// --- Robotics 3D stage integration (Phase 4) ---
+
+type GeminiCaptureBody = {
+  generationConfig?: { responseJsonSchema?: { properties?: Record<string, unknown> } };
+  contents?: Array<{ parts?: Array<{ text?: string }> }>;
+};
+
+const oneServoRobotModel = {
+  schemaVersion: 1,
+  name: "1-DOF Servo Arm",
+  links: [
+    { id: "base", name: "Base", parts: [{ kind: "plate", size: [0.12, 0.12, 0.008], cornerRadius: 0.004, holes: "corners", material: "aluminum-dark", origin: [0, 0, 0.004] }] },
+    { id: "arm", name: "Arm", parts: [{ kind: "link", style: "beam", length: 0.2, width: 0.036, thickness: 0.008, material: "aluminum", origin: [0, 0, 0] }] },
+  ],
+  joints: [{
+    id: "base_joint",
+    name: "Base rotation",
+    type: "revolute",
+    parentLinkId: "base",
+    childLinkId: "arm",
+    origin: [0, 0, 0.008],
+    axis: [0, 0, 1],
+    limits: { minDeg: -90, maxDeg: 90 },
+    homeDeg: 0,
+    actuator: { componentId: "device", direction: 1, offsetDeg: -90 },
+  }],
+};
+
+test("robot requests run a post-circuit robotics stage and attach the validated model", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const robotCircuit = COMPONENT_EXAMPLES["sg90-servo"]();
+  const requestBodies: GeminiCaptureBody[] = [];
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    configureGenerationTestLimitsForTests(undefined);
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  configureGenerationTestLimitsForTests({ maxRepairs: 0 });
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as GeminiCaptureBody;
+    requestBodies.push(body);
+    const isRobotics = Boolean(body.generationConfig?.responseJsonSchema?.properties?.links);
+    if (isRobotics) return modelResponse(JSON.stringify(oneServoRobotModel), "STOP", { promptTokenCount: 111, candidatesTokenCount: 77 });
+    return modelResponse(JSON.stringify({ project: robotCircuit, explanation: "Built a servo arm.", assumptions: [], warnings: [] }), "STOP", { promptTokenCount: 200, candidatesTokenCount: 50 });
+  };
+
+  const response = await POST(assistantRequest({ prompt: "Build a robot arm using an SG90 servo and a 5V power supply", generationModeOverride: "create" }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.ok(body.project.robotics, "project should carry the robotics model");
+  assert.deepEqual(body.robotics, body.project.robotics);
+  assert.equal(body.project.robotics.joints[0].actuator.componentId, "device");
+  assert.equal(requestBodies.length, 2, "one circuit call plus one robotics call");
+  const roboticsRequest = requestBodies[1]!;
+  assert.ok(roboticsRequest.generationConfig?.responseJsonSchema?.properties?.links);
+  const roboticsUserContent = JSON.parse(roboticsRequest.contents?.[0]?.parts?.[0]?.text ?? "{}") as {
+    circuit?: { servoComponents?: Array<{ componentId?: string }> };
+  };
+  assert.ok(roboticsUserContent.circuit?.servoComponents?.some((servo) => servo.componentId === "device"));
+  const finalization = testAiFinalizations.at(-1);
+  assert.ok(finalization);
+  assert.equal(finalization.inputTokens, 311, "robotics provider usage is included in the final quota accounting");
+  assert.equal(finalization.outputTokens, 127);
+  assert.equal(finalization.succeeded, true);
+});
+
+test("robotics stage failure is non-fatal and still publishes the validated circuit", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const robotCircuit = COMPONENT_EXAMPLES["sg90-servo"]();
+  let roboticsCalls = 0;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    configureGenerationTestLimitsForTests(undefined);
+    configureRoboticsGenerationTestLimitsForTests(undefined);
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  configureGenerationTestLimitsForTests({ maxRepairs: 0 });
+  configureRoboticsGenerationTestLimitsForTests({ retryDelaysMs: [1, 1], maxTransientRetries: 2 });
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    const isRobotics = Boolean(body?.generationConfig?.responseJsonSchema?.properties?.links);
+    if (isRobotics) {
+      roboticsCalls += 1;
+      return new Response(JSON.stringify({ error: { message: "provider down" } }), { status: 503, headers: { "content-type": "application/json" } });
+    }
+    return modelResponse(JSON.stringify({ project: robotCircuit, explanation: "Built a servo arm.", assumptions: [], warnings: [] }));
+  };
+
+  const response = await POST(assistantRequest({ prompt: "Make a robotic arm with an SG90 servo and a 5V power supply", generationModeOverride: "create" }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(body.project.robotics, undefined);
+  assert.equal(body.robotics, undefined);
+  assert.ok(body.warnings.some((warning: string) => /3D robot model could not be generated/.test(warning)), JSON.stringify(body.warnings));
+  assert.equal(roboticsCalls, 3, "transient 503 is retried up to the bounded limit before the stage degrades to a warning");
+});
+
+test("non-robotics prompts make no robotics provider call", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const bodies: unknown[] = [];
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    configureGenerationTestLimitsForTests(undefined);
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  configureGenerationTestLimitsForTests({ maxRepairs: 0 });
+  globalThis.fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body ?? "{}")));
+    return modelResponse(JSON.stringify(generatedEnvelope));
+  };
+  const response = await POST(generationRequest());
+  assert.equal(response.status, 200);
+  assert.equal(bodies.length, 1);
+  const body = await response.json();
+  assert.equal(body.robotics, undefined);
+  assert.equal(body.project.robotics, undefined);
+});
+
+test("edits on a project with robotics keep the model for unrelated changes without a robotics call", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const robotCircuit = { ...COMPONENT_EXAMPLES["sg90-servo"](), robotics: oneServoRobotModel };
+  let providerCalls = 0;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    configureGenerationTestLimitsForTests(undefined);
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  configureGenerationTestLimitsForTests({ maxRepairs: 0 });
+  globalThis.fetch = async () => {
+    providerCalls += 1;
+    return modelResponse(JSON.stringify({
+      operations: [{ type: "update_component", componentId: "uno", changes: { label: "Uno R3" } }],
+      explanation: "Updated the board label.", assumptions: [], warnings: [],
+    }));
+  };
+  const response = await POST(assistantRequest({
+    prompt: "Update the label of the Arduino Uno board",
+    currentProject: robotCircuit,
+    generationModeOverride: "edit",
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(providerCalls, 1, "no robotics provider call for an unrelated edit");
+  assert.deepEqual(body.project.robotics, oneServoRobotModel);
+  assert.deepEqual(body.robotics, oneServoRobotModel);
+});
+
+test("robot-intent edits regenerate the robotics model with previous-model context", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const robotCircuit = { ...COMPONENT_EXAMPLES["sg90-servo"](), robotics: oneServoRobotModel };
+  const tallerRobot = {
+    ...oneServoRobotModel,
+    links: [
+      oneServoRobotModel.links[0],
+      { id: "arm", name: "Arm", parts: [{ kind: "link", style: "beam", length: 0.32, width: 0.036, thickness: 0.008, material: "aluminum", origin: [0, 0, 0] }] },
+    ],
+  };
+  const requestBodies: GeminiCaptureBody[] = [];
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    configureGenerationTestLimitsForTests(undefined);
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  configureGenerationTestLimitsForTests({ maxRepairs: 0 });
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as GeminiCaptureBody;
+    requestBodies.push(body);
+    const isRobotics = Boolean(body.generationConfig?.responseJsonSchema?.properties?.links);
+    if (isRobotics) return modelResponse(JSON.stringify(tallerRobot));
+    return modelResponse(JSON.stringify({
+      operations: [{ type: "update_component", componentId: "uno", changes: { label: "Arduino Uno" } }],
+      explanation: "Kept the circuit and regenerated the robot.", assumptions: [], warnings: [],
+    }));
+  };
+  const response = await POST(assistantRequest({
+    prompt: "Make the robot arm taller",
+    currentProject: robotCircuit,
+    generationModeOverride: "edit",
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(requestBodies.length, 2, "circuit edit plus robotics regeneration");
+  const roboticsPayload = JSON.parse(requestBodies[1]?.contents?.[0]?.parts?.[0]?.text ?? "{}") as { previousRobotics?: unknown };
+  assert.deepEqual(roboticsPayload.previousRobotics, oneServoRobotModel);
+  assert.equal(body.project.robotics.links[1].parts[0].length, 0.32);
+  assert.deepEqual(body.robotics, body.project.robotics);
 });

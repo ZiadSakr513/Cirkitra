@@ -7,6 +7,7 @@ export * from "./diagnostics.ts";
 export * from "./import.ts";
 export * from "./default-project.ts";
 export * from "./project.ts";
+export * from "./potentiometer.ts";
 
 export {
   DEFAULT_BLINK_PROJECT as DEFAULT_CIRCUIT_PROJECT,

@@ -189,6 +189,15 @@ export class ArduinoSimulator {
     if (changed) this.reset(); else this.commit();
   }
 
+  /**
+   * Update the project view used by the solver for live inputs (e.g. a
+   * potentiometer drag) without reconfiguring devices or resetting the runtime.
+   * Device state and compiled sketch remain untouched.
+   */
+  updateLiveProject(project: CircuitProject) {
+    this.project = project;
+  }
+
   selectBoard(boardComponentId: string): SimulatorSnapshot {
     if (this.requestedBoardId || this.requestedBoardComponentId) {
       throw new Error("This simulator instance is pinned to its configured board.");

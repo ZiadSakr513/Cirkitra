@@ -339,3 +339,111 @@ test("the idle simulation loop does not solve or publish circuit state every fra
   const studio = await readFile(studioUrl, "utf8");
   assert.match(studio, /if \(simulator\.getSnapshot\(\)\.status === "running"\) \{/);
 });
+
+test("desktop workspace panels (Components, AI assistant, bottom sketch) can be minimized and restored", async () => {
+  const [studio, styles, robotViewport] = await Promise.all([
+    readFile(studioUrl, "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+  ]);
+  assert.match(studio, /LEFT_PANEL_COLLAPSED_KEY/);
+  assert.match(studio, /RIGHT_PANEL_COLLAPSED_KEY/);
+  assert.match(studio, /aria-label="Minimize Components panel"/);
+  assert.match(studio, /aria-label="Minimize AI assistant panel"/);
+  assert.match(studio, /aria-label="Expand Components panel"/);
+  assert.match(studio, /aria-label=\{`Expand \$\{sideTab === "assistant" \? "AI assistant" : "Inspector"\} panel`\}/);
+  assert.match(studio, /className="panel-rail-toggle"/);
+  assert.match(studio, /const toggleBottomPanel = \(tab: BottomTab\) =>/);
+  assert.match(studio, /aria-label=\{bottomOpen \? "Minimize bottom panel" : "Expand bottom panel"\}/);
+  assert.match(studio, /--left-panel-track": leftPanelCollapsed \? "36px"/);
+  assert.match(styles, /\.panel-rail-toggle \{[^}]*display: flex/);
+  assert.match(styles, /\.parts-panel\.is-collapsed > :not\(\.panel-rail-toggle\)/);
+  assert.match(styles, /\.studio-shell\.left-panel-collapsed \.brand-block/);
+  assert.match(styles, /--left-panel-track/);
+  // 3D robot overlay keeps the hint and the Joints panel in one flex row instead of overlapping.
+  assert.match(robotViewport, /className="robot-bottom-overlay"/);
+  assert.match(robotViewport, /robot-joint-panel/);
+  assert.match(robotViewport, /data-joints-collapsed=/);
+  assert.match(styles, /\.robot-bottom-overlay \{[^}]*display: flex/);
+  assert.match(styles, /\.robot-joint-panel \{[^}]*position: relative/);
+  assert.match(styles, /@container schematic \(max-width: 620px\) \{[^}]*\.robot-hint \{ display: none; \}/);
+});
+
+test("potentiometers are live controls on the schematic dial and in the 3D robot Inputs overlay", async () => {
+  const [studio, styles, viewport, knob, controls, robotPose] = await Promise.all([
+    readFile(studioUrl, "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/potentiometer-knob.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-input-controls.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/use-robot-pose.ts", import.meta.url), "utf8"),
+  ]);
+  // Studio live-edit plumbing: preview during drag, one history commit per gesture, build state preserved.
+  assert.match(studio, /const previewPotValue = useCallback/);
+  assert.match(studio, /const commitPotValue = useCallback/);
+  assert.match(studio, /const cancelPotValuePreview = useCallback/);
+  assert.match(studio, /commitProject\(next, \{ preserveBuildState: true \}\)/);
+  // Live-drag fast path: preview only touches refs/simulator, never React project state.
+  const previewFn = studio.match(/const previewPotValue = useCallback[\s\S]*?\n  \}, \[simulator\]\);/)?.[0];
+  assert.ok(previewFn, "previewPotValue should be present");
+  assert.doesNotMatch(previewFn, /setProject\(/);
+  assert.doesNotMatch(previewFn, /setCircuitProject\(/);
+  assert.match(previewFn, /livePotOverridesRef\.current\.set/);
+  assert.match(previewFn, /liveCircuitProjectRef\.current = withPotValue/);
+  assert.match(previewFn, /simulator\.updateLiveProject\(liveCircuitProjectRef\.current\)/);
+  assert.match(studio, /const liveCircuitProjectRef = useRef/);
+  assert.match(studio, /const livePotOverridesRef = useRef/);
+  assert.match(studio, /const solved = solveCircuit\(liveCircuitProjectRef\.current/);
+  assert.match(studio, /const suppressForLivePot = livePotGestureRef\.current && showRobotViewRef\.current;/);
+  assert.match(studio, /if \(suppressForLivePot && !statusChanged\) return;/);
+  assert.match(studio, /const flushSnapshotUi = useCallback/);
+  assert.match(studio, /getSnapshot: getSimulatorSnapshot/);
+  assert.match(studio, /lastWireRequestSignatureRef\.current/);
+  // Robot pose loop resolves commands from the live simulator snapshot while React snapshot updates are held.
+  assert.match(robotPose, /getSnapshotRef/);
+  assert.match(robotPose, /const liveSnapshot = getSnapshotRef\.current\?\.\(\) \?\? snapshotRef\.current;/);
+  assert.match(robotPose, /commandsRef\.current = resolveJointCommands\(projectRef\.current, robot, liveSnapshot\)/);
+  // Slider/dial display live values locally while Studio is not re-rendering.
+  assert.match(knob, /const \[displayValue, setDisplayValue\] = useState\(clamped\)/);
+  assert.match(knob, /updateDialPreview/);
+  assert.match(knob, /setProperty\("--symbol-pot-value"/);
+  // Generic `servo` components have no solver componentStates entry; they must still follow the simulation.
+  assert.match(studio, /const servoCommandActive = Boolean\(servoState && electricalState\?\.powered !== false\);/);
+  assert.match(studio, /potentiometers=\{robotPots\}/);
+  assert.match(studio, /onPotentiometerInput=\{previewPotValue\}/);
+  assert.match(studio, /onPotentiometerCommit=\{commitPotValue\}/);
+  assert.match(studio, /onPotentiometerGestureStart=\{handlePotentiometerGestureStart\}/);
+  assert.match(studio, /<PotentiometerKnob[\s\S]*?value=\{potValueFromComponent\(component\)\}/);
+  assert.match(studio, /onInteractStart=\{\(\) => setSelectedIds\(\[component\.id\]\)\}/);
+  assert.match(studio, /component\.type === "potentiometer" && \(/);
+  // 3D viewport overlay + auto-start + collapsible persisted Inputs panel with a range slider.
+  assert.match(viewport, /<RobotInputControls/);
+  assert.match(viewport, /potentiometers && potentiometers\.length > 0/);
+  assert.match(controls, /className=\{`robot-input-panel/);
+  assert.match(controls, /INPUTS_COLLAPSED_KEY/);
+  assert.match(controls, /data-inputs-collapsed=/);
+  assert.match(controls, /<PotentiometerSlider/);
+  // Schematic dial surface gestures: pointer drag, wheel, keyboard, double-click reset, Escape cancel.
+  assert.match(knob, /export function PotentiometerKnob/);
+  assert.match(knob, /role="slider"/);
+  assert.match(knob, /aria-valuetext=\{`\$\{displayValue\}%`\}/);
+  assert.match(knob, /addEventListener\("wheel", handleWheel, \{ passive: false \}\)/);
+  assert.match(knob, /dragPotValue\(drag\.startValue, drag\.startY, event\.clientY, event\.shiftKey\)/);
+  assert.match(knob, /event\.key !== "Escape"/);
+  assert.match(knob, /callbacksRef\.current\.onCommit\(drag\.lastValue\)/);
+  // 3D Inputs slider is a native range input with live preview + debounced single commit.
+  assert.match(knob, /export function PotentiometerSlider/);
+  assert.match(knob, /<input[\s\S]*?type="range"[\s\S]*?min=\{POT_MIN\}[\s\S]*?max=\{POT_MAX\}[\s\S]*?step=\{1\}/);
+  assert.match(knob, /className="pot-slider-track"/);
+  assert.match(knob, /data-pot-slider="panel"/);
+  assert.match(knob, /onChange=\{handleChange\}/);
+  assert.match(knob, /onPointerDown=\{handlePointerDown\}/);
+  assert.match(knob, /onDoubleClick=\{handleDoubleClick\}/);
+  assert.match(knob, /pointerActiveRef\.current = true/);
+  assert.match(styles, /\.robot-input-panel \{/);
+  assert.match(styles, /\.pot-slider \{/);
+  assert.match(styles, /\.pot-slider-fill \{/);
+  assert.match(styles, /\.pot-slider input\[type="range"\] \{/);
+  assert.match(styles, /\.schematic-pot-knob \{/);
+  assert.match(styles, /\.schematic-pot-knob\.is-dragging \.schematic-pot-badge/);
+});

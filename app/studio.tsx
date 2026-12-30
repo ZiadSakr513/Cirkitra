@@ -11,10 +11,13 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AssistantMarkdown } from "./assistant-markdown";
+import type { RobotViewportStatus } from "./robot-viewport";
+import { useRobotPose } from "./use-robot-pose";
 import {
   COMPONENT_CATALOG,
   COMPONENT_CATEGORIES,
@@ -30,6 +33,11 @@ import {
   updateActiveBoardProgram,
   getComponentDefinition,
   normalizeGroundReturns,
+  clampPotValue,
+  potentiometersFromProject,
+  potValueFromComponent,
+  withPotOverrides,
+  withPotValue,
   removeComponentFromProject,
   removeComponentsFromProject,
   safeParseCircuitProject,
@@ -59,6 +67,7 @@ import {
 import { spaceGeneratedComponents } from "../lib/schematic/generated-layout.ts";
 import { isLatestWireRouteResponse, type WireRouteRequest, type WireRouteResponse } from "../lib/schematic/route-worker-core.ts";
 import { DeviceFeedback } from "./device-feedback";
+import { PotentiometerKnob } from "./potentiometer-knob";
 import { SchematicSymbol } from "./schematic-symbols";
 import { hasHardwareArtwork } from "../lib/circuit/hardware-artwork.ts";
 import { HardwareArtworkPreview } from "./component-artwork";
@@ -67,9 +76,20 @@ import { generationFailureNextStep } from "../lib/circuit/generation-error-guida
 import { createClient as createSupabaseClient } from "../lib/supabase/client";
 import { serializeJson } from "../lib/supabase/database.types";
 import { signOutFromCirkitra } from "../lib/firebase/session-client";
+import { solveRobotPose } from "../lib/robotics/kinematics.ts";
+import { safeParseRoboticsProject } from "../lib/robotics/schema.ts";
+import { PAN_TILT_2DOF } from "../lib/robotics/fixtures.ts";
+
+const RobotViewport = dynamic(() => import("./robot-viewport"), {
+  ssr: false,
+  loading: () => <div className="robot-fallback" role="status">Loading 3D view…</div>,
+});
 
 const LAYOUT_STORAGE_KEY = "ai-circuit-studio.layout.v1";
 const MODEL_STORAGE_KEY = "ai-circuit-studio.ai-model.v1";
+const LEFT_PANEL_COLLAPSED_KEY = "ai-circuit-studio.panels.left-collapsed.v1";
+const RIGHT_PANEL_COLLAPSED_KEY = "ai-circuit-studio.panels.right-collapsed.v1";
+const BOTTOM_OPEN_KEY = "ai-circuit-studio.panels.bottom-open.v1";
 const GEMINI_MODELS = ["gemini-3.5-flash-lite"] as const;
 type GeminiModel = (typeof GEMINI_MODELS)[number];
 const DEFAULT_GEMINI_MODEL: GeminiModel = "gemini-3.5-flash-lite";
@@ -376,6 +396,18 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const lastObservedProjectRef = useRef(project);
   const lastSimulatorProjectRef = useRef(project);
   const historyRef = useRef<CircuitProject[]>([deepClone(initialProject)]);
+  /** Committed circuit state last applied to the simulator/diagnostics memos. */
+  const committedCircuitProjectRef = useRef<CircuitProject>(initialProject);
+  /** Circuit project actually fed to the solver rAF loop (committed project + live pot overrides). */
+  const liveCircuitProjectRef = useRef<CircuitProject>(initialProject);
+  /** In-progress potentiometer values during a drag/wheel burst; never stored in React state until commit. */
+  const livePotOverridesRef = useRef<Map<string, number>>(new Map());
+  /** True while any live pot override is active (used to suppress heavy snapshot UI renders in 3D view). */
+  const livePotGestureRef = useRef(false);
+  const showRobotViewRef = useRef(false);
+  /** Start value of each potentiometer with an uncommitted live drag/wheel preview. */
+  const potBaselinesRef = useRef<Map<string, number>>(new Map());
+  const potAutoRunPendingRef = useRef(false);
   const skipInitialSaveRef = useRef(false);
   const localRevisionRef = useRef(0);
   const savedRevisionRef = useRef(0);
@@ -403,6 +435,8 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const [paletteSearch, setPaletteSearch] = useState("");
   const [sideTab, setSideTab] = useState<SideTab>("assistant");
   const [mobilePanel, setMobilePanel] = useState<MobilePanel>(null);
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState(false);
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
   const [bottomTab, setBottomTab] = useState<BottomTab>("code");
   const [bottomOpen, setBottomOpen] = useState(true);
   const [panelSizes, setPanelSizes] = useState<PanelSizes>(DEFAULT_PANEL_SIZES);
@@ -437,6 +471,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const dragStateRef = useRef<typeof dragState>(null);
   const routeWorkerRef = useRef<Worker | null>(null);
   const routeRequestIdRef = useRef(0);
+  const lastWireRequestSignatureRef = useRef("");
   const latestWireRequestRef = useRef<Omit<WireRouteRequest, "requestId"> | null>(null);
   const [wireRoutes, setWireRoutes] = useState<Map<string, CoordinatedWireRoute>>(() => new Map());
   const [wireRoutingError, setWireRoutingError] = useState<string | null>(null);
@@ -449,10 +484,52 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const ultrasonicEchoPinsRef = useRef<Set<string>>(new Set());
   const [simulator] = useState(() => new MultiBoardSimulator(initialProject.code));
   const [snapshot, setSnapshot] = useState<SimulatorSnapshot>(() => simulator.getSnapshot());
-
+  const latestSnapshotRef = useRef(snapshot);
+  const snapshotUiStatusRef = useRef<SimulatorSnapshot["status"]>(snapshot.status);
+  const [workspaceView, setWorkspaceView] = useState<"schematic" | "robot">("schematic");
+  const [robotViewportStatus, setRobotViewportStatus] = useState<RobotViewportStatus>("loading");
+  const devRobotPreview = process.env.NEXT_PUBLIC_ROBOTICS_DEV_PREVIEW === "1" && process.env.NODE_ENV !== "production";
+  const parsedRobotics = useMemo(
+    () => (project.robotics ? safeParseRoboticsProject(project.robotics) : null),
+    [project.robotics],
+  );
+  const robotModel = parsedRobotics?.success ? parsedRobotics.data : devRobotPreview ? PAN_TILT_2DOF : null;
+  const robotPots = potentiometersFromProject(project);
+  const showRobotView = workspaceView === "robot" && robotModel !== null;
+  const getSimulatorSnapshot = useCallback(() => simulator.getSnapshot(), [simulator]);
+  const {
+    getAngles: getRobotAngles,
+    commands: robotCommands,
+    jointStatus: robotJointStatus,
+  } = useRobotPose({ robot: robotModel, project, snapshot, getSnapshot: getSimulatorSnapshot });
   useEffect(() => {
     projectRef.current = project;
   }, [project]);
+  useEffect(() => {
+    showRobotViewRef.current = showRobotView;
+  }, [showRobotView]);
+
+  useEffect(() => {
+    if (process.env.NODE_ENV === "production") return;
+    const target = window as unknown as { __cirkitraRobot?: unknown };
+    target.__cirkitraRobot = {
+      getModel: () => robotModel,
+      getProject: () => projectRef.current,
+      getJointAngles: () => ({ ...getRobotAngles() }),
+      getPose: () => (robotModel ? solveRobotPose(robotModel, getRobotAngles()) : null),
+      getCommands: () => robotCommands,
+      getViewportState: () => ({
+        status: robotViewportStatus,
+        view: showRobotView ? "robot" : "schematic",
+        hasModel: Boolean(robotModel),
+        links: robotModel?.links.length ?? 0,
+        joints: robotModel?.joints.length ?? 0,
+        simulationStatus: snapshot.status,
+        simulationTimeMs: snapshot.timeMs,
+        playbackSpeed: snapshot.speed,
+      }),
+    };
+  }, [robotModel, getRobotAngles, robotCommands, robotViewportStatus, showRobotView, snapshot.status, snapshot.timeMs, snapshot.speed]);
 
   useEffect(() => () => {
     if (panFrameRef.current !== null) cancelAnimationFrame(panFrameRef.current);
@@ -463,6 +540,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     lastObservedProjectRef.current = project;
     if (!isPositionOnlyProjectChange(previous, project)) setCircuitProject(project);
   }, [project]);
+
+  useEffect(() => {
+    committedCircuitProjectRef.current = circuitProject;
+    liveCircuitProjectRef.current = withPotOverrides(circuitProject, livePotOverridesRef.current);
+  }, [circuitProject]);
 
   useEffect(() => {
     // Prevent hydration mismatch by deferring localStorage access until after mount
@@ -548,7 +630,20 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     setPanelSize(target, nextSize);
   };
 
-  const commitProject = useCallback((next: CircuitProject) => {
+  const flushSnapshotUi = useCallback(() => {
+    const latest = latestSnapshotRef.current;
+    snapshotUiStatusRef.current = latest.status;
+    setSnapshot(latest);
+  }, []);
+
+  const resetLivePotPreview = useCallback(() => {
+    potBaselinesRef.current.clear();
+    livePotOverridesRef.current.clear();
+    livePotGestureRef.current = false;
+    liveCircuitProjectRef.current = committedCircuitProjectRef.current;
+  }, []);
+
+  const commitProject = useCallback((next: CircuitProject, options?: { preserveBuildState?: boolean }) => {
     const normalized = normalizeGroundReturns({ ...next, id: initialProject.id });
     const copy = deepClone(normalized);
     const nextHistory = historyRef.current.slice(0, historyIndex + 1);
@@ -556,11 +651,67 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     if (nextHistory.length > 60) nextHistory.shift();
     historyRef.current = nextHistory;
     projectRef.current = normalized;
+    resetLivePotPreview();
+    liveCircuitProjectRef.current = normalized;
     setHistoryIndex(nextHistory.length - 1);
     setHistoryLength(nextHistory.length);
     setProject(normalized);
-    setBuildState("idle");
-  }, [historyIndex, initialProject.id, setBuildState]);
+    if (!options?.preserveBuildState) setBuildState("idle");
+  }, [historyIndex, initialProject.id, resetLivePotPreview, setBuildState]);
+
+  /**
+   * Live potentiometer fast path: while a slider/dial is moved the value only
+   * updates refs (liveCircuitProjectRef feeds the solver rAF loop), so Studio
+   * does not re-render and nothing is serialized/routed/attached per input
+   * event. commitPotValue() commits once on release/wheel-end, adding a single
+   * Undo step.
+   */
+  const previewPotValue = useCallback((componentId: string, value: number) => {
+    const current = projectRef.current;
+    const component = current.components.find((item) => item.id === componentId);
+    if (!component || component.type !== "potentiometer") return;
+    if (!potBaselinesRef.current.has(componentId)) {
+      potBaselinesRef.current.set(componentId, potValueFromComponent(component));
+    }
+    const nextValue = clampPotValue(value);
+    if (livePotOverridesRef.current.get(componentId) === nextValue) return;
+    livePotOverridesRef.current.set(componentId, nextValue);
+    livePotGestureRef.current = true;
+    liveCircuitProjectRef.current = withPotValue(liveCircuitProjectRef.current, componentId, nextValue);
+    simulator.updateLiveProject(liveCircuitProjectRef.current);
+  }, [simulator]);
+
+  const cancelPotValuePreview = useCallback((componentId: string) => {
+    const hadOverride = livePotOverridesRef.current.delete(componentId) || potBaselinesRef.current.has(componentId);
+    potBaselinesRef.current.delete(componentId);
+    if (!hadOverride) return;
+    livePotGestureRef.current = livePotOverridesRef.current.size > 0;
+    liveCircuitProjectRef.current = withPotOverrides(committedCircuitProjectRef.current, livePotOverridesRef.current);
+    simulator.updateLiveProject(liveCircuitProjectRef.current);
+    if (!livePotGestureRef.current) flushSnapshotUi();
+  }, [flushSnapshotUi, simulator]);
+
+  const commitPotValue = useCallback((componentId: string, value: number) => {
+    const baseline = potBaselinesRef.current.get(componentId);
+    potBaselinesRef.current.delete(componentId);
+    const hadOverride = livePotOverridesRef.current.delete(componentId);
+    if (baseline === undefined && !hadOverride) return;
+    const finalValue = clampPotValue(value);
+    if (baseline === undefined || baseline === finalValue) {
+      // No net change (e.g. clicked without moving, or dragged out and back):
+      // restore the live project to the committed state without adding history.
+      livePotGestureRef.current = livePotOverridesRef.current.size > 0;
+      liveCircuitProjectRef.current = withPotOverrides(committedCircuitProjectRef.current, livePotOverridesRef.current);
+      simulator.updateLiveProject(liveCircuitProjectRef.current);
+      if (!livePotGestureRef.current) flushSnapshotUi();
+      return;
+    }
+    const current = projectRef.current;
+    const next = withPotValue(current, componentId, finalValue);
+    commitProject(next, { preserveBuildState: true });
+    simulator.updateLiveProject(liveCircuitProjectRef.current);
+    flushSnapshotUi();
+  }, [commitProject, flushSnapshotUi, simulator]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -583,6 +734,9 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
         // The server copy remains available if this device cache is invalid.
       }
       projectRef.current = restoredProject;
+      resetLivePotPreview();
+      committedCircuitProjectRef.current = restoredProject;
+      liveCircuitProjectRef.current = restoredProject;
       setProject(restoredProject);
       historyRef.current = [deepClone(restoredProject)];
       setHistoryIndex(0);
@@ -591,7 +745,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       setHydrated(true);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [initialProject, projectCacheKey, projectUpdatedAt]);
+  }, [initialProject, projectCacheKey, projectUpdatedAt, resetLivePotPreview]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -670,18 +824,27 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     if (typeof window === 'undefined') return;
     
     let restored: Partial<PanelSizes> = DEFAULT_PANEL_SIZES;
+    let restoredLeftCollapsed = false;
+    let restoredRightCollapsed = false;
+    let restoredBottomOpen = true;
     try {
       const saved = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as unknown;
         if (parsed && typeof parsed === "object") restored = parsed as Partial<PanelSizes>;
       }
+      restoredLeftCollapsed = window.localStorage.getItem(LEFT_PANEL_COLLAPSED_KEY) === "1";
+      restoredRightCollapsed = window.localStorage.getItem(RIGHT_PANEL_COLLAPSED_KEY) === "1";
+      restoredBottomOpen = window.localStorage.getItem(BOTTOM_OPEN_KEY) !== "0";
     } catch {
       // Invalid layout preferences fall back to a balanced default layout.
     }
     const next = constrainPanelSizes(restored, window.innerWidth, window.innerHeight);
     queueMicrotask(() => {
       setPanelSizes(next);
+      setLeftPanelCollapsed(restoredLeftCollapsed);
+      setRightPanelCollapsed(restoredRightCollapsed);
+      setBottomOpen(restoredBottomOpen);
       setLayoutHydrated(true);
     });
   }, []);
@@ -694,6 +857,33 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       // The layout remains usable when storage is unavailable.
     }
   }, [layoutHydrated, panelSizes]);
+
+  useEffect(() => {
+    if (!layoutHydrated) return;
+    try {
+      window.localStorage.setItem(LEFT_PANEL_COLLAPSED_KEY, leftPanelCollapsed ? "1" : "0");
+    } catch {
+      // Panel collapse still works for this session when storage is unavailable.
+    }
+  }, [layoutHydrated, leftPanelCollapsed]);
+
+  useEffect(() => {
+    if (!layoutHydrated) return;
+    try {
+      window.localStorage.setItem(RIGHT_PANEL_COLLAPSED_KEY, rightPanelCollapsed ? "1" : "0");
+    } catch {
+      // Panel collapse still works for this session when storage is unavailable.
+    }
+  }, [layoutHydrated, rightPanelCollapsed]);
+
+  useEffect(() => {
+    if (!layoutHydrated) return;
+    try {
+      window.localStorage.setItem(BOTTOM_OPEN_KEY, bottomOpen ? "1" : "0");
+    } catch {
+      // The bottom panel toggle still works for this session when storage is unavailable.
+    }
+  }, [layoutHydrated, bottomOpen]);
 
   useEffect(() => {
     const keepLayoutInViewport = () => {
@@ -736,7 +926,21 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     };
   }, [panelResize]);
 
-  useEffect(() => simulator.subscribe(setSnapshot), [simulator]);
+  useEffect(() => {
+    const unsubscribe = simulator.subscribe((next) => {
+      latestSnapshotRef.current = next;
+      const statusChanged = next.status !== snapshotUiStatusRef.current;
+      // While a pot gesture is active in the 3D view, the robot animates from
+      // the live snapshot via useRobotPose's own rAF loop; skip Studio-wide
+      // snapshot renders (status transitions still flush immediately so
+      // auto-run can start the animation loop).
+      const suppressForLivePot = livePotGestureRef.current && showRobotViewRef.current;
+      if (suppressForLivePot && !statusChanged) return;
+      snapshotUiStatusRef.current = next.status;
+      setSnapshot(next);
+    });
+    return unsubscribe;
+  }, [simulator]);
 
   useEffect(() => {
     const previous = lastSimulatorProjectRef.current;
@@ -761,7 +965,9 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       if (simulator.getSnapshot().status === "running") {
         accumulator += delta;
         if (accumulator >= SIMULATION_STEP) {
-          const solved = solveCircuit(circuitProject, simulator.getSnapshot());
+          // Read the live circuit ref so pot drags affect the solver without
+          // restarting this animation loop or re-rendering Studio.
+          const solved = solveCircuit(liveCircuitProjectRef.current, simulator.getSnapshot());
           simulator.applyCircuitState({
             digital: solved.digitalInputs,
             analog: solved.analogInputs,
@@ -778,7 +984,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [circuitProject, simulator]);
+  }, [simulator]);
 
   useEffect(() => {
     if (!dragState) return;
@@ -841,16 +1047,18 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const undo = useCallback(() => {
     if (historyIndex <= 0) return;
     const index = historyIndex - 1;
+    resetLivePotPreview();
     setHistoryIndex(index);
     setProject(deepClone(historyRef.current[index]));
-  }, [historyIndex]);
+  }, [historyIndex, resetLivePotPreview]);
 
   const redo = useCallback(() => {
     if (historyIndex >= historyLength - 1) return;
     const index = historyIndex + 1;
+    resetLivePotPreview();
     setHistoryIndex(index);
     setProject(deepClone(historyRef.current[index]));
-  }, [historyIndex, historyLength]);
+  }, [historyIndex, historyLength, resetLivePotPreview]);
 
   const removeComponent = useCallback((componentId: string) => {
     const current = projectRef.current;
@@ -877,7 +1085,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const selectAllComponents = useCallback(() => {
     const componentIds = projectRef.current.components.map((component) => component.id);
     setSelectedIds(componentIds);
-    if (componentIds.length > 1) setSideTab("inspector");
+    if (componentIds.length > 1) {
+      setSideTab("inspector");
+      setRightPanelCollapsed(false);
+    }
     announce(componentIds.length ? `${componentIds.length} components selected` : "No components to select");
   }, [announce]);
 
@@ -994,6 +1205,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
   useLayoutEffect(() => {
     const request = { wires: wireRouteInputs, components: wireRouteComponents };
+    // Property-only edits (e.g. pot values) recreate component objects but do
+    // not change routing geometry; skip the worker when the request is unchanged.
+    const signature = JSON.stringify(request);
+    if (signature === lastWireRequestSignatureRef.current) return;
+    lastWireRequestSignatureRef.current = signature;
     latestWireRequestRef.current = request;
     const worker = routeWorkerRef.current;
     const requestId = ++routeRequestIdRef.current;
@@ -1087,6 +1303,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     } else commitProject(nextProject);
     setSelectedIds([component.id]);
     setSideTab("inspector");
+    setRightPanelCollapsed(false);
     announce(`${definition.displayName} added`);
   };
 
@@ -1357,6 +1574,20 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     else simulator.run();
   };
 
+  /** Dragging a knob in the 3D viewport should move the robot immediately, even if the simulation was idle. */
+  const handlePotentiometerGestureStart = () => {
+    if (simulator.getSnapshot().status === "running" || potAutoRunPendingRef.current) return;
+    potAutoRunPendingRef.current = true;
+    if (buildState !== "ready" || simulator.getSource() !== project.code) {
+      void build(true).finally(() => {
+        potAutoRunPendingRef.current = false;
+      });
+    } else {
+      simulator.run();
+      potAutoRunPendingRef.current = false;
+    }
+  };
+
   const submitPrompt = async (
     value = prompt,
     retry = false,
@@ -1534,12 +1765,25 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     }
   };
 
+  const toggleBottomPanel = (tab: BottomTab) => {
+    if (bottomOpen && bottomTab === tab) {
+      setBottomOpen(false);
+      return;
+    }
+    setBottomTab(tab);
+    setBottomOpen(true);
+  };
+
   return (
     <main
-      className="studio-shell"
+      className={`studio-shell${leftPanelCollapsed ? " left-panel-collapsed" : ""}${rightPanelCollapsed ? " right-panel-collapsed" : ""}`}
       style={{
         "--left-panel-width": `${panelSizes.left}px`,
         "--right-panel-width": `${panelSizes.right}px`,
+        "--left-panel-track": leftPanelCollapsed ? "36px" : `${panelSizes.left}px`,
+        "--right-panel-track": rightPanelCollapsed ? "36px" : `${panelSizes.right}px`,
+        "--left-panel-track-min": leftPanelCollapsed ? "36px" : "170px",
+        "--right-panel-track-min": rightPanelCollapsed ? "36px" : "270px",
         "--bottom-drawer-height": `${panelSizes.bottom}px`,
         "--assistant-prompt-height": `${panelSizes.assistantPrompt}px`,
       } as React.CSSProperties}
@@ -1582,11 +1826,32 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       </header>
 
       <section className="workspace">
-        <aside className={`parts-panel ${mobilePanel === "library" ? "mobile-open" : ""}`} id="components-panel">
+        <aside className={`parts-panel ${mobilePanel === "library" ? "mobile-open" : ""} ${leftPanelCollapsed ? "is-collapsed" : ""}`} id="components-panel">
+          <button
+            type="button"
+            className="panel-rail-toggle"
+            onClick={() => setLeftPanelCollapsed(false)}
+            aria-label="Expand Components panel"
+            aria-expanded={false}
+            aria-controls="components-panel"
+            title="Expand Components panel"
+          >
+            <span className="panel-rail-chevron" aria-hidden="true">›</span>
+            <span className="panel-rail-label">Components</span>
+          </button>
           <div className="panel-heading">
             <div><span className="eyebrow">Library</span><h2>Components</h2></div>
             <div className="panel-heading-actions">
               <span className="count-badge">{SUPPORTED_COMPONENT_TYPES.length}</span>
+              <button
+                type="button"
+                className="panel-collapse-button"
+                onClick={() => setLeftPanelCollapsed(true)}
+                aria-label="Minimize Components panel"
+                aria-expanded={!leftPanelCollapsed}
+                aria-controls="components-panel"
+                title="Minimize Components panel"
+              >‹</button>
               <button className="mobile-panel-close" onClick={() => setMobilePanel(null)} aria-label="Close component library">×</button>
             </div>
           </div>
@@ -1630,6 +1895,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
         <section className="canvas-column">
           <div className="canvas-toolbar">
+            {showRobotView ? (
+              <div className="tool-group robot-tool-group">
+                <span className="robot-tool-group-note">Kinematic 3D preview</span>
+              </div>
+            ) : (
             <div className="tool-group">
               <button className={`tool ${canvasTool === "select" && !spaceHeld ? "active" : ""}`} onClick={() => setCanvasTool("select")} aria-label="Select" title="Select, move, or drag a box around parts">↖ <span>Select</span></button>
               <button className={`tool ${canvasTool === "pan" || spaceHeld || panDrag ? "active" : ""}`} onClick={() => setCanvasTool("pan")} aria-label="Pan" title="Drag empty canvas to pan, or drag a component to move it. Middle-drag or hold Space to pan anywhere.">✋ <span>Pan</span></button>
@@ -1639,22 +1909,64 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 <span>Connections</span>
               </button>
             </div>
+            )}
             <div className="mobile-panel-buttons" aria-label="Workspace panels">
               <button onClick={() => setMobilePanel("library")} aria-controls="components-panel" aria-expanded={mobilePanel === "library"}>Components</button>
               <button onClick={() => { setSideTab("assistant"); setMobilePanel("assistant"); }} aria-controls="ai-panel" aria-expanded={mobilePanel === "assistant"}>AI assistant</button>
             </div>
             <div className="canvas-title">
-              <strong>Schematic</strong><span>{project.components.length} parts · {project.connections.length} wires</span>
-              {wireRoutingError && <small className="wire-routing-error" role="status" aria-live="polite">{wireRoutingError}</small>}
+              <div className="view-switch" role="tablist" aria-label="Workspace view">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!showRobotView}
+                  className={!showRobotView ? "active" : ""}
+                  onClick={() => setWorkspaceView("schematic")}
+                >
+                  Schematic
+                </button>
+                {robotModel && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={showRobotView}
+                    className={showRobotView ? "active" : ""}
+                    onClick={() => setWorkspaceView("robot")}
+                  >
+                    3D Robot
+                  </button>
+                )}
+              </div>
+              <span>{showRobotView && robotModel ? `${robotModel.links.length} links · ${robotModel.joints.length} joints` : `${project.components.length} parts · ${project.connections.length} wires`}</span>
+              {!showRobotView && wireRoutingError && <small className="wire-routing-error" role="status" aria-live="polite">{wireRoutingError}</small>}
             </div>
+            {showRobotView ? (
+              <div className="zoom-controls robot-zoom-placeholder" aria-hidden="true" />
+            ) : (
             <div className="zoom-controls">
               <button onClick={() => zoomAt(zoom - 0.1)} title="Zoom out">−</button>
               <span>{Math.round(zoom * 100)}%</span>
               <button onClick={() => zoomAt(zoom + 0.1)} title="Zoom in">+</button>
               <button onClick={fitCanvas} title="Fit all components">⊙</button>
             </div>
+            )}
           </div>
 
+          {showRobotView && robotModel ? (
+            <div className="canvas-viewport robot-view-host">
+              <RobotViewport
+                model={robotModel}
+                getLiveAngles={getRobotAngles}
+                jointStatus={robotJointStatus}
+                potentiometers={robotPots}
+                onPotentiometerInput={previewPotValue}
+                onPotentiometerCommit={commitPotValue}
+                onPotentiometerCancel={cancelPotValuePreview}
+                onPotentiometerGestureStart={handlePotentiometerGestureStart}
+                onViewportStatus={setRobotViewportStatus}
+              />
+            </div>
+          ) : (
           <div
             ref={viewportRef}
             className={`canvas-viewport ${panDrag ? "is-panning" : ""} ${spaceHeld ? "space-pan" : ""} ${marquee ? "is-selecting" : ""}`}
@@ -1744,7 +2056,9 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                   : undefined;
                 const lcdState = component.type === "lcd-16x2" ? snapshot.lcds[0] : undefined;
                 const electricalState = snapshot.componentStates[component.id];
-                const servoCommandActive = Boolean(servoState && electricalState?.powered);
+                // Plain `servo` components have no electrical state entry in the solver; only an explicit
+                // powered:false counts as unpowered (mirrors resolveJointCommands in the robotics bridge).
+                const servoCommandActive = Boolean(servoState && electricalState?.powered !== false);
                 const servoAngle = servoCommandActive ? servoState!.angle : Number(component.properties?.angle ?? 90);
                 const symbolProperties = isServo
                   ? { ...component.properties, angle: servoAngle, __servoCommandActive: servoCommandActive }
@@ -1771,10 +2085,20 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                       ...(isDragging ? { transition: "none" } : {})
                     } as React.CSSProperties}
                     onPointerDown={(event) => beginDrag(event, component)}
-                    onDoubleClick={() => { setSelectedIds([component.id]); setSideTab("inspector"); }}
+                    onDoubleClick={() => { setSelectedIds([component.id]); setSideTab("inspector"); setRightPanelCollapsed(false); }}
                   >
                     <div className="symbol-caption"><strong>{component.label}</strong><small>{component.type === "arduino-uno" ? "ARDUINO UNO R3" : definition?.displayName}</small></div>
                     <SchematicSymbol type={component.type} properties={symbolProperties} powered={isPowered || isBoardType(component.type)} simulationStatus={snapshot.status} playbackSpeed={snapshot.speed} zoom={zoom} />
+                    {component.type === "potentiometer" && (
+                      <PotentiometerKnob
+                        value={potValueFromComponent(component)}
+                        label={component.label || "Potentiometer"}
+                        onInput={(value) => previewPotValue(component.id, value)}
+                        onCommit={(value) => commitPotValue(component.id, value)}
+                        onCancel={() => cancelPotValuePreview(component.id)}
+                        onInteractStart={() => setSelectedIds([component.id])}
+                      />
+                    )}
                     {(() => { const isBoard = isBoardType(component.type); const hasArtwork = hasHardwareArtwork(component.type); const showLabels = !definition?.symbol || isBoard || hasArtwork; return <div className="schematic-pin-layer">
                     {definition?.pins.map((pin) => {
                         const localPoint = pinPosition({ ...component, x: 0, y: 0, rotation: 0 }, pin.id, definition);
@@ -1829,9 +2153,23 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             </div>
             <div ref={panReadoutRef} className="pan-readout" aria-hidden="true">X {Math.round(-pan.x / zoom)} &nbsp; Y {Math.round(-pan.y / zoom)}</div>
           </div>
+          )}
         </section>
 
-        <aside className={`ai-panel ${mobilePanel === "assistant" ? "mobile-open" : ""}`} id="ai-panel">
+        <aside className={`ai-panel ${mobilePanel === "assistant" ? "mobile-open" : ""} ${rightPanelCollapsed ? "is-collapsed" : ""}`} id="ai-panel">
+          <button
+            type="button"
+            className="panel-rail-toggle"
+            onClick={() => setRightPanelCollapsed(false)}
+            aria-label={`Expand ${sideTab === "assistant" ? "AI assistant" : "Inspector"} panel`}
+            aria-expanded={false}
+            aria-controls="ai-panel"
+            title={`Expand ${sideTab === "assistant" ? "AI assistant" : "Inspector"} panel`}
+          >
+            <span className="panel-rail-chevron" aria-hidden="true">‹</span>
+            <span className="panel-rail-icon" aria-hidden="true">{sideTab === "assistant" ? "✦" : "⌕"}</span>
+            <span className="panel-rail-label">{sideTab === "assistant" ? "AI assistant" : "Inspector"}</span>
+          </button>
           <button
             type="button"
             role="separator"
@@ -1851,6 +2189,15 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
           <div className="side-tabs" role="tablist">
             <button className={sideTab === "assistant" ? "active" : ""} onClick={() => setSideTab("assistant")}>AI assistant <span className="spark">✦</span></button>
             <button className={sideTab === "inspector" ? "active" : ""} onClick={() => setSideTab("inspector")}>Inspector</button>
+            <button
+              type="button"
+              className="panel-collapse-button"
+              onClick={() => setRightPanelCollapsed(true)}
+              aria-label="Minimize AI assistant panel"
+              aria-expanded={!rightPanelCollapsed}
+              aria-controls="ai-panel"
+              title="Minimize AI assistant panel"
+            >›</button>
             <button className="mobile-panel-close" onClick={() => setMobilePanel(null)} aria-label="Close AI assistant">×</button>
           </div>
 
@@ -2076,10 +2423,31 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
         )}
         <div className="drawer-bar">
           <div className="bottom-tabs">
-            <button className={bottomTab === "code" ? "active" : ""} onClick={() => { setBottomTab("code"); setBottomOpen(true); }}>Sketch.ino <span className="language-dot">C++</span></button>
+            <button
+              type="button"
+              className={`${bottomTab === "code" ? "active" : ""}${bottomOpen ? "" : " collapsed"}`}
+              onClick={() => toggleBottomPanel("code")}
+              aria-expanded={bottomOpen && bottomTab === "code"}
+              aria-controls="bottom-drawer"
+              title={bottomOpen && bottomTab === "code" ? "Minimize bottom panel" : "Open Sketch.ino"}
+            >Sketch.ino <span className="language-dot">C++</span></button>
             {boards.length > 0 && <label className="sketch-board-select"><span>Board</span><select aria-label="Board sketch" value={activeBoard?.id ?? ""} onChange={event => switchSketchBoard(event.target.value)}>{boards.map(board => <option key={board.id} value={board.id}>{board.label}</option>)}</select></label>}
-            <button className={bottomTab === "serial" ? "active" : ""} onClick={() => { setBottomTab("serial"); setBottomOpen(true); }}>Serial monitor <i>{snapshot.serial.length}</i></button>
-            <button className={bottomTab === "problems" ? "active" : ""} onClick={() => { setBottomTab("problems"); setBottomOpen(true); }}>Problems <i className={problemMessages.some((message) => message.severity === "error") ? "error" : ""}>{problemMessages.length}</i></button>
+            <button
+              type="button"
+              className={`${bottomTab === "serial" ? "active" : ""}${bottomOpen ? "" : " collapsed"}`}
+              onClick={() => toggleBottomPanel("serial")}
+              aria-expanded={bottomOpen && bottomTab === "serial"}
+              aria-controls="bottom-drawer"
+              title={bottomOpen && bottomTab === "serial" ? "Minimize bottom panel" : "Open Serial monitor"}
+            >Serial monitor <i>{snapshot.serial.length}</i></button>
+            <button
+              type="button"
+              className={`${bottomTab === "problems" ? "active" : ""}${bottomOpen ? "" : " collapsed"}`}
+              onClick={() => toggleBottomPanel("problems")}
+              aria-expanded={bottomOpen && bottomTab === "problems"}
+              aria-controls="bottom-drawer"
+              title={bottomOpen && bottomTab === "problems" ? "Minimize bottom panel" : "Open Problems"}
+            >Problems <i className={problemMessages.some((message) => message.severity === "error") ? "error" : ""}>{problemMessages.length}</i></button>
           </div>
           <div className="simulation-controls">
             <span className={`sim-status ${snapshot.status}`}><i></i>{statusLabel(snapshot)}</span>
@@ -2087,7 +2455,15 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             <button className="control-button" onClick={() => simulator.reset()} title="Reset">↺</button>
             <button className="control-button" onClick={() => simulator.step()} title="Step">↦</button>
             <button className={`run-button ${snapshot.status === "running" ? "pause" : ""}`} onClick={runOrPause}>{snapshot.status === "running" ? "Ⅱ  Pause" : "▶  Run simulation"}</button>
-            <button className="drawer-toggle" onClick={() => setBottomOpen((open) => !open)}>{bottomOpen ? "⌄" : "⌃"}</button>
+            <button
+              type="button"
+              className="drawer-toggle"
+              onClick={() => setBottomOpen((open) => !open)}
+              aria-label={bottomOpen ? "Minimize bottom panel" : "Expand bottom panel"}
+              aria-expanded={bottomOpen}
+              aria-controls="bottom-drawer"
+              title={bottomOpen ? "Minimize bottom panel" : "Expand bottom panel"}
+            >{bottomOpen ? "⌄" : "⌃"}</button>
           </div>
         </div>
 
