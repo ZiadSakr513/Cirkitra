@@ -1,6 +1,7 @@
 import { solveCircuit } from "./circuit-state.ts";
 import { DeviceRuntime, type DeviceValue, type I2cPeerEndpoint } from "./devices.ts";
 import { deriveMotorSupplyLoads, type MotorSupplyLoad } from "./motor-loads.ts";
+import type { ServoSupplyLoad } from "./servo-loads.ts";
 import { deviceInstances, splitDeviceArguments, DEVICE_CONSTANTS } from "./device-api.ts";
 import type { CircuitProject } from "../circuit/types.ts";
 import { COMPONENT_CATALOG } from "../circuit/catalog.ts";
@@ -123,6 +124,7 @@ export class ArduinoSimulator {
   private devices?: DeviceRuntime;
   private project?: CircuitProject;
   private motorLoads: readonly MotorSupplyLoad[] = [];
+  private robotServoLoads: readonly ServoSupplyLoad[] = [];
   private compiled: CompiledArduinoSketch;
   private status: SimulatorStatus = "idle";
   private phase: SimulatorPhase = "setup";
@@ -236,6 +238,10 @@ export class ArduinoSimulator {
   injectPacket(componentId: string, payload: string) {
     if (this.status !== "running") return false;
     const delivered = this.devices?.injectPacket(componentId, payload) ?? false; this.commit(); return delivered;
+  }
+  /** External robotics electrical demand for servo power pins (live, no reset). */
+  setRobotServoLoads(loads: readonly ServoSupplyLoad[] = []) {
+    this.robotServoLoads = loads.map((load) => ({ ...load }));
   }
   getSnapshot = (): SimulatorSnapshot => this.snapshot;
 
@@ -586,7 +592,7 @@ export class ArduinoSimulator {
       ...this.networkBoardPins,
       ...(this.boardComponentId ? { [this.boardComponentId]: this.pins } : {}),
     };
-    this.devices.tick(this.timeMs, this.pins, this.motorLoads, boardPins, [...this.servos.values()]);
+    this.devices.tick(this.timeMs, this.pins, this.motorLoads, boardPins, [...this.servos.values()], this.robotServoLoads);
     const solve = () => solveCircuit(project, { ...snapshot, pins: this.pins, boardPins, primaryBoardId: this.boardComponentId, primaryBoardType: this.boardId, timeMs: this.timeMs, componentStates: devices.states, deviceDrives: devices.drives, deviceBridges: devices.bridges });
     let solution = solve();
     const nextMotorLoads = deriveMotorSupplyLoads(project, solution.componentStates);
@@ -594,7 +600,7 @@ export class ArduinoSimulator {
       this.motorLoads = nextMotorLoads;
       // Re-solve DC power at the same simulated instant so the supply meter
       // and battery charge see motor demand immediately, without advancing time.
-      devices.tick(this.timeMs, this.pins, this.motorLoads, boardPins, [...this.servos.values()]);
+      devices.tick(this.timeMs, this.pins, this.motorLoads, boardPins, [...this.servos.values()], this.robotServoLoads);
       solution = solve();
     }
     const digitalInputs = this.boardComponentId ? solution.boardDigitalInputs[this.boardComponentId] : solution.digitalInputs;

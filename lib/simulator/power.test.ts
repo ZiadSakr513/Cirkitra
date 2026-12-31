@@ -71,3 +71,44 @@ test("conflicting sources identify both components, voltages, and the shared net
   assert.match(diagnostic.message, /nine.*9 V/);
   assert.match(diagnostic.message, /nets/);
 });
+
+test("supply series resistance droops terminal voltage under servo current draw", () => {
+  const { project, add, wire, runtime } = circuit();
+  add("source", "dc-supply", { voltage: 5, outputResistance: 1 });
+  add("servo", "sg90-servo");
+  wire("source", "+", "servo", "VCC");
+  wire("servo", "GND", "source", "-");
+  wire("source", "-", "gnd", "GND");
+  const load = { componentId: "servo", currentA: 1, stalled: false, overCurrent: false, brownout: false, weakSupply: false };
+
+  const unloaded = runtime.solve(project, 0);
+  close(unloaded.voltage("source", "+")!, 5);
+  close(unloaded.current("source"), 0);
+  close(unloaded.states.source.readings!.voltage, 5);
+
+  const loaded = runtime.solve(project, 0, {}, {}, [], [], [load]);
+  close(loaded.voltage("source", "+")!, 4);
+  close(loaded.voltage("servo", "VCC")!, 4);
+  close(loaded.current("source"), 1);
+  close(loaded.states.source.readings!.voltage, 4);
+  assert.deepEqual(loaded.diagnostics, []);
+
+  project.components.find(component => component.id === "source")!.properties = { voltage: 5, outputResistance: 0 };
+  const ideal = runtime.solve(project, 0, {}, {}, [], [], [load]);
+  close(ideal.voltage("source", "+")!, 5);
+  close(ideal.current("source"), 1);
+});
+
+test("battery internal resistance and nested series sources solve without conflicts", () => {
+  const { project, add, wire, runtime } = circuit();
+  add("cell", "battery-cell", { initialSoc: 50, capacityMah: 1000, internalResistance: 0.5 });
+  add("load", "dc-load", { resistance: 1 });
+  wire("cell", "+", "load", "+");
+  wire("load", "-", "cell", "-");
+  wire("cell", "-", "gnd", "GND");
+  const result = runtime.solve(project, 0);
+  assert.deepEqual(result.diagnostics, []);
+  close(result.states.cell.readings!.voltage, 2.4);
+  close(result.current("cell"), 2.4);
+  close(result.current("load"), 2.4);
+});

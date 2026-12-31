@@ -10,6 +10,7 @@ import { Sht31Model } from "./sht31.ts";
 import { OneWireRuntime, sensorRom } from "./one-wire.ts";
 import { PowerRuntime, type PowerResult } from "./power.ts";
 import type { MotorSupplyLoad } from "./motor-loads.ts";
+import type { ServoSupplyLoad } from "./servo-loads.ts";
 import { STATEFUL_MODEL_TYPES } from "./stateful-models.ts";
 import { getBoardProfile } from "../circuit/boards.ts";
 import { SCREENSHOT_COMPONENT_CONFIG } from "../circuit/screenshot-components.ts";
@@ -83,6 +84,8 @@ export class DeviceRuntime {
   private chargerLastTick = new Map<string, number>();
   private chargerModes = new Map<string, number>();
   private chargerEnabled = new Map<string, boolean>();
+  private appliedServoLoads = new Map<string, ServoSupplyLoad>();
+  private lastServoLoadTimeMs: number | null = null;
   pendingDelayMs = 0;
   private wiring!: DeviceWiring;
   private wireAddress = 0;
@@ -136,7 +139,7 @@ export class DeviceRuntime {
     this.source = source; this.instances = deviceInstances(source, this.boardId); this.bindings.clear(); this.constructors.clear(); this.memory.clear(); this.values.clear();
     this.states = {}; this.drives = []; this.bridges = []; this.time = 0; this.diagnostics.length = 0;
     this.power.reset(); this.powerControls = {}; this.charging = {}; this.protectionSince.clear(); this.protectionLatched.clear(); this.chargerElapsed.clear(); this.chargerLastTick.clear(); this.chargerModes.clear(); this.chargerEnabled.clear(); this.pendingDelayMs = 0;
-    this.wireTx = []; this.wireRx = []; this.wireMasterTransmitting = false; this.wirePeripheralAddress = undefined; this.wirePeripheralTx = []; this.wirePeripheralRx = []; this.wireOnReceive = false; this.wireOnRequest = false; this.spiAddress = undefined; this.spiSelected = undefined; this.uartRx.clear(); this.uartTx = []; this.wifiConnected = false; this.udpSockets.clear(); this.udpPackets = []; this.radioPins = [10, 9, 2]; this.oneWire.reset(); this.shtSensors.clear(); this.radios.clear(); this.zigbees.clear(); this.responseDecoders.clear(); this.gauges.clear(); this.sdMounted = undefined; this.sdHandles.clear(); this.pendingSdFile = undefined;
+    this.wireTx = []; this.wireRx = []; this.wireMasterTransmitting = false; this.wirePeripheralAddress = undefined; this.wirePeripheralTx = []; this.wirePeripheralRx = []; this.wireOnReceive = false; this.wireOnRequest = false; this.spiAddress = undefined; this.spiSelected = undefined; this.uartRx.clear(); this.uartTx = []; this.wifiConnected = false; this.udpSockets.clear(); this.udpPackets = []; this.radioPins = [10, 9, 2]; this.oneWire.reset(); this.shtSensors.clear(); this.radios.clear(); this.zigbees.clear(); this.responseDecoders.clear(); this.gauges.clear(); this.sdMounted = undefined; this.sdHandles.clear(); this.pendingSdFile = undefined; this.appliedServoLoads.clear(); this.lastServoLoadTimeMs = null;
     for (const c of this.project.components) if (STATEFUL_PARTS.includes(c.type)) { const m = memory(); if (c.type !== "mcp23017") m.registers.fill(0); const count = Number(SCREENSHOT_COMPONENT_CONFIG[c.type]?.details.pixelCount ?? 8); if (SCREENSHOT_COMPONENT_CONFIG[c.type]?.family === "pixel") { m.pixelBuffer = Array.from({ length: count }, () => ({ r: 0, g: 0, b: 0 })); m.pixels = Array.from({ length: count }, () => ({ r: 0, g: 0, b: 0 })); } this.memory.set(c.id, m); }
     for (const match of source.matchAll(/\b(?:const\s+)?(?:unsigned\s+)?(byte|u?int(?:8|16|32|64)_t|int|long|short|size_t|float|double|char)\s+([A-Za-z_]\w*)\s*((?:\[[^\]]*\]\s*)+)\s*=\s*([^;]+);/g)) {
       const [, type, name, , initializer] = match;
@@ -398,10 +401,34 @@ export class DeviceRuntime {
     if (candidates.length > 1) { this.error("I2C_ADDRESS_CONFLICT", `Multiple connected devices respond at 0x${address.toString(16)}. Change address straps or isolate a mux channel.`); return undefined; }
     return candidates[0];
   }
-  tick(timeMs: number, pins: readonly UnoPinState[], motorLoads: readonly MotorSupplyLoad[] = [], boardPins?: SimulatorSnapshot["boardPins"], servos: readonly ServoState[] = []) {
+  /** Smooth servo current demand so supply droop and brownout recovery do not chatter. */
+  private smoothServoLoads(loads: readonly ServoSupplyLoad[], timeMs: number): ServoSupplyLoad[] {
+    const elapsedSec = this.lastServoLoadTimeMs === null ? 0 : Math.max(0, (timeMs - this.lastServoLoadTimeMs) / 1000);
+    if (this.lastServoLoadTimeMs !== null && timeMs < this.lastServoLoadTimeMs) {
+      this.appliedServoLoads.clear();
+    }
+    this.lastServoLoadTimeMs = timeMs;
+    const alpha = elapsedSec > 0 ? 1 - Math.exp(-elapsedSec / 0.08) : 0;
+    const next = new Map<string, ServoSupplyLoad>();
+    const result: ServoSupplyLoad[] = [];
+    for (const load of loads) {
+      const target = Number.isFinite(load.currentA) ? Math.max(0, Math.min(20, load.currentA)) : 0;
+      const previous = this.appliedServoLoads.get(load.componentId);
+      let currentA = previous === undefined ? target : previous.currentA + (target - previous.currentA) * alpha;
+      if (target === 0 && currentA < 1e-6) currentA = 0;
+      const smoothed: ServoSupplyLoad = { ...load, currentA };
+      next.set(load.componentId, smoothed);
+      result.push(smoothed);
+    }
+    this.appliedServoLoads = next;
+    return result;
+  }
+
+  tick(timeMs: number, pins: readonly UnoPinState[], motorLoads: readonly MotorSupplyLoad[] = [], boardPins?: SimulatorSnapshot["boardPins"], servos: readonly ServoState[] = [], servoLoads: readonly ServoSupplyLoad[] = []) {
     this.time = timeMs;
+    const activeServoLoads = this.smoothServoLoads(servoLoads, timeMs);
     // A switch's own upstream connection is checked before publishing downstream bridges.
-    this.powerResult = this.power.solve(this.project, timeMs, this.powerControls, this.charging, motorLoads);
+    this.powerResult = this.power.solve(this.project, timeMs, this.powerControls, this.charging, motorLoads, [], activeServoLoads);
     for (const diagnostic of this.powerResult.diagnostics) this.error(diagnostic.code, diagnostic.message);
     this.wiring = new DeviceWiring(this.project, pins, [], this.powerResult.voltage, boardPins, this.boardComponentId, this.boardId);
     this.bridges = [];
@@ -456,7 +483,7 @@ export class DeviceRuntime {
     }
     // Re-solve once at the same simulated instant with relay, switch, diode,
     // transistor, and driver contacts folded into the actual supply network.
-    this.powerResult = this.power.solve(this.project, timeMs, this.powerControls, this.charging, motorLoads, this.bridges);
+    this.powerResult = this.power.solve(this.project, timeMs, this.powerControls, this.charging, motorLoads, this.bridges, activeServoLoads);
     for (const diagnostic of this.powerResult.diagnostics) this.error(diagnostic.code, diagnostic.message);
     this.wiring = new DeviceWiring(this.project, pins, this.bridges, this.powerResult.voltage, boardPins, this.boardComponentId, this.boardId);
     this.oneWire.tick(this.project, this.wiring, timeMs);
@@ -594,6 +621,7 @@ export class DeviceRuntime {
       this.states[c.id] = { type: c.type, powered: statePowered, readings: statePowered && powered && !m.sleeping && readyForReading && (!rtc || rtcConnected) && (!sd || cardPresent && sdConnected) && (!rfid || rfidConnected) ? readings : {}, status: !powered ? "Unpowered" : rtc ? rtcConnected ? "Running" : "I2C disconnected" : sd ? !cardPresent ? "No card" : !sdConnected ? "SPI disconnected" : this.sdMounted === c.id ? "Mounted" : "Ready" : rfid ? rfidStatus : encoder ? !encoderPinsPresent ? "Connect CLK and DT" : `Position ${numeric(c, "position", 0)}` : keypad ? !keypadWired ? "Wire all row and column pins" : keyName ? `Key ${keyName} pressed` : "Ready" : relay ? relayInput === undefined ? "Control floating" : relayInput < 0.8 ? "Energized · COM–NO" : "Released · COM–NC" : m.sleeping ? "Sleeping" : m.readyAt > timeMs ? "Measuring" : c.type === "bh1750-sen0097" && !m.initialized ? "Standby" : display ? !m.initialized ? "Standby" : m.displayOn ? "Displaying" : "Ready" : pixelStrip ? !m.initialized ? "Ready" : !dataConnected ? "Data disconnected" : m.pixels.some(pixel => pixel.r || pixel.g || pixel.b) ? "Displaying" : "Ready" : m.initialized ? "Ready" : "Powered", packets: m.packets.map(p => ({ ...p })), ...(display ? { display: powered && m.initialized && m.displayOn ? [...m.displayText] : [] } : {}), ...(pixelStrip ? { pixels: powered && m.initialized && dataConnected ? m.pixels.map(pixel => ({ ...pixel })) : m.pixels.map(() => ({ r: 0, g: 0, b: 0 })) } : {}) };
     }
     this.tickScreenshotModels(timeMs, servos);
+    this.tickLegacyServos(servos);
     this.stepperDrivers();
     for (const c of this.project.components.filter(c => c.type === "rfm95w")) {
       const model = this.lora(c), powered = this.powered(c);
@@ -641,6 +669,51 @@ export class DeviceRuntime {
     this.drive(c, "Q7S", (m.shift >> 7) & 1);
     if (this.wiring.voltage(c.id, "OE") === 0) for (let i = 0; i < 8; i++) this.drive(c, `Q${i}`, (m.latch >> i) & 1);
   }
+  /** Servo supply presence is wiring-based; voltage magnitude drives torque scaling. */
+  private servoSupply(c: CircuitComponent): { powered: boolean; voltage: number } {
+    const vcc = this.wiring.voltage(c.id, "VCC");
+    const gnd = this.wiring.voltage(c.id, "GND");
+    const powered = vcc !== undefined && gnd !== undefined && Math.abs(gnd) < 0.1 && vcc - gnd > 0.5;
+    return { powered, voltage: powered ? Math.max(0, vcc - gnd) : 0 };
+  }
+
+  private applyServoState(c: CircuitComponent, angle: number, attached: boolean) {
+    const supply = this.servoSupply(c);
+    const signal = supply.powered && attached;
+    const load = this.appliedServoLoads.get(c.id);
+    const readings: Record<string, number> = {
+      angle: signal ? angle : clamp(numeric(c, "angle", 90), 0, 180),
+      signal: Number(signal),
+      voltage: supply.voltage,
+      current: supply.powered ? load?.currentA ?? 0 : 0,
+      availableTorque: supply.powered ? load?.availableTorqueNm ?? 0 : 0,
+    };
+    const status = !supply.powered
+      ? "Unpowered"
+      : !attached
+        ? "Signal disconnected"
+        : load?.brownout
+          ? "Brownout"
+          : load?.stalled
+            ? "Stalled"
+            : load?.overCurrent
+              ? "Over-current"
+              : load?.weakSupply
+                ? "Weak supply"
+                : "Tracking sketch command";
+    this.states[c.id] = { type: c.type, powered: supply.powered, status, readings };
+  }
+
+  private tickLegacyServos(servos: readonly ServoState[]) {
+    for (const c of this.project.components.filter(component => component.type === "servo")) {
+      const attached = servos.find(item => item.attached && item.pin >= 0
+        && (!item.boardId || item.boardId === this.boardId)
+        && (!item.boardComponentId || item.boardComponentId === this.boardComponentId)
+        && this.wiring.boardConnected(c.id, "SIG", item.pin));
+      this.applyServoState(c, attached ? attached.angle : clamp(numeric(c, "angle", 90), 0, 180), Boolean(attached));
+    }
+  }
+
   private tickScreenshotModels(timeMs: number, servos: readonly ServoState[]) {
     for (const c of this.project.components) {
       const config = SCREENSHOT_COMPONENT_CONFIG[c.type];
@@ -741,7 +814,9 @@ export class DeviceRuntime {
         else status = "Sensor ready";
         if (c.type === "as5600-magnetic-encoder" && powered) {
           const angle = clamp(numeric(c, "angleDeg", 0), 0, 360); readings.angleDeg = angle;
-          if (this.wiring.wired(c.id, "OUT")) this.drive(c, "OUT", angle / 360);
+          const analogWired = this.wiring.wired(c.id, "OUT");
+          if (analogWired) this.drive(c, "OUT", angle / 360);
+          status = bus ? "I²C ready" : analogWired ? "Analog angle output" : "I²C disconnected";
         }
       } else if (family === "pixel") {
         const count = Number(details.pixelCount ?? 8);
@@ -772,10 +847,8 @@ export class DeviceRuntime {
         status = !powered ? "Unpowered" : !bus ? spiDisplay ? "SPI disconnected" : c.type === "sh1107-oled-128x128" ? "I²C disconnected" : "Control disconnected" : c.type === "max7219-8x8-matrix" && m.registers[0x0c] !== 1 ? "Shutdown" : m.initialized && m.displayOn ? "Displaying" : "Ready";
       } else if (family === "actuator" && (c.type === "mg996r-servo" || c.type === "sg90-servo")) {
         const servo = servos.find(item => item.attached && item.pin >= 0 && (!item.boardId || item.boardId === this.boardId) && (!item.boardComponentId || item.boardComponentId === this.boardComponentId) && this.wiring.boardConnected(c.id, "SIG", item.pin));
-        const signal = Boolean(powered && servo);
-        const angle = signal ? clamp(servo!.angle, 0, 180) : clamp(numeric(c, "angle", 90), 0, 180);
-        readings.angle = angle; readings.signal = Number(signal);
-        status = !powered ? "Unpowered" : !servo ? "Signal disconnected" : "Tracking sketch command";
+        this.applyServoState(c, servo ? servo.angle : clamp(numeric(c, "angle", 90), 0, 180), Boolean(servo));
+        continue;
       } else if (family === "actuator") {
         const current = Math.abs(this.powerResult?.current(c.id) ?? 0);
         const active = powered && current > 1e-6;

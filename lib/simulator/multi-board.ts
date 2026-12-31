@@ -4,6 +4,7 @@ import type { CircuitProject } from "../circuit/types.ts";
 import { resolveComponentBoardPinEndpoints, solveCircuit } from "./circuit-state.ts";
 import { DeviceWiring } from "./device-wiring.ts";
 import { ArduinoSimulator } from "./engine.ts";
+import type { ServoSupplyLoad } from "./servo-loads.ts";
 import type { ArduinoSimulatorOptions, SimulatorDiagnostic, SimulatorListener, SimulatorSnapshot } from "./types.ts";
 
 function liveTopologySignature(project: CircuitProject): string {
@@ -32,6 +33,7 @@ export class MultiBoardSimulator {
   private fallback: ArduinoSimulator;
   private listeners = new Set<SimulatorListener>();
   private uartFaults = new Map<string, SimulatorDiagnostic>();
+  private robotServoLoads: readonly ServoSupplyLoad[] = [];
   private snapshot: SimulatorSnapshot;
 
   constructor(source = "", private readonly options: Omit<ArduinoSimulatorOptions, "boardId" | "boardComponentId"> = {}) {
@@ -54,6 +56,7 @@ export class MultiBoardSimulator {
       let runtime = this.runtimes.get(board.id);
       if (!runtime) {
         runtime = new ArduinoSimulator(source, { ...this.options, boardId: board.type, boardComponentId: board.id });
+        runtime.setRobotServoLoads(this.robotServoLoads);
         this.runtimes.set(board.id, runtime);
         this.unsubscribers.set(board.id, runtime.subscribe(() => this.publish()));
       }
@@ -180,6 +183,12 @@ export class MultiBoardSimulator {
     const delivered = [...this.runtimes.values()].some(runtime => runtime.injectPacket(componentId, payload));
     this.publish();
     return delivered;
+  }
+
+  /** Live robotics servo current demands shared by every board runtime. */
+  setRobotServoLoads(loads: readonly ServoSupplyLoad[] = []): void {
+    this.robotServoLoads = loads.map((load) => ({ ...load }));
+    for (const runtime of this.runtimes.values()) runtime.setRobotServoLoads(this.robotServoLoads);
   }
 
   private activeRuntime() { return this.activeBoardId ? this.runtimes.get(this.activeBoardId) : undefined; }

@@ -2,11 +2,21 @@ import type { CircuitComponent, CircuitProject } from "../circuit/types.ts";
 import { POWER_TERMINAL_GROUPS } from "../circuit/terminal-groups.ts";
 import type { SimulatedComponentState, SimulatorDiagnostic } from "./types.ts";
 import type { MotorSupplyLoad } from "./motor-loads.ts";
+import type { ServoSupplyLoad } from "./servo-loads.ts";
 import { getBoardProfile, isBoardType } from "../circuit/boards.ts";
 
 type Branch = { id: string; a: string; b: string; value: number };
 const key = (id: string, pin: string) => `${id}:${pin}`;
 const prop = (part: CircuitComponent, name: string, fallback: number) => Number(part.properties?.[name] ?? fallback);
+const SERVO_TYPES = new Set(["servo", "sg90-servo", "mg996r-servo"]);
+
+/** Series resistance of a DC source. Missing property means an ideal source. */
+function sourceResistance(part: CircuitComponent): number {
+  const key = part.type === "battery-cell" ? "internalResistance" : "outputResistance";
+  const raw = part.properties?.[key] ?? part.properties?.[part.type === "battery-cell" ? "outputResistance" : "internalResistance"];
+  const value = Number(raw ?? 0);
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
+}
 export interface PowerResult {
   voltage(id: string, pin: string): number | undefined;
   current(id: string): number;
@@ -86,7 +96,7 @@ export class PowerRuntime {
   private charge = new Map<string, number>();
   private lastTime = 0;
   reset() { this.charge.clear(); this.lastTime = 0; }
-  solve(project: CircuitProject, timeMs: number, controls: Readonly<Record<string, number>> = {}, charging: Readonly<Record<string, number>> = {}, motorLoads: readonly MotorSupplyLoad[] = [], bridges: readonly { componentId: string; from: string; to: string }[] = []): PowerResult {
+  solve(project: CircuitProject, timeMs: number, controls: Readonly<Record<string, number>> = {}, charging: Readonly<Record<string, number>> = {}, motorLoads: readonly MotorSupplyLoad[] = [], bridges: readonly { componentId: string; from: string; to: string }[] = [], servoLoads: readonly ServoSupplyLoad[] = []): PowerResult {
     const dt = Math.max(0, timeMs - this.lastTime) / 3600000; this.lastTime = timeMs;
     const parent = new Map<string, string>();
     const find = (p: string): string => { if (!parent.has(p)) parent.set(p, p); const root = parent.get(p)!; if (root === p) return p; const next = find(root); parent.set(p, next); return next; };
@@ -102,18 +112,32 @@ export class PowerRuntime {
     const node = (id: string, pin: string) => find(key(id, pin));
     const sources: Branch[] = []; const resistors: Branch[] = []; const currents: Branch[] = [];
     const add = (list: Branch[], c: CircuitComponent, a: string, b: string, value: number, suffix = "") => list.push({ id: c.id + suffix, a: node(c.id, a), b: node(c.id, b), value });
+    // A source with series resistance becomes a Thevenin branch: ideal source
+    // behind an internal node and resistor. Zero resistance stays ideal so
+    // existing ideal-rail conflict diagnostics are unchanged.
+    const addSource = (list: Branch[], c: CircuitComponent, a: string, b: string, value: number, suffix = "") => {
+      const resistance = sourceResistance(c);
+      const external = node(c.id, a);
+      const internal = `__source_internal:${c.id}:${suffix || a}`;
+      if (resistance > 0) {
+        list.push({ id: c.id + suffix, a: internal, b: node(c.id, b), value });
+        resistors.push({ id: `${c.id}${suffix}:internal`, a: internal, b: external, value: resistance });
+      } else {
+        list.push({ id: c.id + suffix, a: external, b: node(c.id, b), value });
+      }
+    };
     for (const c of project.components) {
       if (isBoardType(c.type)) {
         const profile = getBoardProfile(c.type)!;
         const groundPin = profile.groundPins[0] ?? "GND";
         Object.entries(profile.rails).forEach(([pin, volts]) => add(sources, c, pin, groundPin, volts, `:${pin}`));
       }
-      if (c.type === "dc-supply" && c.properties?.enabled !== false) add(sources, c, "+", "-", prop(c, "voltage", 5));
-      if (c.type === "battery-9v" && c.properties?.enabled !== false) add(sources, c, "+", "-", prop(c, "voltage", 9));
+      if (c.type === "dc-supply" && c.properties?.enabled !== false) addSource(sources, c, "+", "-", prop(c, "voltage", 5));
+      if (c.type === "battery-9v" && c.properties?.enabled !== false) addSource(sources, c, "+", "-", prop(c, "voltage", 9));
       if (c.type === "battery-cell") {
         if (!this.charge.has(c.id)) this.charge.set(c.id, Math.max(0, Math.min(100, prop(c, "initialSoc", 50))));
         const soc = this.charge.get(c.id)!;
-        add(sources, c, "+", "-", soc < 5 ? 2.5 + soc * 0.112 : 3 + 1.2 * soc / 100);
+        addSource(sources, c, "+", "-", soc < 5 ? 2.5 + soc * 0.112 : 3 + 1.2 * soc / 100);
         if (charging[c.id]) add(currents, c, "-", "+", charging[c.id], ":charge");
       }
       if (c.type === "resistor") add(resistors, c, "1", "2", Math.max(0.000001, prop(c, "resistance", 220)));
@@ -132,6 +156,11 @@ export class PowerRuntime {
       const motor = project.components.find(c => c.id === load.motorId);
       if (!driver || !motor || motor.type !== "dc-motor" || !Number.isFinite(load.current) || load.current <= 0) continue;
       currents.push({ id: `${driver.id}:motor:${motor.id}`, a: node(driver.id, load.supplyPin), b: node(driver.id, load.returnPin), value: load.current });
+    }
+    for (const load of servoLoads) {
+      const servo = project.components.find(c => c.id === load.componentId);
+      if (!servo || !SERVO_TYPES.has(servo.type) || !Number.isFinite(load.currentA) || load.currentA <= 0) continue;
+      currents.push({ id: `servo:${servo.id}`, a: node(servo.id, "VCC"), b: node(servo.id, "GND"), value: Math.min(20, load.currentA) });
     }
     // Only grounded connected subgraphs are solvable; isolated nodes remain floating.
     const graph = new Map<string, Set<string>>();
