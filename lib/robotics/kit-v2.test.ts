@@ -235,6 +235,45 @@ test("vertical rails on horizontal prismatic axes are rejected with a rail-orien
   assert.equal(valid.ok, true, valid.ok ? "" : JSON.stringify(valid.issues));
 });
 
+test("prismatic slides without a guide across travel are rejected as floating carriages", async () => {
+  const floating = structuredClone(CARTESIAN_3DOF);
+  const yCarriage = floating.links.find((link) => link.id === "y_carriage")!;
+  yCarriage.parts = yCarriage.parts.filter((part) => part.kind !== "rail");
+  const circuit = circuitFrom([["servo_x", "servo"], ["servo_y", "servo"], ["servo_z", "servo"]]);
+  const result = await validateGeneratedRobot(floating, {
+    circuitProject: circuit,
+    prompt: "Create a 3-axis Cartesian gantry",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.ok(
+      result.issues.some((issue) => /prismatic joint "z_axis" child link "z_tool" detaches from parent "y_carriage".*float in mid-air/.test(issue)),
+      JSON.stringify(result.issues),
+    );
+  }
+  // A short guide that only covers home still detaches at the travel limit.
+  const shortGuide = structuredClone(CARTESIAN_3DOF);
+  const guide = shortGuide.links.find((link) => link.id === "y_carriage")!.parts.find((part) => part.kind === "rail");
+  assert.equal(guide?.kind, "rail");
+  if (guide?.kind === "rail") guide.length = 0.05;
+  const shortResult = await validateGeneratedRobot(shortGuide, {
+    circuitProject: circuit,
+    prompt: "Create a 3-axis Cartesian gantry",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(shortResult.ok, false);
+  if (!shortResult.ok) {
+    assert.ok(shortResult.issues.some((issue) => /detaches from parent "y_carriage" at 0\.09 m travel/.test(issue)), JSON.stringify(shortResult.issues));
+  }
+  const valid = await validateGeneratedRobot(CARTESIAN_3DOF, {
+    circuitProject: circuit,
+    prompt: "Create a 3-axis Cartesian gantry",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(valid.ok, true, valid.ok ? "" : JSON.stringify(valid.issues));
+});
+
 test("wheel, rod and rail parts derive valid physical properties", () => {
   const link = {
     id: "parts",

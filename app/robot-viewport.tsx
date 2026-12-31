@@ -639,6 +639,7 @@ export function RobotViewport({
     applyGripperVisuals();
     const linkById = new Map(model.links.map((link) => [link.id, link]));
     for (const joint of model.joints) {
+      if (joint.type === "prismatic") continue; // linear axes use their guide rails, not rotary clevis hardware
       const parentGroup = linkGroups.get(joint.parentLinkId);
       if (!parentGroup) continue;
       const axis = normalizeAxis(joint.axis);

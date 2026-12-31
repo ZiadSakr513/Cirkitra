@@ -481,13 +481,14 @@ const ARM_4DOF_GRIPPER: RoboticsProject = {
   ],
 };
 
-function servoActuator(componentId: string, options: { direction?: 1 | -1; offsetDeg?: number; servoModel?: "sg90" | "mg996r" | "generic"; metersPerDeg?: number } = {}) {
+function servoActuator(componentId: string, options: { direction?: 1 | -1; offsetDeg?: number; servoModel?: "sg90" | "mg996r" | "generic"; metersPerDeg?: number; maxTorqueNm?: number } = {}) {
   return {
     componentId,
     direction: options.direction ?? 1,
     offsetDeg: options.offsetDeg ?? -90,
     servoModel: options.servoModel ?? "generic",
     ...(options.metersPerDeg !== undefined ? { metersPerDeg: options.metersPerDeg } : {}),
+    ...(options.maxTorqueNm !== undefined ? { maxTorqueNm: options.maxTorqueNm } : {}),
   };
 }
 
@@ -500,52 +501,55 @@ const CARTESIAN_3DOF: RoboticsProject = {
       id: "frame",
       name: "Gantry frame and X rails",
       parts: [
-        { kind: "plate", size: [0.32, 0.24, 0.012], cornerRadius: 0.008, holes: "corners", material: "aluminum", origin: [0, 0, 0.006] },
-        { kind: "rail", length: 0.28, width: 0.02, height: 0.014, material: "steel", rotationDeg: [0, 90, 0], origin: [-0.14, -0.07, 0.018] },
-        { kind: "rail", length: 0.28, width: 0.02, height: 0.014, material: "steel", rotationDeg: [0, 90, 0], origin: [-0.14, 0.07, 0.018] },
+        { kind: "plate", size: [0.32, 0.30, 0.012], cornerRadius: 0.008, holes: "corners", material: "aluminum", origin: [0, 0, 0.006] },
+        { kind: "rail", length: 0.28, width: 0.02, height: 0.016, material: "steel", rotationDeg: [0, 90, 0], origin: [-0.14, -0.10, 0.020] },
+        { kind: "rail", length: 0.28, width: 0.02, height: 0.016, material: "steel", rotationDeg: [0, 90, 0], origin: [-0.14, 0.10, 0.020] },
       ],
     },
     {
       id: "x_carriage",
       name: "X carriage",
       parts: [
-        { kind: "plate", size: [0.14, 0.18, 0.016], cornerRadius: 0.006, holes: "corners", material: "aluminum", origin: [0, 0, 0.008] },
-        { kind: "rail", length: 0.2, width: 0.018, height: 0.012, material: "steel", rotationDeg: [90, 0, 0], origin: [-0.055, 0.1, 0.018] },
-        { kind: "rail", length: 0.2, width: 0.018, height: 0.012, material: "steel", rotationDeg: [90, 0, 0], origin: [0.055, 0.1, 0.018] },
+        { kind: "plate", size: [0.14, 0.26, 0.014], cornerRadius: 0.006, holes: "corners", material: "aluminum", origin: [0, 0, 0.007] },
+        { kind: "rail", length: 0.22, width: 0.018, height: 0.012, material: "steel", rotationDeg: [90, 0, 0], origin: [-0.055, 0.11, 0.020] },
+        { kind: "rail", length: 0.22, width: 0.018, height: 0.012, material: "steel", rotationDeg: [90, 0, 0], origin: [0.055, 0.11, 0.020] },
       ],
     },
     {
       id: "y_carriage",
-      name: "Y carriage",
+      name: "Y carriage with Z guide column",
       parts: [
-        { kind: "plate", size: [0.11, 0.12, 0.014], cornerRadius: 0.005, holes: "corners", material: "aluminum", origin: [0, 0, 0.007] },
+        { kind: "plate", size: [0.12, 0.12, 0.012], cornerRadius: 0.005, holes: "corners", material: "aluminum", origin: [0, 0, 0.006] },
+        // Fixed vertical guide column on the Y carriage. The Z tool carriage
+        // slides along it from z=0..0.09 and always overlaps it.
+        { kind: "rail", length: 0.13, width: 0.022, height: 0.022, material: "steel", origin: [0, 0, 0] },
       ],
     },
     {
       id: "z_tool",
       name: "Z tool carriage",
       parts: [
-        { kind: "plate", size: [0.07, 0.07, 0.01], cornerRadius: 0.004, holes: "corners", material: "plastic", origin: [0, 0, 0.005] },
-        { kind: "disc", radius: 0.022, thickness: 0.006, holes: "center", material: "plastic", origin: [0, 0, 0.013] },
-        { kind: "gripper", fingerLength: 0.045, width: 0.042, opening: 0.026, material: "plastic", origin: [0, 0, 0.016] },
+        { kind: "plate", size: [0.07, 0.07, 0.012], cornerRadius: 0.004, holes: "corners", material: "plastic", origin: [0, 0, 0.006] },
+        { kind: "rod", length: 0.075, radius: 0.008, material: "steel", origin: [0, 0, 0.012] },
+        { kind: "gripper", fingerLength: 0.045, width: 0.042, opening: 0.026, material: "plastic", origin: [0, 0, 0.087] },
       ],
     },
   ],
   joints: [
     {
       id: "x_axis", name: "X axis", type: "prismatic", parentLinkId: "frame", childLinkId: "x_carriage",
-      origin: [0, 0, 0.03], axis: [1, 0, 0], limits: { minMeters: -0.08, maxMeters: 0.08 }, homeMeters: 0,
+      origin: [0, 0, 0.028], axis: [1, 0, 0], limits: { minMeters: -0.08, maxMeters: 0.08 }, homeMeters: 0,
       damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_x", { metersPerDeg: 0.0008 }),
     },
     {
       id: "y_axis", name: "Y axis", type: "prismatic", parentLinkId: "x_carriage", childLinkId: "y_carriage",
-      origin: [0, 0, 0.024], axis: [0, 1, 0], limits: { minMeters: -0.055, maxMeters: 0.055 }, homeMeters: 0,
+      origin: [0, 0, 0.026], axis: [0, 1, 0], limits: { minMeters: -0.055, maxMeters: 0.055 }, homeMeters: 0,
       damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_y", { metersPerDeg: 0.0006 }),
     },
     {
       id: "z_axis", name: "Z lift", type: "prismatic", parentLinkId: "y_carriage", childLinkId: "z_tool",
-      origin: [0, 0, 0.014], axis: [0, 0, 1], limits: { minMeters: 0, maxMeters: 0.09 }, homeMeters: 0.02,
-      damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_z", { metersPerDeg: 0.0005 }),
+      origin: [0, 0, 0.012], axis: [0, 0, 1], limits: { minMeters: 0, maxMeters: 0.09 }, homeMeters: 0.02,
+      damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_z", { metersPerDeg: 0.0005, maxTorqueNm: 30 }),
     },
   ],
 };
@@ -577,7 +581,8 @@ const SCARA_4DOF: RoboticsProject = {
     },
     {
       id: "z_carriage", name: "Z quill and wrist flange", parts: [
-        { kind: "rod", length: 0.07, radius: 0.007, material: "steel", origin: [0, 0, -0.05] },
+        // Long quill rod stays engaged inside the forearm link across the full Z travel.
+        { kind: "rod", length: 0.09, radius: 0.007, material: "steel", origin: [0, 0, -0.07] },
         { kind: "disc", radius: 0.02, thickness: 0.006, holes: "center", material: "aluminum", origin: [0, 0, -0.053] },
       ],
     },
@@ -600,8 +605,8 @@ const SCARA_4DOF: RoboticsProject = {
     },
     {
       id: "z_axis", name: "Z lift", type: "prismatic", parentLinkId: "forearm", childLinkId: "z_carriage",
-      origin: [0.09, 0, 0.014], axis: [0, 0, 1], limits: { minMeters: 0, maxMeters: 0.08 }, homeMeters: 0.03,
-      damping: 0.06, armature: 0.01, frictionLoss: 0.01, actuator: servoActuator("servo_z", { direction: 1, offsetDeg: 0, metersPerDeg: 0.0005 }),
+      origin: [0.09, 0, 0.014], axis: [0, 0, 1], limits: { minMeters: 0, maxMeters: 0.07 }, homeMeters: 0.03,
+      damping: 0.06, armature: 0.01, frictionLoss: 0.01, actuator: servoActuator("servo_z", { direction: 1, offsetDeg: 0, metersPerDeg: 0.0005, maxTorqueNm: 20 }),
     },
     {
       id: "wrist", name: "Wrist roll", type: "revolute", parentLinkId: "z_carriage", childLinkId: "tool",
@@ -766,6 +771,9 @@ const GRIPPER_GRASP_TEST: RoboticsProject = {
         { kind: "plate", size: [0.04, 0.04, 0.10], cornerRadius: 0.004, holes: "none", material: "aluminum", origin: [-0.075, 0, 0.064] },
         { kind: "plate", size: [0.16, 0.045, 0.016], cornerRadius: 0.004, holes: "none", material: "aluminum", origin: [0, 0, 0.122] },
         { kind: "rail", length: 0.11, width: 0.024, height: 0.012, material: "steel", rotationDeg: [0, 90, 0], origin: [0.005, 0, 0.136] },
+        // Vertical guide column rising from the beam; the lift carriage plate
+        // overlaps this column at every travel position (no floating carriage).
+        { kind: "rail", length: 0.13, width: 0.022, height: 0.022, material: "steel", origin: [0.06, 0, 0.13] },
       ],
     },
     {

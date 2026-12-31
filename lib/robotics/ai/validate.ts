@@ -3,7 +3,7 @@ import type { MjData, MjModel } from "@mujoco/mujoco";
 import { isServoComponentType, isStepperComponentType } from "../bindings.ts";
 import { compileRobotToMjcf } from "../compiler.ts";
 import { mat3FromEulerDeg, mat3Vec } from "../math.ts";
-import { linkAabb, partAabb, type Aabb } from "../parts.ts";
+import { computeLinkPhysical, linkAabb, partAabb, type Aabb } from "../parts.ts";
 import {
   ROBOT_PART_KINDS,
   safeParseRoboticsProject,
@@ -11,6 +11,7 @@ import {
   type Vec3,
 } from "../schema.ts";
 import { servoControlForce, servoControlTorque } from "../servo-controller.ts";
+import { resolveServoSpec } from "../servos.ts";
 import type { CircuitProject } from "../../circuit/types.ts";
 import {
   gripperRequirementForPrompt,
@@ -539,6 +540,59 @@ function repairMobileWheelHeights(robot: RoboticsProject, warnings: string[]): v
 }
 
 /**
+ * Vertical prismatic axes (gantry Z lift, SCARA quill) use the servo torque
+ * value as their linear force cap. A default generic servo (1.5) cannot lift
+ * a tool carriage that weighs more than ~0.15 kg, so the axis sags or stalls
+ * at the bottom even though the geometry is valid. Raise the actuator force
+ * cap deterministically above the moving subtree weight with margin.
+ */
+function repairVerticalPrismaticForce(robot: RoboticsProject, warnings: string[]): void {
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  const subtreeMass = (childId: string): number => {
+    let mass = 0;
+    const queue = [childId];
+    const seen = new Set<string>();
+    while (queue.length > 0) {
+      const current = queue.pop()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      const link = linksById.get(current);
+      if (!link) continue;
+      try {
+        mass += computeLinkPhysical(link).massKg;
+      } catch {
+        // ignore malformed links; schema validation reports those separately
+      }
+      for (const joint of robot.joints) {
+        if (joint.parentLinkId === current) queue.push(joint.childLinkId);
+      }
+    }
+    return mass;
+  };
+  for (const joint of robot.joints) {
+    if (joint.type !== "prismatic" || !joint.actuator) continue;
+    const axisLength = Math.hypot(joint.axis[0], joint.axis[1], joint.axis[2]);
+    if (!(axisLength > 0)) continue;
+    const verticalFraction = Math.abs(joint.axis[2] / axisLength);
+    if (verticalFraction < 0.3) continue;
+    const massKg = subtreeMass(joint.childLinkId);
+    const requiredForceN = massKg * 9.81 * verticalFraction * 2.2 + 0.8;
+    const currentLimit = resolveServoSpec(joint.actuator.servoModel ?? "generic", {
+      maxTorqueNm: joint.actuator.maxTorqueNm,
+      maxSpeedDegPerSec: joint.actuator.maxSpeedDegPerSec,
+    }).maxTorqueNm;
+    if (currentLimit + 1e-9 >= requiredForceN) continue;
+    const nextLimit = Math.min(ROBOTICS_LIMITS_MAX_TORQUE, Math.ceil(requiredForceN * 2) / 2);
+    joint.actuator.maxTorqueNm = Number(nextLimit.toFixed(2));
+    warnings.push(
+      `Raised prismatic joint "${joint.id}" actuator.maxTorqueNm from ${formatSnapNumber(currentLimit)} to ${formatSnapNumber(nextLimit)} so its linear force cap can lift the ${massKg.toFixed(3)} kg moving carriage against gravity.`,
+    );
+  }
+}
+
+const ROBOTICS_LIMITS_MAX_TORQUE = 100;
+
+/**
  * U and pan-tilt brackets have their ears on +/-X before rotation. For a
  * shoulder/elbow pitch about Y the ears must lie on +/-Y, otherwise the pivot
  * drum floats through the open side of the bracket. Rotate clean (Z-only)
@@ -702,6 +756,78 @@ function wheelLayoutIssues(robot: RoboticsProject): string[] {
   return issues;
 }
 
+const PRISMATIC_GUIDE_GAP_TOLERANCE_M = 0.002;
+const PRISMATIC_GUIDE_MIN_OVERLAP_M = 0.004;
+
+function projectBoxOnAxis(box: Aabb, axis: Vec3): [number, number] {
+  const center: Vec3 = [
+    (box.min[0] + box.max[0]) / 2,
+    (box.min[1] + box.max[1]) / 2,
+    (box.min[2] + box.max[2]) / 2,
+  ];
+  const half: Vec3 = [
+    (box.max[0] - box.min[0]) / 2,
+    (box.max[1] - box.min[1]) / 2,
+    (box.max[2] - box.min[2]) / 2,
+  ];
+  const mid = center[0] * axis[0] + center[1] * axis[1] + center[2] * axis[2];
+  const radius = Math.abs(axis[0]) * half[0] + Math.abs(axis[1]) * half[1] + Math.abs(axis[2]) * half[2];
+  return [mid - radius, mid + radius];
+}
+
+/**
+ * Semantic guide check for linear axes: a sliding child link must stay
+ * visibly connected to its parent across the whole travel range. A gantry
+ * Z tool with no vertical guide column (or a SCARA quill that is shorter
+ * than its travel) looks like it is flying off when the axis moves.
+ */
+function prismaticGuideIssues(robot: RoboticsProject): string[] {
+  const issues: string[] = [];
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  robot.joints.forEach((joint, index) => {
+    if (joint.type !== "prismatic") return;
+    const parent = linksById.get(joint.parentLinkId);
+    const child = linksById.get(joint.childLinkId);
+    if (!parent || !child) return;
+    const length = Math.hypot(joint.axis[0], joint.axis[1], joint.axis[2]);
+    if (!(length > 0)) return;
+    const axis: Vec3 = [joint.axis[0] / length, joint.axis[1] / length, joint.axis[2] / length];
+    let parentBox: Aabb;
+    let childBox: Aabb;
+    try {
+      parentBox = linkAabb(parent);
+      childBox = linkAabb(child);
+    } catch {
+      return;
+    }
+    const parentRange = projectBoxOnAxis(parentBox, axis);
+    const samples = [...new Set([joint.limits.minMeters, joint.homeMeters, joint.limits.maxMeters].map((value) => Number(value.toFixed(6))))];
+    for (const travel of samples) {
+      const dx = joint.origin[0] + axis[0] * travel;
+      const dy = joint.origin[1] + axis[1] * travel;
+      const dz = joint.origin[2] + axis[2] * travel;
+      const placed: Aabb = {
+        min: [childBox.min[0] + dx, childBox.min[1] + dy, childBox.min[2] + dz],
+        max: [childBox.max[0] + dx, childBox.max[1] + dy, childBox.max[2] + dz],
+      };
+      const gap = aabbGap(placed, parentBox);
+      const childRange = projectBoxOnAxis(placed, axis);
+      const overlap = Math.min(parentRange[1], childRange[1]) - Math.max(parentRange[0], childRange[0]);
+      if (gap > PRISMATIC_GUIDE_GAP_TOLERANCE_M || overlap < PRISMATIC_GUIDE_MIN_OVERLAP_M) {
+        const axisLabel = Math.abs(axis[0]) > 0.9 ? "X" : Math.abs(axis[1]) > 0.9 ? "Y" : Math.abs(axis[2]) > 0.9 ? "Z" : `[${joint.axis.join(", ")}]`;
+        const reason = gap > PRISMATIC_GUIDE_GAP_TOLERANCE_M
+          ? `geometry gap of ${gap.toFixed(3)} m`
+          : `axial overlap of only ${Math.max(0, overlap).toFixed(3)} m`;
+        issues.push(
+          `$.joints[${index}] prismatic joint "${joint.id}" child link "${child.id}" detaches from parent "${parent.id}" at ${travel} m travel (${reason}); the carriage would visibly float in mid-air. Keep a guide part on the parent (for example a rail aligned with the ${axisLabel} axis, long enough to cover the full travel plus carriage overlap so at least ${PRISMATIC_GUIDE_MIN_OVERLAP_M} m overlaps at both travel limits) or extend the child carriage/quill so it overlaps the parent at every position.`,
+        );
+        break;
+      }
+    }
+  });
+  return issues;
+}
+
 function geometryIssues(robot: RoboticsProject): string[] {
   const issues: string[] = [];
   const linksById = new Map(robot.links.map((link) => [link.id, link]));
@@ -779,6 +905,7 @@ export async function validateGeneratedRobot(
   alignClevisBrackets(robot, warnings);
   snapSmallJointGaps(robot, warnings);
   repairMobileWheelHeights(robot, warnings);
+  repairVerticalPrismaticForce(robot, warnings);
   inferNonServoActuatorDrives(robot, options.circuitProject, warnings);
 
   issues.push(...bindingIssues(robot, options.circuitProject));
@@ -786,6 +913,7 @@ export async function validateGeneratedRobot(
   issues.push(...linkConnectivityIssues(robot));
   issues.push(...railOrientationIssues(robot));
   issues.push(...wheelLayoutIssues(robot));
+  issues.push(...prismaticGuideIssues(robot));
   issues.push(...geometryIssues(robot));
   if (issues.length) return { ok: false, issues: [...new Set(issues)].slice(0, 30) };
 
