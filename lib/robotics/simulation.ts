@@ -1,0 +1,257 @@
+import type { MjData, MjModel } from "@mujoco/mujoco";
+
+import {
+  compileRobotToMjcf,
+  type CompiledRobot,
+  type RobotCompilationMetadata,
+} from "./compiler.ts";
+import { clampNumber, degreesToRadians, radiansToDegrees } from "./math.ts";
+import { servoControlTorque } from "./servo-controller.ts";
+import type { RoboticsProject, Vec3 } from "./schema.ts";
+
+/** Minimal surface of @mujoco/mujoco used by the simulation session. */
+export interface MujocoRuntime {
+  MjModel: { from_xml_string(xml: string): MjModel };
+  MjData: new (model: MjModel) => MjData;
+  mj_step(model: MjModel, data: MjData): void;
+  mj_forward(model: MjModel, data: MjData): void;
+  mj_resetData(model: MjModel, data: MjData): void;
+  mj_resetDataKeyframe(model: MjModel, data: MjData, keyframe: number): void;
+  mj_name2id(model: MjModel, type: number, name: string): number;
+  mjtObj: { mjOBJ_BODY: { value: number } };
+}
+
+export interface RobotPhysicsSessionOptions {
+  servoPower?: boolean;
+  targets?: Record<string, number>;
+}
+
+export interface RobotPhysicsSnapshot {
+  simTimeSec: number;
+  contacts: number;
+  servoPower: boolean;
+  targets: Record<string, number>;
+  bodies: Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
+  joints: Record<string, { angleDeg: number; targetDeg: number; torqueNm: number; enabled: boolean }>;
+}
+
+export const ROBOT_STATE_FLOATS_PER_BODY = 7; // x y z qw qx qy qz
+export const ROBOT_STATE_FLOATS_PER_JOINT = 4; // angleRad targetRad torqueNm enabled(0|1)
+
+/**
+ * Owns one compiled MuJoCo model + data pair and advances it with torque-limited
+ * servo control. Pure JS wrapper around the WASM runtime; usable from the Web
+ * Worker, Node tests, or future headless runners.
+ */
+export class RobotPhysicsSession {
+  readonly compiled: CompiledRobot;
+  readonly metadata: RobotCompilationMetadata;
+  readonly model: MjModel;
+  readonly data: MjData;
+  private readonly runtime: MujocoRuntime;
+  private readonly bodyMuJoCoIds: number[];
+  private readonly targets = new Map<string, number>();
+  private servoPowerEnabled: boolean;
+  private disposed = false;
+
+  constructor(
+    runtime: MujocoRuntime,
+    robot: RoboticsProject,
+    options: RobotPhysicsSessionOptions = {},
+  ) {
+    this.runtime = runtime;
+    this.compiled = compileRobotToMjcf(robot);
+    this.metadata = this.compiled.metadata;
+    this.model = runtime.MjModel.from_xml_string(this.compiled.xml);
+    let data: MjData | null = null;
+    try {
+      data = new runtime.MjData(this.model);
+      this.data = data;
+      this.bodyMuJoCoIds = this.metadata.bodies.map((body) => {
+        const id = runtime.mj_name2id(
+          this.model,
+          runtime.mjtObj.mjOBJ_BODY.value,
+          body.bodyName,
+        );
+        if (id < 0) throw new Error(`Compiled model is missing body "${body.bodyName}".`);
+        return id;
+      });
+      this.servoPowerEnabled = options.servoPower !== false;
+      this.reset(true);
+      if (options.targets) this.setTargets(options.targets);
+    } catch (error) {
+      try {
+        data?.delete();
+      } finally {
+        this.model.delete();
+      }
+      throw error;
+    }
+  }
+
+  get servoPower(): boolean {
+    return this.servoPowerEnabled;
+  }
+
+  getTarget(jointId: string): number | undefined {
+    return this.targets.get(jointId);
+  }
+
+  setTargets(targets: Record<string, number>): void {
+    this.assertAlive();
+    for (const joint of this.metadata.joints) {
+      const value = targets[joint.jointId];
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      this.targets.set(
+        joint.jointId,
+        clampNumber(value, joint.limitsDeg.minDeg, joint.limitsDeg.maxDeg),
+      );
+    }
+  }
+
+  setTarget(jointId: string, targetDeg: number): void {
+    this.setTargets({ [jointId]: targetDeg });
+  }
+
+  setServoPower(enabled: boolean): void {
+    this.assertAlive();
+    this.servoPowerEnabled = Boolean(enabled);
+    if (!this.servoPowerEnabled) {
+      for (const joint of this.metadata.joints) {
+        if (joint.actuator) this.data.ctrl[joint.actuator.actuatorIndex] = 0;
+      }
+    }
+  }
+
+  /** Reset to the MJCF home keyframe (or zero state for jointless robots). */
+  reset(resetTargets = true): void {
+    this.assertAlive();
+    if (this.metadata.keyframeName !== null) {
+      this.runtime.mj_resetDataKeyframe(this.model, this.data, 0);
+    } else {
+      this.runtime.mj_resetData(this.model, this.data);
+    }
+    this.data.ctrl.fill(0);
+    this.data.qvel.fill(0);
+    this.runtime.mj_forward(this.model, this.data);
+    if (resetTargets) {
+      this.targets.clear();
+      for (const joint of this.metadata.joints) {
+        this.targets.set(
+          joint.jointId,
+          clampNumber(joint.homeDeg, joint.limitsDeg.minDeg, joint.limitsDeg.maxDeg),
+        );
+      }
+    }
+  }
+
+  /** Apply servo torques for the current targets and advance MuJoCo one step. */
+  step(): void {
+    this.assertAlive();
+    for (const joint of this.metadata.joints) {
+      const actuator = joint.actuator;
+      if (!actuator) continue;
+      const targetDeg = this.targets.get(joint.jointId) ?? joint.homeDeg;
+      this.data.ctrl[actuator.actuatorIndex] = servoControlTorque({
+        currentAngleRad: this.data.qpos[joint.qposIndex],
+        angularVelocityRadPerSec: this.data.qvel[joint.dofIndex],
+        targetDeg,
+        maxTorqueNm: actuator.servo.maxTorqueNm,
+        noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec,
+        enabled: this.servoPowerEnabled,
+      });
+    }
+    this.runtime.mj_step(this.model, this.data);
+  }
+
+  /** Fill [x,y,z,qw,qx,qy,qz] per body in metadata.bodies order. */
+  writeBodyPoseBuffer(buffer: Float64Array): void {
+    this.assertAlive();
+    const required = this.metadata.bodies.length * ROBOT_STATE_FLOATS_PER_BODY;
+    if (buffer.length < required) throw new Error(`Body pose buffer needs at least ${required} floats.`);
+    const xpos = this.data.xpos;
+    const xquat = this.data.xquat;
+    for (let index = 0; index < this.metadata.bodies.length; index += 1) {
+      const bodyId = this.bodyMuJoCoIds[index];
+      const out = index * ROBOT_STATE_FLOATS_PER_BODY;
+      const positionOffset = bodyId * 3;
+      const quaternionOffset = bodyId * 4;
+      buffer[out] = xpos[positionOffset];
+      buffer[out + 1] = xpos[positionOffset + 1];
+      buffer[out + 2] = xpos[positionOffset + 2];
+      buffer[out + 3] = xquat[quaternionOffset];
+      buffer[out + 4] = xquat[quaternionOffset + 1];
+      buffer[out + 5] = xquat[quaternionOffset + 2];
+      buffer[out + 6] = xquat[quaternionOffset + 3];
+    }
+  }
+
+  /** Fill [angleRad, targetRad, torqueNm, enabled(0|1)] per joint in metadata.joints order. */
+  writeJointStateBuffer(buffer: Float64Array): void {
+    this.assertAlive();
+    const required = this.metadata.joints.length * ROBOT_STATE_FLOATS_PER_JOINT;
+    if (buffer.length < required) throw new Error(`Joint state buffer needs at least ${required} floats.`);
+    for (let index = 0; index < this.metadata.joints.length; index += 1) {
+      const joint = this.metadata.joints[index];
+      const out = index * ROBOT_STATE_FLOATS_PER_JOINT;
+      const targetDeg = this.targets.get(joint.jointId) ?? joint.homeDeg;
+      buffer[out] = this.data.qpos[joint.qposIndex];
+      buffer[out + 1] = degreesToRadians(targetDeg);
+      buffer[out + 2] = joint.actuator ? this.data.ctrl[joint.actuator.actuatorIndex] : 0;
+      buffer[out + 3] = joint.actuator && this.servoPowerEnabled ? 1 : 0;
+    }
+  }
+
+  getSnapshot(): RobotPhysicsSnapshot {
+    this.assertAlive();
+    const bodyBuffer = new Float64Array(
+      this.metadata.bodies.length * ROBOT_STATE_FLOATS_PER_BODY,
+    );
+    const jointBuffer = new Float64Array(
+      this.metadata.joints.length * ROBOT_STATE_FLOATS_PER_JOINT,
+    );
+    this.writeBodyPoseBuffer(bodyBuffer);
+    this.writeJointStateBuffer(jointBuffer);
+    const bodies: RobotPhysicsSnapshot["bodies"] = {};
+    for (let index = 0; index < this.metadata.bodies.length; index += 1) {
+      const out = index * ROBOT_STATE_FLOATS_PER_BODY;
+      bodies[this.metadata.bodies[index].linkId] = {
+        position: [bodyBuffer[out], bodyBuffer[out + 1], bodyBuffer[out + 2]],
+        quaternion: [bodyBuffer[out + 3], bodyBuffer[out + 4], bodyBuffer[out + 5], bodyBuffer[out + 6]],
+      };
+    }
+    const joints: RobotPhysicsSnapshot["joints"] = {};
+    for (let index = 0; index < this.metadata.joints.length; index += 1) {
+      const joint = this.metadata.joints[index];
+      const out = index * ROBOT_STATE_FLOATS_PER_JOINT;
+      joints[joint.jointId] = {
+        angleDeg: radiansToDegrees(jointBuffer[out]),
+        targetDeg: radiansToDegrees(jointBuffer[out + 1]),
+        torqueNm: jointBuffer[out + 2],
+        enabled: jointBuffer[out + 3] === 1,
+      };
+    }
+    return {
+      simTimeSec: this.data.time,
+      contacts: this.data.ncon,
+      servoPower: this.servoPowerEnabled,
+      targets: Object.fromEntries(this.targets),
+      bodies,
+      joints,
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    try {
+      this.data.delete();
+    } finally {
+      this.model.delete();
+    }
+  }
+
+  private assertAlive(): void {
+    if (this.disposed) throw new Error("Robot physics session has been disposed.");
+  }
+}

@@ -21,7 +21,9 @@ const FIXTURES: ReadonlyArray<{ id: string; label: string; model: RoboticsProjec
 export default function RobotFixturePreview() {
   const [fixtureId, setFixtureId] = useState(FIXTURES[1].id);
   const [status, setStatus] = useState<RobotViewportStatus>("loading");
+  const [editedModels, setEditedModels] = useState<Record<string, RoboticsProject>>({});
   const active = FIXTURES.find((fixture) => fixture.id === fixtureId) ?? FIXTURES[0];
+  const activeModel = editedModels[active.id] ?? active.model;
 
   return (
     <main
@@ -48,9 +50,9 @@ export default function RobotFixturePreview() {
       >
         <div>
           <span style={{ fontSize: "10px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase", color: "#5eead4" }}>
-            Phase 3 lab · dev only
+            Phase 4 lab · dev only
           </span>
-          <h1 style={{ margin: "2px 0 0", fontSize: "17px", fontWeight: 650 }}>Static 3D Robot preview</h1>
+          <h1 style={{ margin: "2px 0 0", fontSize: "17px", fontWeight: 650 }}>Live MuJoCo robot preview</h1>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
           {FIXTURES.map((fixture) => (
@@ -79,10 +81,15 @@ export default function RobotFixturePreview() {
         </div>
       </header>
       <div style={{ position: "relative", flex: 1, minHeight: 0 }}>
-        <RobotViewport key={active.id} model={active.model} onViewportStatus={setStatus} />
+        <RobotViewport
+          key={active.id}
+          model={activeModel}
+          onViewportStatus={setStatus}
+          onModelCommit={(next) => setEditedModels((current) => ({ ...current, [active.id]: next }))}
+        />
       </div>
       <footer style={{ padding: "8px 18px", borderTop: "1px solid #1a2735", background: "#0a1118", fontSize: "10px", color: "#6f7e8d" }}>
-        Dev fixture gallery for Phase 3 visual verification. Product access is via the project&apos;s 3D Robot tab; no robot generation UI exists yet.
+        Dev fixture gallery for robot physics verification. Product access is via the project&apos;s 3D Robot tab; no robot generation UI exists yet.
       </footer>
     </main>
   );

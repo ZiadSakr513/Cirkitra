@@ -289,7 +289,7 @@ test("mobile users can open both workspace side panels", async () => {
   assert.doesNotMatch(styles, /\.zoom-controls button:nth-child\(3\)[\s\S]*?display: none/);
 });
 
-test("3D Robot tab is a lazy static mechanical preview behind a Schematic/3D Robot switch", async () => {
+test("3D Robot tab is a lazy workspace view behind a Schematic/3D Robot switch", async () => {
   const [
     studio,
     viewport,
@@ -308,27 +308,26 @@ test("3D Robot tab is a lazy static mechanical preview behind a Schematic/3D Rob
     readFile(new URL("../app/lab/robot/robot-fixture-preview.tsx", import.meta.url), "utf8"),
   ]);
 
-  // Studio integration: lazy viewport, view switch, dev fixture flag, static caption.
+  // Studio integration: lazy viewport, view switch, dev fixture flag, model edits persist.
   assert.match(studio, /dynamic\(\(\) => import\("\.\/robot-viewport"\)/);
   assert.match(studio, /NEXT_PUBLIC_ROBOTICS_DEV_PREVIEW/);
   assert.match(studio, /DEV_ROBOT_FIXTURE/);
   assert.match(studio, /className="view-switch" role="tablist" aria-label="Workspace view"/);
   assert.match(studio, /3D Robot/);
-  assert.match(studio, /<RobotViewport model=\{robotModel\} onViewportStatus=\{setRobotViewportStatus\} \/>/);
-  assert.match(studio, /Static mechanical preview/);
+  assert.match(studio, /<RobotViewport[\s\S]*?model=\{robotModel\}[\s\S]*?onViewportStatus=\{setRobotViewportStatus\}[\s\S]*?onModelCommit=\{commitRobotModel\}/);
   assert.match(studio, /safeParseRoboticsProject\(project\.robotics\)/);
   assert.doesNotMatch(studio, /useRobotPose|solveRobotPose|resolveJointCommands/);
 
-  // Viewport: static home assembly + orbit/reset/debug hook, no physics engine or servo-animation bridge.
-  assert.match(viewport, /OrbitControls/);
-  assert.match(viewport, /Static mechanical preview — joints at home pose/);
-  assert.match(viewport, /setFromAxisAngle\(normalizeAxis\(joint\.axis\), THREE\.MathUtils\.degToRad\(joint\.homeDeg\)\)/);
+  // Viewport: world poses come from the physics worker; no direct MuJoCo import or custom FK.
+  assert.match(viewport, /new Worker\(new URL\("\.\/robot-physics\.worker\.ts", import\.meta\.url\)/);
+  assert.match(viewport, /group\.position\.set\(buffer\[offset\], buffer\[offset \+ 1\], buffer\[offset \+ 2\]\)/);
+  assert.match(viewport, /group\.quaternion\.set\(buffer\[offset \+ 4\], buffer\[offset \+ 5\], buffer\[offset \+ 6\], buffer\[offset \+ 3\]\)/);
+  assert.doesNotMatch(viewport, /from\s+["']@mujoco\/mujoco/);
+  assert.doesNotMatch(viewport, /setFromAxisAngle|solveRobotPose|useRobotPose|resolveJointCommands/);
   assert.match(viewport, /createJointHardwareGroup\(joint\.axis, vertical \? "slewing" : "clevis"\)/);
   assert.match(viewport, /createPartGroup/);
-  assert.match(viewport, /data-joint-home-angle=/);
   assert.match(viewport, /getLinkWorldPoses/);
   assert.match(viewport, /disposeRobotPartCaches\(\)/);
-  assert.doesNotMatch(viewport, /from\s+["']@mujoco\/mujoco|physics\.worker|useRobotPose|solveRobotPose/i);
 
   // Procedural mechanical part geometry and reusable materials/caches.
   assert.match(partsThree, /RoundedBoxGeometry/);
@@ -349,4 +348,65 @@ test("3D Robot tab is a lazy static mechanical preview behind a Schematic/3D Rob
   assert.match(fixturePreview, /Pan-tilt 2-DOF/);
   assert.match(fixturePreview, /ARM_3DOF/);
   assert.match(fixturePreview, /ARM_4DOF_GRIPPER/);
+});
+
+test("live robot physics runs MuJoCo in a worker with typed-array telemetry and clean lifecycle", async () => {
+  const [worker, protocol, simulation, controller, viewport, styles, packageJson] = await Promise.all([
+    readFile(new URL("../app/robot-physics.worker.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-physics-protocol.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/simulation.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/servo-controller.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  // Worker owns the official MuJoCo runtime and steps at the compiled fixed timestep.
+  assert.match(worker, /import loadMujoco from "@mujoco\/mujoco"/);
+  assert.match(worker, /new RobotPhysicsSession\(runtime, message\.robot/);
+  assert.match(worker, /const TICK_INTERVAL_MS = 4;/);
+  assert.match(worker, /session\.metadata\.timeStepSeconds/);
+  assert.match(worker, /post\(message, \[bodyPoseBuffer\.buffer, jointStateBuffer\.buffer\]\)/);
+  for (const messageType of ["init", "setTargets", "setRunning", "setServoPower", "reset", "shutdown"]) {
+    assert.match(worker, new RegExp(`type === "${messageType}"|case "${messageType}"`));
+  }
+  assert.match(worker, /message\.type === "shutdown"[\s\S]*?disposeSession\(\)/);
+  assert.match(protocol, /Float64Array/);
+  assert.match(protocol, /RobotCompilationMetadata/);
+
+  // Simulation wrapper compiles via the real MJCF compiler and applies the pure servo controller.
+  assert.match(simulation, /compileRobotToMjcf\(robot\)/);
+  assert.match(simulation, /servoControlTorque\(/);
+  assert.match(simulation, /mj_step\(this\.model, this\.data\)/);
+  assert.match(simulation, /mj_resetDataKeyframe/);
+  assert.match(simulation, /mj_resetData\(/);
+  assert.match(controller, /if \(input\.enabled === false\) return 0;/);
+  assert.match(controller, /clampNumber\(raw, -limit, limit\)/);
+
+  // Viewport: explicit lifecycle, controls, live joint readouts and model settings.
+  assert.match(viewport, /document\.addEventListener\("visibilitychange"/);
+  assert.match(viewport, /type: "setRunning", running: false/);
+  assert.match(viewport, /type: "setRunning", running: runningRef\.current/);
+  assert.match(viewport, /worker\.onmessage = null/);
+  assert.match(viewport, /worker\.terminate\(\)/);
+  assert.match(viewport, /type: "shutdown"/);
+  assert.match(viewport, /\{running \? "Pause" : "Play"\}/);
+  assert.match(viewport, /Reset pose/);
+  assert.match(viewport, /aria-label=\{`\$\{joint\.name\} target angle`\}/);
+  assert.match(viewport, /Model settings/);
+  assert.match(viewport, /data-physics-running=/);
+  assert.match(viewport, /data-sim-time=/);
+  assert.match(viewport, /data-steps-per-second=/);
+  assert.match(viewport, /TELEMETRY_INTERVAL_MS = 100/);
+
+  // Physics panel CSS: scrolls vertically only, never horizontally.
+  const panelRule = styles.match(/\.robot-physics-panel \{([^}]+)\}/)?.[1];
+  assert.ok(panelRule, "physics panel rule should be present");
+  assert.match(panelRule, /overflow-x: hidden/);
+  assert.match(panelRule, /overflow-y: auto/);
+
+  // New headless tests must be part of the full test script.
+  const testScript = JSON.parse(packageJson).scripts.test;
+  assert.match(testScript, /lib\/robotics\/servo-controller\.test\.ts/);
+  assert.match(testScript, /lib\/robotics\/simulation\.test\.ts/);
 });

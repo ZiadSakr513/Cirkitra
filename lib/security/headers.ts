@@ -49,7 +49,7 @@ export function createContentSecurityPolicy({ nonce, supabaseUrl, production = f
   ];
   const directives = [
     "default-src 'self'",
-    `script-src 'self' 'nonce-${nonce}' https://www.paypal.com https://www.sandbox.paypal.com https://www.gstatic.com https://accounts.google.com https://apis.google.com https://va.vercel-scripts.com${production ? "" : " 'unsafe-eval'"}`,
+    `script-src 'self' 'nonce-${nonce}' 'wasm-unsafe-eval' https://www.paypal.com https://www.sandbox.paypal.com https://www.gstatic.com https://accounts.google.com https://apis.google.com https://va.vercel-scripts.com${production ? "" : " 'unsafe-eval'"}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob: https://www.paypalobjects.com https://*.paypalobjects.com https://www.gstatic.com https://*.googleusercontent.com",
     "font-src 'self' data:",

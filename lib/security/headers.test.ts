@@ -15,7 +15,7 @@ test("production CSP allows required Google, PayPal, and configured Supabase ori
     supabaseUrl: "https://project.supabase.co",
     production: true,
   });
-  assert.match(policy, /script-src 'self' 'nonce-test-nonce'/);
+  assert.match(policy, /script-src 'self' 'nonce-test-nonce' 'wasm-unsafe-eval'/);
   assert.match(policy, /connect-src[^;]*https:\/\/project\.supabase\.co/);
   assert.match(policy, /connect-src[^;]*wss:\/\/project\.supabase\.co/);
   assert.match(policy, /frame-src[^;]*https:\/\/\*\.paypal\.com/);
@@ -24,7 +24,16 @@ test("production CSP allows required Google, PayPal, and configured Supabase ori
   assert.match(policy, /style-src 'self' 'unsafe-inline'/);
   assert.match(policy, /object-src 'none'/);
   assert.match(policy, /frame-ancestors 'none'/);
-  assert.doesNotMatch(policy, /script-src[^;]*unsafe-inline|script-src[^;]*unsafe-eval|\*\.supabase\.co/);
+  assert.doesNotMatch(policy, /script-src[^;]*unsafe-inline|script-src[^;]*'unsafe-eval'|\*\.supabase\.co/);
+});
+
+test("MuJoCo WebAssembly is allowed without loosening script eval outside development", () => {
+  const production = createContentSecurityPolicy({ nonce: "n", production: true });
+  const development = createContentSecurityPolicy({ nonce: "n", production: false });
+  assert.match(production, /script-src[^;]*'wasm-unsafe-eval'/);
+  assert.doesNotMatch(production, /'unsafe-eval'/);
+  assert.match(development, /script-src[^;]*'wasm-unsafe-eval'/);
+  assert.match(development, /'unsafe-eval'/);
 });
 
 test("production response headers harden framing, MIME sniffing, referrers, and transport", () => {

@@ -70,7 +70,7 @@ import { createClient as createSupabaseClient } from "../lib/supabase/client";
 import { serializeJson } from "../lib/supabase/database.types";
 import { signOutFromCirkitra } from "../lib/firebase/session-client";
 import { ARM_4DOF_GRIPPER as DEV_ROBOT_FIXTURE } from "../lib/robotics/fixtures.ts";
-import { safeParseRoboticsProject } from "../lib/robotics/schema.ts";
+import { safeParseRoboticsProject, type RoboticsProject } from "../lib/robotics/schema.ts";
 
 const RobotViewport = dynamic(() => import("./robot-viewport"), {
   ssr: false,
@@ -591,6 +591,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     setProject(normalized);
     setBuildState("idle");
   }, [historyIndex, initialProject.id, setBuildState]);
+
+  const commitRobotModel = useCallback((nextRobotics: RoboticsProject) => {
+    commitProject({ ...projectRef.current, robotics: nextRobotics });
+  }, [commitProject]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1680,7 +1684,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
           {showRobotView && robotModel ? (
             <div className="canvas-viewport robot-view-host">
-              <RobotViewport model={robotModel} onViewportStatus={setRobotViewportStatus} />
+              <RobotViewport
+                model={robotModel}
+                onViewportStatus={setRobotViewportStatus}
+                onModelCommit={commitRobotModel}
+              />
             </div>
           ) : (
           <div

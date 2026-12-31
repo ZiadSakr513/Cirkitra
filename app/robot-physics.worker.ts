@@ -1,0 +1,203 @@
+import loadMujoco from "@mujoco/mujoco";
+
+import {
+  ROBOT_STATE_FLOATS_PER_BODY,
+  ROBOT_STATE_FLOATS_PER_JOINT,
+  RobotPhysicsSession,
+  type MujocoRuntime,
+} from "../lib/robotics/simulation.ts";
+import type {
+  RobotPhysicsClientMessage,
+  RobotPhysicsStateMessage,
+  RobotPhysicsWorkerMessage,
+} from "./robot-physics-protocol.ts";
+
+interface WorkerScope {
+  onmessage: ((event: MessageEvent<RobotPhysicsClientMessage>) => void) | null;
+  postMessage: (message: RobotPhysicsWorkerMessage, transfer?: Transferable[]) => void;
+}
+
+const scope = self as unknown as WorkerScope;
+
+const TICK_INTERVAL_MS = 4;
+const REPORT_INTERVAL_MS = 16;
+const MAX_ELAPSED_SECONDS = 0.05;
+const MAX_STEPS_PER_TICK = 100;
+
+type MujocoModule = Awaited<ReturnType<typeof loadMujoco>>;
+
+let mujoco: MujocoModule | null = null;
+let session: RobotPhysicsSession | null = null;
+let running = false;
+let timerId: ReturnType<typeof setTimeout> | null = null;
+let previousTickAt = 0;
+let previousReportAt = 0;
+let accumulator = 0;
+let stepsSinceReport = 0;
+let stepWorkMsSinceReport = 0;
+
+function post(message: RobotPhysicsWorkerMessage, transfer?: Transferable[]) {
+  scope.postMessage(message, transfer);
+}
+
+function postError(error: unknown) {
+  post({ type: "error", message: error instanceof Error ? error.message : String(error) });
+}
+
+function clearLoopTimer() {
+  if (timerId !== null) {
+    clearTimeout(timerId);
+    timerId = null;
+  }
+}
+
+function publishState(now = performance.now()) {
+  if (!session) return;
+  const metadata = session.metadata;
+  const bodyPoseBuffer = new Float64Array(metadata.bodies.length * ROBOT_STATE_FLOATS_PER_BODY);
+  const jointStateBuffer = new Float64Array(metadata.joints.length * ROBOT_STATE_FLOATS_PER_JOINT);
+  session.writeBodyPoseBuffer(bodyPoseBuffer);
+  session.writeJointStateBuffer(jointStateBuffer);
+  const elapsedSeconds = Math.max(0, now - previousReportAt) / 1000;
+  const stepsPerSecond = running && elapsedSeconds > 0 ? stepsSinceReport / elapsedSeconds : 0;
+  const avgStepMs = stepsSinceReport > 0 ? stepWorkMsSinceReport / stepsSinceReport : 0;
+  previousReportAt = now;
+  stepsSinceReport = 0;
+  stepWorkMsSinceReport = 0;
+  const message: RobotPhysicsStateMessage = {
+    type: "state",
+    simTimeSec: session.data.time,
+    contacts: session.data.ncon,
+    stepsPerSecond,
+    avgStepMs,
+    running,
+    servoPower: session.servoPower,
+    bodyPoseBuffer,
+    jointStateBuffer,
+  };
+  post(message, [bodyPoseBuffer.buffer, jointStateBuffer.buffer]);
+}
+
+function scheduleTick() {
+  if (!running || !session || timerId !== null) return;
+  timerId = setTimeout(tick, TICK_INTERVAL_MS);
+}
+
+function tick() {
+  timerId = null;
+  if (!running || !session) return;
+  try {
+    const now = performance.now();
+    const elapsedSeconds = Math.max(0, Math.min(MAX_ELAPSED_SECONDS, (now - previousTickAt) / 1000));
+    previousTickAt = now;
+    accumulator += elapsedSeconds;
+    const timestep = session.metadata.timeStepSeconds;
+    let stepped = 0;
+    const stepStart = performance.now();
+    while (accumulator >= timestep && stepped < MAX_STEPS_PER_TICK) {
+      session.step();
+      accumulator -= timestep;
+      stepped += 1;
+      stepsSinceReport += 1;
+    }
+    if (stepped >= MAX_STEPS_PER_TICK) accumulator = 0;
+    if (stepped > 0) stepWorkMsSinceReport += performance.now() - stepStart;
+    if (now - previousReportAt >= REPORT_INTERVAL_MS) publishState(now);
+    scheduleTick();
+  } catch (error) {
+    running = false;
+    clearLoopTimer();
+    postError(error);
+  }
+}
+
+function disposeSession() {
+  clearLoopTimer();
+  if (session) {
+    try {
+      session.dispose();
+    } catch {
+      // WASM handles may already be gone after a failed init.
+    }
+    session = null;
+  }
+}
+
+async function initialize(message: Extract<RobotPhysicsClientMessage, { type: "init" }>) {
+  disposeSession();
+  try {
+    if (!mujoco) {
+      mujoco = await loadMujoco();
+    }
+    const runtime = mujoco as unknown as MujocoRuntime;
+    session = new RobotPhysicsSession(runtime, message.robot, {
+      servoPower: message.servoPower,
+      targets: message.targets,
+    });
+    running = Boolean(message.running);
+    accumulator = 0;
+    stepsSinceReport = 0;
+    stepWorkMsSinceReport = 0;
+    previousTickAt = performance.now();
+    previousReportAt = previousTickAt;
+    post({ type: "ready", metadata: session.metadata });
+    publishState(previousReportAt);
+    scheduleTick();
+  } catch (error) {
+    session = null;
+    running = false;
+    clearLoopTimer();
+    postError(error);
+  }
+}
+
+scope.onmessage = (event) => {
+  const message = event.data;
+  if (message.type === "init") {
+    void initialize(message);
+    return;
+  }
+  if (message.type === "shutdown") {
+    running = false;
+    disposeSession();
+    return;
+  }
+  if (!session) return;
+  try {
+    switch (message.type) {
+      case "setTargets":
+        session.setTargets(message.targets);
+        break;
+      case "setRunning": {
+        running = Boolean(message.running);
+        if (running) {
+          accumulator = 0;
+          stepsSinceReport = 0;
+          stepWorkMsSinceReport = 0;
+          previousTickAt = performance.now();
+          previousReportAt = previousTickAt;
+          scheduleTick();
+        } else {
+          clearLoopTimer();
+        }
+        publishState();
+        break;
+      }
+      case "setServoPower":
+        session.setServoPower(message.enabled);
+        publishState();
+        break;
+      case "reset":
+        session.reset(true);
+        accumulator = 0;
+        stepsSinceReport = 0;
+        stepWorkMsSinceReport = 0;
+        previousTickAt = performance.now();
+        previousReportAt = previousTickAt;
+        publishState(previousReportAt);
+        break;
+    }
+  } catch (error) {
+    postError(error);
+  }
+};
