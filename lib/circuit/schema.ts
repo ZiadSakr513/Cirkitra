@@ -1,5 +1,6 @@
 import { CIRCUIT_PROJECT_SCHEMA_VERSION, type CircuitProject } from "./types.ts";
 import { isBoardType } from "./boards.ts";
+import { safeParseRoboticsProject } from "../robotics/schema.ts";
 
 export type ValidationIssueCode =
   | "invalid_type"
@@ -301,6 +302,20 @@ export function safeParseCircuitProject(
   }
   if (value.activeBoardId !== undefined && (typeof value.activeBoardId !== "string" || !value.activeBoardId.trim())) {
     issues.push({ code: "invalid_type", path: "$.activeBoardId", message: "Expected a placed-board component ID.", received: value.activeBoardId });
+  }
+
+  if (value.robotics !== undefined) {
+    const robotics = safeParseRoboticsProject(value.robotics);
+    if (!robotics.success) {
+      for (const issue of robotics.issues) {
+        issues.push({
+          code: issue.code,
+          path: `$.robotics${issue.path.slice(1)}`,
+          message: issue.message,
+          received: issue.received,
+        });
+      }
+    }
   }
 
   if (issues.length > 0) {

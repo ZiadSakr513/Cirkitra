@@ -1,0 +1,491 @@
+import { MATERIALS, type MaterialId } from "./materials.ts";
+import {
+  mat3FromEulerDeg,
+  mat3FromQuat,
+  mat3Mul,
+  mat3Transpose,
+  mat3Vec,
+  quatFromMat3,
+  quatMul,
+  vecAdd,
+  vecScale,
+  vecSub,
+} from "./math.ts";
+import type { Mat3, Quat } from "./math.ts";
+import type { RobotLink, RobotPart, RoboticsProject, Vec3 } from "./schema.ts";
+
+export interface PartDefaults {
+  plate: {
+    cornerRadius: number;
+    holes: "none" | "corners" | "grid" | "slot";
+    material: MaterialId;
+  };
+  disc: {
+    thickness: number;
+    teeth: boolean;
+    holes: "none" | "boltCircle" | "center";
+    material: MaterialId;
+  };
+  link: {
+    width: number;
+    thickness: number;
+    lighteningHoles: boolean;
+    material: MaterialId;
+  };
+  bracket: {
+    width: number;
+    height: number;
+    depth: number;
+    thickness: number;
+    material: MaterialId;
+  };
+  gripper: {
+    fingerLength: number;
+    width: number;
+    opening: number;
+    material: MaterialId;
+  };
+  fastener: {
+    screw: { length: number; radius: number; material: MaterialId };
+    standoff: { length: number; radius: number; material: MaterialId };
+    foot: { length: number; radius: number; material: MaterialId };
+  };
+}
+
+/** Default dimensions and materials used when a part omits optional fields. */
+export const PART_DEFAULTS: PartDefaults = {
+  plate: { cornerRadius: 0.004, holes: "none", material: "aluminum" },
+  disc: { thickness: 0.006, teeth: false, holes: "none", material: "aluminum" },
+  link: { width: 0.024, thickness: 0.012, lighteningHoles: false, material: "aluminum" },
+  bracket: { width: 0.08, height: 0.06, depth: 0.05, thickness: 0.004, material: "aluminum" },
+  gripper: { fingerLength: 0.065, width: 0.06, opening: 0.035, material: "plastic" },
+  fastener: {
+    screw: { length: 0.012, radius: 0.003, material: "steel" },
+    standoff: { length: 0.025, radius: 0.0035, material: "brass" },
+    foot: { length: 0.005, radius: 0.008, material: "rubber" },
+  },
+};
+
+export type GripperDimensions = {
+  fingerLength: number;
+  width: number;
+  opening: number;
+  jawThickness: number;
+  jawWidthX: number;
+  palmLength: number;
+  jawLength: number;
+  palmX: number;
+  jawCenterY: number;
+};
+
+export function resolveGripperDimensions(part: Extract<RobotPart, { kind: "gripper" }>): GripperDimensions {
+  const fingerLength = part.fingerLength ?? PART_DEFAULTS.gripper.fingerLength;
+  const width = part.width ?? PART_DEFAULTS.gripper.width;
+  const requestedOpening = part.opening ?? PART_DEFAULTS.gripper.opening;
+  const jawThickness = Math.min(0.016, Math.max(0.006, width * 0.16));
+  const jawWidthX = Math.max(0.014, Math.min(0.03, width * 0.55));
+  const maxOpening = Math.max(0, width - 2 * jawThickness);
+  const opening = Math.min(Math.max(0, requestedOpening), maxOpening);
+  const palmLength = fingerLength * 0.35;
+  const jawLength = fingerLength * 0.65;
+  return {
+    fingerLength,
+    width,
+    opening,
+    jawThickness,
+    jawWidthX,
+    palmLength,
+    jawLength,
+    palmX: 0.036,
+    jawCenterY: opening / 2 + jawThickness / 2,
+  };
+}
+
+export function defaultPartMaterial(part: RobotPart): MaterialId {
+  if (part.material) return part.material;
+  switch (part.kind) {
+    case "plate":
+      return PART_DEFAULTS.plate.material;
+    case "disc":
+      return PART_DEFAULTS.disc.material;
+    case "link":
+      return PART_DEFAULTS.link.material;
+    case "bracket":
+      return PART_DEFAULTS.bracket.material;
+    case "gripper":
+      return PART_DEFAULTS.gripper.material;
+    case "fastener":
+      return PART_DEFAULTS.fastener[part.style].material;
+  }
+}
+
+export interface LocalPrimitive {
+  shape: "box" | "cylinder";
+  /** Full box extents [x, y, z] when shape is "box". */
+  size?: Vec3;
+  /** Cylinder radius/height when shape is "cylinder". */
+  radius?: number;
+  height?: number;
+  /** Primitive center in the part-local frame. */
+  center: Vec3;
+}
+
+function localPrimitives(part: RobotPart): LocalPrimitive[] {
+  switch (part.kind) {
+    case "plate":
+      return [{ shape: "box", size: [...part.size] as Vec3, center: [0, 0, 0] }];
+    case "disc":
+      return [
+        {
+          shape: "cylinder",
+          radius: part.radius,
+          height: part.thickness ?? PART_DEFAULTS.disc.thickness,
+          center: [0, 0, 0],
+        },
+      ];
+    case "link": {
+      const width = part.width ?? PART_DEFAULTS.link.width;
+      const thickness = part.thickness ?? PART_DEFAULTS.link.thickness;
+      return [
+        {
+          shape: "box",
+          size: [thickness, width, part.length],
+          center: [0, 0, part.length / 2],
+        },
+      ];
+    }
+    case "bracket":
+      return [
+        {
+          shape: "box",
+          size: [
+            part.width ?? PART_DEFAULTS.bracket.width,
+            part.depth ?? PART_DEFAULTS.bracket.depth,
+            part.height ?? PART_DEFAULTS.bracket.height,
+          ],
+          center: [0, 0, 0],
+        },
+      ];
+    case "gripper": {
+      const dims = resolveGripperDimensions(part);
+      return [
+        {
+          shape: "box",
+          size: [dims.palmX, dims.width, dims.palmLength],
+          center: [0, 0, dims.palmLength / 2],
+        },
+        {
+          shape: "box",
+          size: [dims.jawWidthX, dims.jawThickness, dims.jawLength],
+          center: [0, dims.jawCenterY, dims.palmLength + dims.jawLength / 2],
+        },
+        {
+          shape: "box",
+          size: [dims.jawWidthX, dims.jawThickness, dims.jawLength],
+          center: [0, -dims.jawCenterY, dims.palmLength + dims.jawLength / 2],
+        },
+      ];
+    }
+    case "fastener": {
+      const defaults = PART_DEFAULTS.fastener[part.style];
+      return [
+        {
+          shape: "cylinder",
+          radius: part.radius ?? defaults.radius,
+          height: part.length ?? defaults.length,
+          center: [0, 0, 0],
+        },
+      ];
+    }
+  }
+}
+
+export type CollisionShape =
+  | { type: "box"; size: Vec3; origin: Vec3; quaternion: Quat }
+  | { type: "cylinder"; radius: number; height: number; origin: Vec3; quaternion: Quat };
+
+/** Collision primitives for a part, already transformed into the link frame. */
+export function partCollisionShapes(part: RobotPart): CollisionShape[] {
+  const translation = part.origin ?? [0, 0, 0];
+  const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
+  const partQuaternion = quatFromMat3(rotation);
+  const identity: Quat = [1, 0, 0, 0];
+  return localPrimitives(part).map((primitive) => {
+    const origin = vecAdd(translation, mat3Vec(rotation, primitive.center));
+    const quaternion = quatMul(partQuaternion, identity);
+    if (primitive.shape === "box") {
+      return {
+        type: "box",
+        size: [...primitive.size!] as Vec3,
+        origin,
+        quaternion,
+      };
+    }
+    return {
+      type: "cylinder",
+      radius: primitive.radius!,
+      height: primitive.height!,
+      origin,
+      quaternion,
+    };
+  });
+}
+
+export interface Aabb {
+  min: Vec3;
+  max: Vec3;
+}
+
+/** World/link-frame axis-aligned bounding box of all collision shapes in a link. */
+export function linkAabb(link: RobotLink): Aabb {
+  const min: Vec3 = [Infinity, Infinity, Infinity];
+  const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+  let count = 0;
+  for (const part of link.parts) {
+    for (const shape of partCollisionShapes(part)) {
+      const rotation = mat3FromQuat(shape.quaternion);
+      const half: Vec3 = shape.type === "box"
+        ? [shape.size[0] / 2, shape.size[1] / 2, shape.size[2] / 2]
+        : [shape.radius, shape.radius, shape.height / 2];
+      for (let axis = 0; axis < 3; axis += 1) {
+        const row = axis * 3;
+        const extent =
+          Math.abs(rotation[row]) * half[0] +
+          Math.abs(rotation[row + 1]) * half[1] +
+          Math.abs(rotation[row + 2]) * half[2];
+        min[axis] = Math.min(min[axis], shape.origin[axis] - extent);
+        max[axis] = Math.max(max[axis], shape.origin[axis] + extent);
+      }
+      count += 1;
+    }
+  }
+  if (count === 0) throw new Error(`Link "${link.id}" has no mechanical parts.`);
+  return { min, max };
+}
+
+export interface InertiaTensor {
+  ixx: number;
+  iyy: number;
+  izz: number;
+  ixy: number;
+  ixz: number;
+  iyz: number;
+}
+
+function diagonalInertia(ixx: number, iyy: number, izz: number): InertiaTensor {
+  return { ixx, iyy, izz, ixy: 0, ixz: 0, iyz: 0 };
+}
+
+function inertiaToMatrix(inertia: InertiaTensor): Mat3 {
+  return [
+    inertia.ixx, inertia.ixy, inertia.ixz,
+    inertia.ixy, inertia.iyy, inertia.iyz,
+    inertia.ixz, inertia.iyz, inertia.izz,
+  ];
+}
+
+function matrixToInertia(m: Mat3): InertiaTensor {
+  return {
+    ixx: m[0],
+    iyy: m[4],
+    izz: m[8],
+    ixy: m[1],
+    ixz: m[2],
+    iyz: m[5],
+  };
+}
+
+function scaleInertia(inertia: InertiaTensor, scale: number): InertiaTensor {
+  return {
+    ixx: inertia.ixx * scale,
+    iyy: inertia.iyy * scale,
+    izz: inertia.izz * scale,
+    ixy: inertia.ixy * scale,
+    ixz: inertia.ixz * scale,
+    iyz: inertia.iyz * scale,
+  };
+}
+
+function addInertia(a: InertiaTensor, b: InertiaTensor): InertiaTensor {
+  return {
+    ixx: a.ixx + b.ixx,
+    iyy: a.iyy + b.iyy,
+    izz: a.izz + b.izz,
+    ixy: a.ixy + b.ixy,
+    ixz: a.ixz + b.ixz,
+    iyz: a.iyz + b.iyz,
+  };
+}
+
+function rotateInertia(inertia: InertiaTensor, rotation: Mat3): InertiaTensor {
+  const rotated = mat3Mul(rotation, mat3Mul(inertiaToMatrix(inertia), mat3Transpose(rotation)));
+  return matrixToInertia(rotated);
+}
+
+/** Parallel-axis shift of an inertia tensor when translating the reference point by offset. */
+function shiftInertia(inertia: InertiaTensor, massKg: number, offset: Vec3): InertiaTensor {
+  const [dx, dy, dz] = offset;
+  const d2 = dx * dx + dy * dy + dz * dz;
+  return {
+    ixx: inertia.ixx + massKg * (d2 - dx * dx),
+    iyy: inertia.iyy + massKg * (d2 - dy * dy),
+    izz: inertia.izz + massKg * (d2 - dz * dz),
+    ixy: inertia.ixy - massKg * dx * dy,
+    ixz: inertia.ixz - massKg * dx * dz,
+    iyz: inertia.iyz - massKg * dy * dz,
+  };
+}
+
+interface MassComponent {
+  massKg: number;
+  center: Vec3;
+  inertia: InertiaTensor;
+  friction: number;
+}
+
+function primitiveMassProperties(
+  primitive: LocalPrimitive,
+  densityKgM3: number,
+): { massKg: number; inertia: InertiaTensor } {
+  if (primitive.shape === "box") {
+    const [sx, sy, sz] = primitive.size!;
+    const massKg = densityKgM3 * sx * sy * sz;
+    return {
+      massKg,
+      inertia: diagonalInertia(
+        (massKg * (sy * sy + sz * sz)) / 12,
+        (massKg * (sx * sx + sz * sz)) / 12,
+        (massKg * (sx * sx + sy * sy)) / 12,
+      ),
+    };
+  }
+  const radius = primitive.radius!;
+  const height = primitive.height!;
+  const massKg = densityKgM3 * Math.PI * radius * radius * height;
+  const side = (massKg * (3 * radius * radius + height * height)) / 12;
+  const axial = (massKg * radius * radius) / 2;
+  return { massKg, inertia: diagonalInertia(side, side, axial) };
+}
+
+function partMassComponents(part: RobotPart): MassComponent[] {
+  const materialId = defaultPartMaterial(part);
+  const material = MATERIALS[materialId];
+  const translation = part.origin ?? [0, 0, 0];
+  const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
+  return localPrimitives(part).map((primitive) => {
+    const local = primitiveMassProperties(primitive, material.densityKgM3);
+    const center = vecAdd(translation, mat3Vec(rotation, primitive.center));
+    return {
+      massKg: local.massKg,
+      center,
+      inertia: rotateInertia(local.inertia, rotation),
+      friction: material.friction,
+    };
+  });
+}
+
+export interface LinkPhysical {
+  massKg: number;
+  centerOfMass: Vec3;
+  inertiaKgM2: InertiaTensor;
+  friction: number;
+}
+
+export interface RobotPhysicalSummary {
+  totalMassKg: number;
+  links: Record<string, LinkPhysical>;
+}
+
+function assertFinitePhysical(physical: LinkPhysical, linkId: string): void {
+  if (!Number.isFinite(physical.massKg) || physical.massKg <= 0) {
+    throw new Error(`Link "${linkId}" must have positive finite mass.`);
+  }
+  for (const value of [...physical.centerOfMass, ...Object.values(physical.inertiaKgM2), physical.friction]) {
+    if (!Number.isFinite(value)) throw new Error(`Link "${linkId}" has non-finite physical properties.`);
+  }
+  if (physical.inertiaKgM2.ixx <= 0 || physical.inertiaKgM2.iyy <= 0 || physical.inertiaKgM2.izz <= 0) {
+    throw new Error(`Link "${linkId}" must have positive diagonal inertia.`);
+  }
+  if (physical.friction < 0) throw new Error(`Link "${linkId}" has negative friction.`);
+}
+
+/**
+ * Compute a link's physical properties from its parts and material densities.
+ * Holes and engraved details are visual only; collision/mass primitives use the
+ * conservative outer geometry listed in localPrimitives().
+ */
+export function computeLinkPhysical(link: RobotLink): LinkPhysical {
+  const components = link.parts.flatMap(partMassComponents);
+  let derivedMass = 0;
+  const weightedCenter: Vec3 = [0, 0, 0];
+  let weightedFriction = 0;
+  for (const component of components) {
+    derivedMass += component.massKg;
+    weightedCenter[0] += component.massKg * component.center[0];
+    weightedCenter[1] += component.massKg * component.center[1];
+    weightedCenter[2] += component.massKg * component.center[2];
+    weightedFriction += component.massKg * component.friction;
+  }
+  if (!(derivedMass > 0)) throw new Error(`Link "${link.id}" has zero derived mass.`);
+
+  const derivedCenter = vecScale(weightedCenter, 1 / derivedMass);
+  let inertia = diagonalInertia(0, 0, 0);
+  for (const component of components) {
+    const offset = vecSub(component.center, derivedCenter);
+    inertia = addInertia(inertia, shiftInertia(component.inertia, component.massKg, offset));
+  }
+
+  let massKg = derivedMass;
+  if (link.massKg !== undefined) {
+    const scale = link.massKg / derivedMass;
+    massKg = link.massKg;
+    inertia = scaleInertia(inertia, scale);
+  }
+
+  let centerOfMass = derivedCenter;
+  if (link.centerOfMass !== undefined) {
+    const offset = vecSub(link.centerOfMass, derivedCenter);
+    inertia = shiftInertia(inertia, massKg, offset);
+    centerOfMass = [...link.centerOfMass] as Vec3;
+  }
+
+  if (link.inertiaDiagonalKgM2 !== undefined) {
+    inertia = diagonalInertia(
+      link.inertiaDiagonalKgM2[0],
+      link.inertiaDiagonalKgM2[1],
+      link.inertiaDiagonalKgM2[2],
+    );
+  }
+
+  const friction = link.friction !== undefined ? link.friction : weightedFriction / derivedMass;
+  const physical: LinkPhysical = { massKg, centerOfMass, inertiaKgM2: inertia, friction };
+  assertFinitePhysical(physical, link.id);
+  return physical;
+}
+
+/** Compute physical summaries for every link plus the robot's total mass. */
+export function summarizeRobotPhysical(robot: RoboticsProject): RobotPhysicalSummary {
+  const links: Record<string, LinkPhysical> = {};
+  let totalMassKg = 0;
+  for (const link of robot.links) {
+    const physical = computeLinkPhysical(link);
+    links[link.id] = physical;
+    totalMassKg += physical.massKg;
+  }
+  return { totalMassKg, links };
+}
+
+export function partMassKg(part: RobotPart): number {
+  const material = MATERIALS[defaultPartMaterial(part)];
+  return localPrimitives(part).reduce(
+    (sum, primitive) => sum + primitiveMassProperties(primitive, material.densityKgM3).massKg,
+    0,
+  );
+}
+
+// Re-exported for Phase 3's visual builder so it uses the same part transforms.
+export function partTransform(part: RobotPart): { translation: Vec3; rotation: Mat3; quaternion: Quat } {
+  const translation = part.origin ?? [0, 0, 0];
+  const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
+  return { translation, rotation, quaternion: quatFromMat3(rotation) };
+}

@@ -112,6 +112,7 @@ export function migrateCircuitProject(
       : input.components,
     connections: rawConnections.map(migrateConnection),
     code: legacyCode(input),
+    ...(input.robotics === undefined ? {} : { robotics: input.robotics }),
   };
 
   return { value: migrated, migratedFrom: 0 };

@@ -2,7 +2,7 @@
 
 ## Current status
 
-Phase 0 (clean baseline) and Phase 1 (MuJoCo browser proof) are complete. No product robotics code exists yet; the product robot schema/compiler starts in Phase 2.
+Phases 0–2 are complete: clean baseline, MuJoCo browser proof, and the robot data model + MJCF compiler. No product 3D UI exists yet; the static 3D Robot tab starts in Phase 3.
 
 - Working branch: `feat/mujoco-robotics` (created from GitHub `main` at `d17105b`)
 - Baseline date: 2026-12-31
@@ -113,7 +113,89 @@ Screenshots reviewed and copied to `work/robotics-verification/phase1-mujoco-lab
 | `npm test` | Pass — **719 tests, 0 failures** (714 baseline + 5 lab tests) |
 | Real browser `/lab/mujoco` | Pass (see table above) |
 
+## Phase 2 — Robot data model + MuJoCo compiler
+
+### Data model (`lib/robotics/schema.ts`)
+
+- Optional `CircuitProject.robotics?: RoboticsProject` (validated by the circuit schema on parse/import/export).
+- `schemaVersion: 1`, robot `name`, `links[]`, `joints[]`. Unknown fields, duplicate ids, bad references, cycles, multiple roots, and floating roots are rejected.
+- Links: `id`, `name`, `parts[]` (1–16 per link, ≤ 80 total), optional physical overrides `massKg`, `centerOfMass`, `inertiaDiagonalKgM2`, `friction`.
+- Mechanical parts (`parts[]`), all with optional `origin` (meters), `rotationDeg` (fixed-axis XYZ: `R = Rz·Ry·Rx`), and `material`:
+  - `plate` — `size [x,y,z]`, optional `cornerRadius`, `holes` (`none|corners|grid|slot`).
+  - `disc` — `radius`, optional `thickness`, `teeth`, `holes` (`none|boltCircle|center`).
+  - `link` — extends +Z from 0 to `length`; optional `width` (Y), `thickness` (X), `lighteningHoles`.
+  - `bracket` — `style` (`u|l|pan-tilt`), optional `width`, `height`, `depth`, `thickness`.
+  - `gripper` — optional `fingerLength`, `width`, `opening`; wrist mount at z=0, jaws along ±Y.
+  - `fastener` — `style` (`screw|standoff|foot`), optional `length`, `radius`.
+- Joints: only `type: "revolute"` in v1; `parentLinkId`, `childLinkId`, `origin` in parent frame, `axis`, `limits { minDeg, maxDeg }`, `homeDeg` within limits, optional `damping`, `armature`, `frictionLoss`, and optional `actuator`.
+- Actuator binding: `componentId`, `direction (±1)`, `offsetDeg`, optional `servoModel` (`sg90|mg996r|generic`), optional `maxTorqueNm` / `maxSpeedDegPerSec` overrides. Each circuit servo component id may bind only one joint.
+- Grounding rule: single root link; its collision/visual AABB must touch z=0 within ±0.005 m. A grounded single-link robot with zero joints is valid.
+- Fixed tooling (e.g. the 3-DOF fixed gripper) is authored as a part on the driven link rather than an extra joint, keeping joint count = driven servo count.
+
+### Presets (`materials.ts`, `servos.ts`, `parts.ts`)
+
+| Material | Density kg/m³ | Friction |
+|---|---:|---:|
+| aluminum | 2700 | 0.60 |
+| plastic | 1150 | 0.40 |
+| acrylic | 1190 | 0.45 |
+| brass | 8500 | 0.35 |
+| steel | 7850 | 0.50 |
+| rubber | 1100 | 0.95 |
+
+| Servo | Nominal torque | No-load speed | Voltage | No-load / holding / stall current |
+|---|---:|---:|---|---|
+| `sg90` | 0.18 N·m | 500°/s | 4.8–6.0 V | 0.06 / 0.04 / 0.65 A |
+| `mg996r` | 0.92 N·m | 360°/s | 4.8–6.6 V | 0.10 / 0.08 / 2.50 A |
+| `generic` | 1.50 N·m | 360°/s | 4.5–6.0 V | 0.08 / 0.06 / 1.50 A |
+
+- Defaults live in `PART_DEFAULTS`/`resolveGripperDimensions`; materials/servo values are nominal editable starting specs (electrical fields are reserved for Phase 8).
+- Mass/inertia are derived analytically from material density and each part's collision primitives (box/cylinder formulas, rotated into the link frame, combined with the parallel-axis theorem).
+- Holes, teeth, and visual details are not subtracted from mass/inertia or collision geometry — colliders are conservative outer shapes.
+- Overrides: `massKg` scales derived inertia; `centerOfMass` shifts inertia to the new reference point; `inertiaDiagonalKgM2` replaces inertia about the final COM with a diagonal tensor; `friction` replaces mass-weighted material friction.
+
+### MJCF compiler (`compiler.ts`)
+
+- `compileRobotToMjcf(robot, options?)` validates, computes physical summaries, and emits deterministic XML (identical input → identical output).
+- Defaults: timestep `0.001 s`, gravity `-9.81`, `integrator="implicitfast"`, `angle="degree"`, `inertiafromgeom="false"`, damping `0.02`, armature `0.005`, friction loss `0.005`.
+- Stable names: bodies `link_<id>`, joints `joint_<id>`, actuators `motor_<id>`, collision geoms `geom_<link>_<partIndex>_<shapeIndex>`, floor `floor`.
+- Explicit `<inertial pos=... mass=... fullinertia=.../>` per body; collision bits: robot `contype=2, conaffinity=1`, floor `contype=1, conaffinity=2` (robot collides with environment/floor, not itself).
+- Motors: `<motor ... ctrllimited="true" ctrlrange="-maxTorque maxTorque"/>`; default servo model `generic` when omitted.
+- Keyframe `home` stores `qpos` in radians (verified against MuJoCo: `model.key_qpos` and `mj_resetDataKeyframe` match `metadata.homeQposRad`).
+- Returned metadata (`RobotCompilationMetadata`) gives body link ids/names/masses/inertia/friction/geoms, joint qpos/dof indices, normalized axes, limits, home radians, actuator index/range/effective servo spec, floor/keyframe names, total mass, and physical summary. Indices match MuJoCo addresses after compilation (tested).
+- No fixed joint type yet; revolute joints with optional actuator, zero-joint static robots supported (no `<actuator>`/`<keyframe>` emitted).
+
+### Reference fixtures (`fixtures.ts`)
+
+| Fixture | Links / joints | Servos | Total mass | Notes |
+|---|---|---|---:|---|
+| `PAN_TILT_2DOF` | base, yaw_stage, head / yaw, tilt | 2× SG90 | 1.066 kg | Layered acrylic base, aluminum bearing ring, toothed platter, pan-tilt yoke, aluminum head plates |
+| `ARM_3DOF` | base, turret, upper_arm, forearm / waist, shoulder, elbow | SG90 + 2× MG996R | 1.470 kg | 0.2×0.16 m base, tower turret, 0.14 m + 0.12 m aluminum links, fixed gripper part at forearm end; home elbow 90° |
+| `ARM_4DOF_GRIPPER` | base, turret, upper_arm, forearm, wrist / waist, shoulder, elbow, wrist | 2× SG90 + 2× MG996R | 1.402 kg | 0.13 m + 0.10 m links, wrist-driven gripper, home elbow 90° |
+
+- Actuator bindings use placeholder component ids (`servo_waist`, etc.) to be replaced by real circuit component ids in Phase 5/6. Center servo angles map to home: `jointDeg = offsetDeg + direction * servoDeg` (e.g. MG996R shoulder offset −90°).
+
+### Project integration
+
+- `lib/circuit/types.ts`: `CircuitProject.robotics?: RoboticsProject`.
+- `lib/circuit/schema.ts`: validates `robotics` via `safeParseRoboticsProject`; failures surface as `$.robotics...` issues.
+- Export/import (`.aics`/JSON), stored-project import, and legacy v0 migration preserve robotics. Removing circuit components keeps the robot attached for later binding checks.
+- `lib/robotics/project-integration.test.ts` covers round-trip, invalid device paths, stored identity override, legacy migration, and component removal.
+
+### Phase 2 verification
+
+| Check | Result |
+|---|---|
+| `npx tsc --noEmit --incremental false` | Pass |
+| `npm run lint` | Pass |
+| `npm run build` | Pass |
+| Full suite (`npm test`) | Pass — **749 tests, 0 failures** (719 prior + 30 new) |
+| Headless MuJoCo compile/step | All 3 fixtures compile; metadata addresses/limits/inertia/keyframe verified; 0.8 s unpowered stepping finite, within limits, arm moves under gravity; +0.5 N·m shoulder torque moves shoulder positively; static robot steps cleanly |
+
+New test files: `schema.test.ts` (9), `parts.test.ts` (8), `compiler.test.ts` (6), `project-integration.test.ts` (7).
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
-- **Phase 1 — 2026-12-31:** MuJoCo WASM + Web Worker + Three.js lab proof passes headless and browser verification; 719 tests pass. Ready for Gate 1 review.
+- **Phase 1 — 2026-12-31:** MuJoCo WASM + Web Worker + Three.js lab proof passes headless and browser verification; 719 tests pass.
+- **Phase 2 — 2026-12-31:** robot schema, physical derivation, deterministic MJCF compiler, three reference fixtures, and project integration complete; 749 tests pass. Ready for Gate 2 review.

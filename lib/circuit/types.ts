@@ -1,3 +1,5 @@
+import type { RoboticsProject } from "../robotics/schema.ts";
+
 /** The on-disk/API schema version for CircuitProject. */
 export const CIRCUIT_PROJECT_SCHEMA_VERSION = 1 as const;
 
@@ -75,6 +77,8 @@ export interface CircuitProject {
   programs?: Record<string, string>;
   /** Optional selected board identity; legacy files resolve to the first board of `board` type. */
   activeBoardId?: string;
+  /** Optional mechanical 3D robot attached to this circuit, compiled to MuJoCo MJCF. */
+  robotics?: RoboticsProject;
 }
 
 export type CircuitProjectInput = Omit<CircuitProject, "schemaVersion"> & {
