@@ -10,6 +10,8 @@ import {
   GRIPPER_GRASP_TEST,
   MOBILE_MANIPULATOR,
   PAN_TILT_2DOF,
+  PARALLELOGRAM_ARM_4DOF,
+  QUADRUPED_8DOF,
   ROVER_2WD,
   ROVER_4WD,
   SCARA_4DOF,
@@ -34,6 +36,8 @@ const FIXTURES: ReadonlyArray<{ id: string; label: string; model: RoboticsProjec
   { id: "rover-4wd", label: "4WD Rover", model: ROVER_4WD },
   { id: "grasp-test", label: "Grasp Test", model: GRIPPER_GRASP_TEST },
   { id: "mobile-manipulator", label: "Mobile Manipulator", model: MOBILE_MANIPULATOR },
+  { id: "parallelogram-arm", label: "Parallelogram Arm", model: PARALLELOGRAM_ARM_4DOF },
+  { id: "quadruped", label: "Quadruped 8-DOF", model: QUADRUPED_8DOF },
 ];
 
 interface PreviewDrive {
@@ -101,6 +105,66 @@ export default function RobotFixturePreview() {
     at(6800, () => setGraspPlaying(false));
   };
 
+  const playParallelogramDemo = () => {
+    clearGraspDemo();
+    setGraspPlaying(true);
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    const at = (ms: number, action: () => void) => {
+      timersRef.current.push(setTimeout(action, ms));
+    };
+    setGraspGrippers({ gripper_tool_0: { openFraction: 0, enabled: true } });
+    setGraspDrives({
+      shoulder: { targetDeg: 40, enabled: true },
+      waist: { targetDeg: 25, enabled: true },
+      wrist_roll: { targetDeg: 30, enabled: true },
+    });
+    at(1400, () => setGraspDrives({
+      shoulder: { targetDeg: -40, enabled: true },
+      waist: { targetDeg: -25, enabled: true },
+      wrist_roll: { targetDeg: -30, enabled: true },
+    }));
+    at(2800, () => setGraspDrives({
+      shoulder: { targetDeg: 0, enabled: true },
+      waist: { targetDeg: 0, enabled: true },
+      wrist_roll: { targetDeg: 0, enabled: true },
+    }));
+    at(3300, () => setGraspGrippers({ gripper_tool_0: { openFraction: 1, enabled: true } }));
+    at(3800, () => setGraspPlaying(false));
+  };
+
+  const playQuadrupedDemo = () => {
+    clearGraspDemo();
+    setGraspPlaying(true);
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    const at = (ms: number, action: () => void) => {
+      timersRef.current.push(setTimeout(action, ms));
+    };
+    const tags = ["front_left", "rear_right", "front_right", "rear_left"] as const;
+    const allTags = ["front_left", "front_right", "rear_left", "rear_right"] as const;
+    const drivesFor = (lifted: string | null): Record<string, PreviewDrive> => {
+      const drives: Record<string, PreviewDrive> = {};
+      for (const tag of allTags) {
+        const liftedLeg = tag === lifted;
+        drives[`hip_${tag}`] = { targetDeg: liftedLeg ? 28 : 35, enabled: true };
+        drives[`knee_${tag}`] = { targetDeg: liftedLeg ? -88 : -70, enabled: true };
+      }
+      return drives;
+    };
+    setGraspDrives(drivesFor(null));
+    let t = 250;
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      for (const tag of tags) {
+        at(t, () => setGraspDrives(drivesFor(tag)));
+        t += 420;
+        at(t, () => setGraspDrives(drivesFor(null)));
+        t += 260;
+      }
+    }
+    at(t, () => setGraspPlaying(false));
+  };
+
   const lifecycle = useMemo(
     () => ({
       running,
@@ -118,6 +182,9 @@ export default function RobotFixturePreview() {
   );
 
   const isGraspFixture = active.id === "grasp-test";
+  const isParallelogramFixture = active.id === "parallelogram-arm";
+  const isQuadrupedFixture = active.id === "quadruped";
+  const usesDemoDrives = isGraspFixture || isParallelogramFixture || isQuadrupedFixture;
   const isRover = activeModel.joints.some((joint) => (joint.actuator?.drive ?? "servo") === "dcMotor");
   const roverDrives = useMemo(() => {
     if (!isRover || driveMode === "stop") return undefined;
@@ -130,7 +197,7 @@ export default function RobotFixturePreview() {
     }
     return next;
   }, [activeModel, driveMode, isRover]);
-  const viewportDrives = driveMode !== "stop" ? roverDrives : isGraspFixture ? graspDrives : undefined;
+  const viewportDrives = driveMode !== "stop" ? roverDrives : usesDemoDrives ? graspDrives : undefined;
 
   return (
     <main
@@ -218,6 +285,26 @@ export default function RobotFixturePreview() {
               {graspPlaying ? "Grasp demo running…" : "Play grasp demo"}
             </button>
           )}
+          {isParallelogramFixture && (
+            <button
+              type="button"
+              onClick={playParallelogramDemo}
+              disabled={graspPlaying}
+              style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
+            >
+              {graspPlaying ? "Arm sweeping…" : "Sweep arm"}
+            </button>
+          )}
+          {isQuadrupedFixture && (
+            <button
+              type="button"
+              onClick={playQuadrupedDemo}
+              disabled={graspPlaying}
+              style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
+            >
+              {graspPlaying ? "Gait running…" : "Show gait"}
+            </button>
+          )}
           {isRover && (["forward", "reverse", "spin"] as const).map((mode) => (
             <button
               key={mode}
@@ -249,7 +336,7 @@ export default function RobotFixturePreview() {
           model={activeModel}
           lifecycle={lifecycle}
           drives={viewportDrives}
-          grippers={isGraspFixture ? graspGrippers : undefined}
+          grippers={isGraspFixture || isParallelogramFixture ? graspGrippers : undefined}
           onViewportStatus={setStatus}
           onModelCommit={(next) => setEditedModels((current) => ({ ...current, [active.id]: next }))}
         />

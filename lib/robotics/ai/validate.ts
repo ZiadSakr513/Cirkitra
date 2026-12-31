@@ -2,10 +2,12 @@ import type { MjData, MjModel } from "@mujoco/mujoco";
 
 import { isServoComponentType, isStepperComponentType } from "../bindings.ts";
 import { compileRobotToMjcf } from "../compiler.ts";
-import { mat3FromEulerDeg, mat3Vec } from "../math.ts";
+import { mat3FromEulerDeg, mat3Transpose, mat3Vec, vecSub } from "../math.ts";
+import { computeLinkPoses, poseWorldPoint } from "../kinematics.ts";
 import { computeLinkPhysical, linkAabb, partAabb, type Aabb } from "../parts.ts";
 import {
   ROBOT_PART_KINDS,
+  jointHomeValue,
   safeParseRoboticsProject,
   type RoboticsProject,
   type Vec3,
@@ -240,10 +242,82 @@ function inferNonServoActuatorDrives(robot: RoboticsProject, circuitProject: Cir
   }
 }
 
+/** Links that participate in a point/hinge closure loop (used to allow passive loop joints). */
+function loopConstrainedLinkIds(robot: RoboticsProject): Set<string> {
+  const links = new Set<string>();
+  for (const constraint of robot.constraints ?? []) {
+    if (constraint.type === "gear") continue;
+    links.add(constraint.linkA);
+    links.add(constraint.linkB);
+  }
+  return links;
+}
+
+/** Home-pose consistency for declarative constraints and gear couplings. */
+function constraintIssues(robot: RoboticsProject): string[] {
+  const issues: string[] = [];
+  const constraints = robot.constraints ?? [];
+  if (constraints.length === 0) return issues;
+  const poses = computeLinkPoses(robot);
+  const zeroJointValues: Record<string, number> = Object.fromEntries(robot.joints.map((joint) => [joint.id, 0]));
+  const zeroPoses = computeLinkPoses(robot, zeroJointValues);
+  const jointById = new Map(robot.joints.map((joint) => [joint.id, joint]));
+  const anchorToleranceM = 0.003;
+  constraints.forEach((constraint, index) => {
+    const path = `$.constraints[${index}]`;
+    if (constraint.type === "gear") {
+      const jointA = jointById.get(constraint.jointA);
+      const jointB = jointById.get(constraint.jointB);
+      if (!jointA || !jointB) return;
+      const angular = jointA.type !== "prismatic";
+      if (angular !== (jointB.type !== "prismatic")) {
+        issues.push(`${path} gear constraint "${constraint.id}" couples an angular joint ("${jointA.id}") with a prismatic joint ("${jointB.id}"); both joints must be the same kind (both angular or both prismatic).`);
+        return;
+      }
+      const offset = constraint.offset ?? 0;
+      const qA = jointHomeValue(jointA);
+      const qB = jointHomeValue(jointB);
+      const expectedQB = offset + constraint.ratio * qA;
+      const tolerance = angular ? 0.05 : 5e-4;
+      if (Math.abs(qB - expectedQB) > tolerance) {
+        const suggestedOffset = Number((qB - constraint.ratio * qA).toFixed(angular ? 3 : 6));
+        issues.push(`${path} gear constraint "${constraint.id}" is not satisfied at home: it requires q(${jointB.id}) = offset + ratio * q(${jointA.id}) = ${expectedQB.toFixed(angular ? 3 : 6)}${angular ? " deg" : " m"}, but ${jointB.id} home is ${qB}${angular ? " deg" : " m"}. Set offset to ${suggestedOffset} (or adjust home angles).`);
+      }
+      return;
+    }
+    const poseA = poses[constraint.linkA];
+    const poseB = poses[constraint.linkB];
+    if (!poseA || !poseB) return;
+    const worldA = poseWorldPoint(poseA, constraint.anchorA);
+    const worldB = poseWorldPoint(poseB, constraint.anchorB);
+    const gap = Math.hypot(worldA[0] - worldB[0], worldA[1] - worldB[1], worldA[2] - worldB[2]);
+    if (gap > anchorToleranceM) {
+      const suggestedAnchorB = mat3Vec(mat3Transpose(poseB.rotation), vecSub(worldA, poseB.position));
+      issues.push(
+        `${path} ${constraint.type} constraint "${constraint.id}" anchors do not meet at the home pose: ${constraint.linkA} anchor is at [${formatSnapVec(worldA)}] but ${constraint.linkB} anchor is at [${formatSnapVec(worldB)}] (gap ${gap.toFixed(4)} m). Place both anchors at the same shared pivot in world space at home. Keeping anchorA=[${formatSnapVec(constraint.anchorA)}], set anchorB=[${formatSnapVec(suggestedAnchorB)}] in ${constraint.linkB} local coordinates (computed from the home pose) so the two anchors coincide, or move both links so their pivot hardware actually meets.`,
+      );
+      return;
+    }
+    const zeroA = zeroPoses[constraint.linkA];
+    const zeroB = zeroPoses[constraint.linkB];
+    if (zeroA && zeroB) {
+      const zeroPointA = poseWorldPoint(zeroA, constraint.anchorA);
+      const zeroPointB = poseWorldPoint(zeroB, constraint.anchorB);
+      const zeroGap = Math.hypot(zeroPointA[0] - zeroPointB[0], zeroPointA[1] - zeroPointB[1], zeroPointA[2] - zeroPointB[2]);
+      if (zeroGap > anchorToleranceM) {
+        issues.push(
+          `${path} ${constraint.type} constraint "${constraint.id}" does not close in the zero-joint reference pose (gap ${zeroGap.toFixed(4)} m between ${constraint.linkA} and ${constraint.linkB} anchors). Set loop joint homeDeg/homeMeters to 0 for joints between "${constraint.linkA}" and "${constraint.linkB}" so the reference pose matches the home pose, or replace the closure with a gear constraint.`,
+        );
+      }
+    }
+  });
+  return issues;
+}
+
 function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): string[] {
   const issues: string[] = [];
   const servos = listCircuitServoComponents(circuitProject);
-  const hasServoBoundJoint = robot.joints.some((joint) => (joint.actuator?.drive ?? "servo") === "servo");
+  const hasServoBoundJoint = robot.joints.some((joint) => joint.actuator && (joint.actuator.drive ?? "servo") === "servo");
   if (servos.length === 0 && hasServoBoundJoint) return ["The circuit has no servo components to bind to robot joints."];
   const byId = new Map(servos.map((servo) => [servo.componentId, servo]));
   const actuatedGrippers = robot.links.flatMap((link) =>
@@ -252,20 +326,25 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
       .filter((entry) => entry.part.kind === "gripper" && entry.part.actuator !== undefined),
   );
   // DC-motor and stepper joints are driven from their own circuit components and do not consume servos.
-  const servoJointCount = robot.joints.filter((joint) => (joint.actuator?.drive ?? "servo") === "servo").length;
+  const servoJointCount = robot.joints.filter((joint) => joint.actuator && (joint.actuator.drive ?? "servo") === "servo").length;
   const drivenCount = servoJointCount + actuatedGrippers.length;
   if (drivenCount !== servos.length) {
     if (actuatedGrippers.length === 0) {
       issues.push(`Robot must have exactly ${servos.length} joint${servos.length === 1 ? "" : "s"}, one for each supplied servo component, but it has ${servoJointCount}.`);
     } else {
-      issues.push(`Robot must have exactly ${servos.length} driven actuator${servos.length === 1 ? "" : "s"} (${robot.joints.length} joint${robot.joints.length === 1 ? "" : "s"} + ${actuatedGrippers.length} gripper actuator${actuatedGrippers.length === 1 ? "" : "s"}), one for each supplied servo component, but it has ${drivenCount}.`);
+      issues.push(`Robot must have exactly ${servos.length} driven actuator${servos.length === 1 ? "" : "s"} (${servoJointCount} servo joint${servoJointCount === 1 ? "" : "s"} + ${actuatedGrippers.length} gripper actuator${actuatedGrippers.length === 1 ? "" : "s"}), one for each supplied servo component, but it has ${drivenCount}.`);
     }
   }
   const used = new Map<string, string>();
+  const loopLinks = loopConstrainedLinkIds(robot);
+  const hasClosureLoop = loopLinks.size > 0;
   robot.joints.forEach((joint, index) => {
     const actuator = joint.actuator;
     if (!actuator) {
-      issues.push(`$.joints[${index}].actuator is required: every robot joint must bind a distinct circuit servo component.`);
+      if (hasClosureLoop && (loopLinks.has(joint.parentLinkId) || loopLinks.has(joint.childLinkId))) {
+        return; // passive joint inside a closed kinematic loop
+      }
+      issues.push(`$.joints[${index}].actuator is required: every robot joint must bind a distinct circuit servo component (unactuated joints are allowed only as passive joints inside a closed constraint loop).`);
       return;
     }
     const servo = byId.get(actuator.componentId);
@@ -908,6 +987,7 @@ export async function validateGeneratedRobot(
   repairVerticalPrismaticForce(robot, warnings);
   inferNonServoActuatorDrives(robot, options.circuitProject, warnings);
 
+  issues.push(...constraintIssues(robot));
   issues.push(...bindingIssues(robot, options.circuitProject));
   issues.push(...gripperIssues(robot, options.prompt));
   issues.push(...linkConnectivityIssues(robot));

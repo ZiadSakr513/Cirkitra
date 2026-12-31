@@ -1,5 +1,6 @@
+import { computeLinkPoses, poseWorldPoint, poseWorldDirection } from "./kinematics.ts";
 import { MATERIALS, type MaterialId } from "./materials.ts";
-import { mat3FromEulerDeg, quatFromMat3, vecScale, type Quat } from "./math.ts";
+import { mat3FromEulerDeg, quatFromMat3, vecAdd, vecScale, type Quat } from "./math.ts";
 import {
   computeLinkPhysical,
   GRIPPER_JAW_LEVER_ARM_M,
@@ -20,6 +21,7 @@ import {
   prismaticActuatorMapping,
   safeParseRoboticsProject,
   type RoboticsProject,
+  type RobotConstraintType,
   type RobotJoint,
   type RobotJointType,
   type RobotPart,
@@ -162,6 +164,22 @@ export interface CompiledRobotProp {
   qposIndex: number | null;
 }
 
+export interface CompiledRobotConstraint {
+  id: string;
+  type: RobotConstraintType;
+  linkA?: string;
+  linkB?: string;
+  jointA?: string;
+  jointB?: string;
+  /** MuJoCo equality element names generated for this constraint. */
+  equalityNames: string[];
+  /** World-space anchor points at the home pose (one for point/ball, two pin ends for hinge). */
+  worldAnchors: Vec3[];
+  /** Gear relation in native units: qB = offset + ratio * qA. */
+  ratio?: number;
+  offset?: number;
+}
+
 export interface RobotCompilationMetadata {
   schemaVersion: number;
   modelName: string;
@@ -175,6 +193,8 @@ export interface RobotCompilationMetadata {
   grippers: CompiledRobotGripper[];
   /** Free or fixed world props. */
   props: CompiledRobotProp[];
+  /** Declarative closure/gear constraints compiled into equality elements. */
+  constraints: CompiledRobotConstraint[];
   keyframeName: string | null;
   /** Home qpos values indexed by qposIndex (joint values, free-root pose, jaw travels, prop poses). */
   homeQposRad: number[];
@@ -648,6 +668,94 @@ export function compileRobotToMjcf(
   }
   const keyframeName = joints.length > 0 || mobile || props.some((prop) => prop.qposIndex !== null) ? "home" : null;
 
+  // Closure and gear constraints compile to MuJoCo equality elements. MuJoCo
+  // resolves connect anchor points from the zero-joint reference pose, so
+  // closure validation requires both the zero-joint pose and the home pose to
+  // satisfy the anchors (keep loop-joint home angles at 0 or use gear coupling).
+  const constraints: CompiledRobotConstraint[] = [];
+  const equalityLines: string[] = [];
+  const contactExcludes: Array<[string, string]> = [];
+  const seenExcludes = new Set<string>();
+  const addExclude = (bodyA: string, bodyB: string) => {
+    const key = bodyA < bodyB ? `${bodyA}|${bodyB}` : `${bodyB}|${bodyA}`;
+    if (seenExcludes.has(key)) return;
+    seenExcludes.add(key);
+    contactExcludes.push([bodyA, bodyB]);
+  };
+  for (const joint of childrenByParent.get(rootLink.id) ?? []) {
+    addExclude(`link_${rootLink.id}`, `link_${joint.childLinkId}`);
+  }
+  const jointById = new Map(project.joints.map((joint) => [joint.id, joint]));
+  const homePoses = computeLinkPoses(project);
+  const HINGE_PIN_HALF_LENGTH_M = 0.014;
+  for (const constraint of project.constraints ?? []) {
+    if (constraint.type === "connect" || constraint.type === "ball" || constraint.type === "hinge") {
+      const poseA = homePoses[constraint.linkA];
+      if (!poseA) throw new Error(`Constraint "${constraint.id}" references unknown link "${constraint.linkA}".`);
+      addExclude(`link_${constraint.linkA}`, `link_${constraint.linkB}`);
+      const anchorWorld = poseWorldPoint(poseA, constraint.anchorA);
+      if (constraint.type === "hinge") {
+        const axis = normalizeAxis(constraint.axis);
+        const worldAxis = poseWorldDirection(poseA, axis);
+        const names = [`constraint_${constraint.id}_a`, `constraint_${constraint.id}_b`];
+        const anchorOffsets = [vecScale(axis, HINGE_PIN_HALF_LENGTH_M), vecScale(axis, -HINGE_PIN_HALF_LENGTH_M)];
+        anchorOffsets.forEach((offset, index) => {
+          equalityLines.push(
+            `<connect name="${names[index]}" body1="link_${constraint.linkA}" body2="link_${constraint.linkB}" anchor="${vecText(vecAdd(constraint.anchorA, offset))}" solref="0.004 1" solimp="0.95 0.99 0.001"/>`,
+          );
+        });
+        constraints.push({
+          id: constraint.id,
+          type: "hinge",
+          linkA: constraint.linkA,
+          linkB: constraint.linkB,
+          equalityNames: names,
+          worldAnchors: [
+            vecAdd(anchorWorld, vecScale(worldAxis, HINGE_PIN_HALF_LENGTH_M)),
+            vecAdd(anchorWorld, vecScale(worldAxis, -HINGE_PIN_HALF_LENGTH_M)),
+          ],
+        });
+      } else {
+        const equalityName = `constraint_${constraint.id}`;
+        equalityLines.push(
+          `<connect name="${equalityName}" body1="link_${constraint.linkA}" body2="link_${constraint.linkB}" anchor="${vecText(constraint.anchorA)}" solref="0.004 1" solimp="0.95 0.99 0.001"/>`,
+        );
+        constraints.push({
+          id: constraint.id,
+          type: constraint.type,
+          linkA: constraint.linkA,
+          linkB: constraint.linkB,
+          equalityNames: [equalityName],
+          worldAnchors: [anchorWorld],
+        });
+      }
+    } else if (constraint.type === "gear") {
+      const jointA = jointById.get(constraint.jointA);
+      const jointB = jointById.get(constraint.jointB);
+      if (!jointA || !jointB) throw new Error(`Gear constraint "${constraint.id}" references an unknown joint.`);
+      const angular = jointA.type !== "prismatic";
+      if (angular !== (jointB.type !== "prismatic")) {
+        throw new Error(`Gear constraint "${constraint.id}" must couple two joints of the same kind (both angular or both prismatic).`);
+      }
+      const offset = constraint.offset ?? 0;
+      const constant = angular ? (offset * Math.PI) / 180 : offset;
+      const equalityName = `constraint_${constraint.id}`;
+      equalityLines.push(
+        `<joint name="${equalityName}" joint1="joint_${jointB.id}" joint2="joint_${jointA.id}" polycoef="${formatNumber(constant)} ${formatNumber(constraint.ratio)} 0 0 0" solref="0.004 1" solimp="0.95 0.99 0.001"/>`,
+      );
+      constraints.push({
+        id: constraint.id,
+        type: "gear",
+        jointA: jointA.id,
+        jointB: jointB.id,
+        equalityNames: [equalityName],
+        worldAnchors: [],
+        ratio: constraint.ratio,
+        offset,
+      });
+    }
+  }
+
   const lines: string[] = [
     `<mujoco model="${escapeXmlAttribute(project.name)}">`,
     `  <compiler angle="degree" inertiafromgeom="false"/>`,
@@ -665,16 +773,17 @@ export function compileRobotToMjcf(
   lines.push(...worldLines);
   lines.push(`  </worldbody>`);
 
-  // The first moving link (for example the turret) rides on a bearing on the
-  // fixed base; exclude it from the base collision layer so waist rotation
-  // stays friction-free while deeper arm links still collide with the base.
-  const baseChildJoints = childrenByParent.get(rootLink.id) ?? [];
-  if (baseChildJoints.length > 0) {
+  // Base-to-bearing exclusions (first moving link on the fixed base) and
+  // closure-link exclusions so constrained links do not collide at pins.
+  if (contactExcludes.length > 0) {
     lines.push(`  <contact>`);
-    for (const joint of baseChildJoints) {
-      lines.push(`    <exclude body1="link_${rootLink.id}" body2="link_${joint.childLinkId}"/>`);
+    for (const [bodyA, bodyB] of contactExcludes) {
+      lines.push(`    <exclude body1="${bodyA}" body2="${bodyB}"/>`);
     }
     lines.push(`  </contact>`);
+  }
+  if (equalityLines.length > 0) {
+    lines.push(`  <equality>`, ...equalityLines.map((line) => `    ${line}`), `  </equality>`);
   }
 
   if (motorLines.length > 0) {
@@ -700,6 +809,7 @@ export function compileRobotToMjcf(
     joints,
     grippers,
     props,
+    constraints,
     keyframeName,
     homeQposRad,
     totalMassKg,

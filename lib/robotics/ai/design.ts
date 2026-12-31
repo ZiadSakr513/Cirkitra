@@ -120,6 +120,23 @@ export const ROBOT_ARCHETYPES = [
     gripper: "fixed gripper on the z_tool link; optional extra servo can drive fingers",
   },
   {
+    id: "parallelogram-arm",
+    title: "4-DOF parallelogram arm (closed-loop 4-bar keeping the tool level)",
+    links: "base (deck + bearing disc), turret (ONLY: bearing disc radius 0.04 thickness 0.008 at z=0.004 + deck plate [0.15,0.06,0.008] at [0.02,0,0.012] + U-bracket shoulder clevis at [0,0,0.046] + plate post [0.016,0.04,0.043] at [0.065,0,0.0375]; do NOT add any rod or extra part to turret), upper_arm (link length 0.12 from shoulder), forearm (horizontal link length 0.065, rotationDeg [0,90,0]), level_rod (separate child link: ONE link length 0.12 beside the upper arm), tool (gripper rotated [0,90,0] on wrist roll)",
+    joints: "waist revolute Z home 0 on turret; shoulder revolute Y home 0 at turret [0,0,0.059]; elbow PASSIVE revolute Y home 0 at upper_arm [0,0,0.12] (NO actuator); rod_pivot PASSIVE revolute Y home 0 at turret [0.065,0,0.059] (NO actuator); wrist_roll revolute X home 0 at forearm [0.065,0,0]. Loop joints elbow and rod_pivot must have homeDeg 0 so the zero-joint reference pose closes.",
+    constraints: "[{id:\"tip_hinge\", type:\"hinge\", linkA:\"level_rod\", linkB:\"forearm\", anchorA:[0,0,0.12], anchorB:[0.065,0,0], axis:[0,1,0]}] — the rod tip and forearm tip share a pin; passive elbow and rod_pivot follow the shoulder so the forearm stays level",
+    servos: "4 servos: waist, shoulder, wrist_roll, and the gripper actuator; elbow/rod_pivot are passive loop joints without actuators and are not counted as servos",
+    gripper: "actuated gripper on the tool link using the 4th servo",
+  },
+  {
+    id: "quadruped-8dof",
+    title: "Headless 8-DOF quadruped robot (Spot / Unitree Go2 / ANYmal proportions; 4 legs x 2 joints)",
+    links: "body root link with mobile:true: rounded body plate [0.26,0.14,0.04] at origin z=0.158 (lowest point 0.138 within 0..0.15) + flush front sensor plate [0.10,0.06,0.012] at [0.06,0,0.184]; NO head, neck, face, or sensor pod. Four legs (front_left, front_right, rear_left, rear_right): upper leg link length 0.085, width 0.022, thickness 0.016, rotationDeg [180,0,0] (extends downward), lower leg link length 0.085, width 0.018, thickness 0.014, rotationDeg [180,0,0], rubber foot fastener radius 0.011 length 0.01 at lower-leg [0,0,-0.085].",
+    joints: "per leg: hip revolute axis [0,1,0] on body at [x=+/-0.085, y=+/-0.055, z=0.15], limits [-70,70], homeDeg 35, offsetDeg -55, actuator {componentId:\"servo_hip_<tag>\", direction:1, offsetDeg:-55, servoModel:\"generic\"}; knee revolute axis [0,1,0] on upper leg at [0,0,-0.085], limits [-130,5], homeDeg -70, offsetDeg -160, actuator {componentId:\"servo_knee_<tag>\", direction:1, offsetDeg:-160, servoModel:\"generic\"}. Total 8 joints / 8 servos. At home the 4 feet rest on z=0 and the body stands level.",
+    servos: "8 servos with componentIds servo_hip_front_left, servo_knee_front_left, servo_hip_front_right, servo_knee_front_right, servo_hip_rear_left, servo_knee_rear_left, servo_hip_rear_right, servo_knee_rear_right",
+    gripper: "none (legs only, no head/neck)",
+  },
+  {
     id: "rover-2wd",
     title: "2WD differential-drive rover (2 DC motors + caster; standard hobby robot-car chassis)",
     links: "chassis: ONE raised plate [0.24,0.20,0.014] with origin z=0.042 (bottom 0.035 = wheel radius, top 0.049) + front caster (fastener foot radius 0.012 length 0.008 origin [0.10,0,0.004] touching z=0 plus brass standoff radius 0.004 length 0.027 origin [0.10,0,0.0215] joining it to the plate bottom) + small top electronics plate if desired; left_wheel and right_wheel links: ONE wheel part each (radius 0.035, width 0.022, tread street, hub standard, rotationDeg [90,0,0], origin [0,0,0])",
@@ -182,6 +199,7 @@ export const ROBOT_STRUCTURE_GUIDANCE = `GEOMETRY AND PHYSICS CONVENTIONS
   * continuous: type "continuous", no limits field, only homeDeg (unbounded spin, e.g. wheels/turntables).
   * prismatic: type "prismatic", limits {minMeters, maxMeters}, homeMeters inside limits (linear travel along axis, e.g. Z lift, gantry axes, rail carriages). For a prismatic servo actuator set direction, offsetDeg 0, optional metersPerDeg (travel per servo degree, default 0.001) and offsetMeters (default homeMeters - direction * 90 * metersPerDeg).
   * Branched trees are allowed: a parent link may own several child joints (e.g. twin arms or multi-leg chassis); every child still has exactly one parent joint and the robot has one root.
+  * Closed loops: optional robot.constraints supports connect/ball/hinge closures (linkA/linkB + local anchorA/anchorB that land on the same world pivot at home; hinge adds a non-zero axis in linkA) and gear couplings (jointA/jointB, qB = offset + ratio*qA in native units). Passive joints inside a closure loop omit actuator; keep loop-joint home angles 0 so the zero-joint reference pose also closes.
   * New mechanical parts: wheel (radius, width, tread, hub; cylinder axis Z, rotate [90,0,0] for Y-axle wheels), rod (length, radius), rail (length, width, height).
 - Omit massKg, centerOfMass, inertiaDiagonalKgM2, friction, damping, armature, and frictionLoss overrides: masses and inertias are derived deterministically from part geometry and material density.`;
 
@@ -414,7 +432,9 @@ const JOINT_OUTPUT_SCHEMA = {
     homeMeters: { type: "number", description: "Home position for prismatic joints." },
     actuator: ACTUATOR_OUTPUT_SCHEMA,
   },
-  required: ["id", "name", "type", "parentLinkId", "childLinkId", "origin", "axis", "actuator"],
+  // actuator is optional in the schema because passive joints inside closed
+  // constraint loops have no actuator; validation requires one otherwise.
+  required: ["id", "name", "type", "parentLinkId", "childLinkId", "origin", "axis"],
 } as const;
 
 const LINK_OUTPUT_SCHEMA = {
@@ -432,6 +452,52 @@ const LINK_OUTPUT_SCHEMA = {
     },
   },
   required: ["id", "name", "parts"],
+} as const;
+
+const CONSTRAINT_OUTPUT_SCHEMA = {
+  type: "array",
+  description: "Optional closed-loop constraints: connect/ball/hinge closures between two links (anchors coincide in world at home; loop joints home 0; passive loop joints omit actuator) and gear couplings qB = offset + ratio * qA.",
+  items: {
+    anyOf: [
+      {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          type: { type: "string", enum: ["connect", "ball"] },
+          linkA: { type: "string" },
+          linkB: { type: "string" },
+          anchorA: { ...vec3Schema, description: "Anchor point in linkA local frame." },
+          anchorB: { ...vec3Schema, description: "Matching anchor point in linkB local frame at home." },
+        },
+        required: ["id", "type", "linkA", "linkB", "anchorA", "anchorB"],
+      },
+      {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          type: { type: "string", enum: ["hinge"] },
+          linkA: { type: "string" },
+          linkB: { type: "string" },
+          anchorA: { ...vec3Schema, description: "Pin pivot in linkA local frame." },
+          anchorB: { ...vec3Schema, description: "Matching pin pivot in linkB local frame at home." },
+          axis: { ...vec3Schema, description: "Non-zero pin axis in linkA local frame at home." },
+        },
+        required: ["id", "type", "linkA", "linkB", "anchorA", "anchorB", "axis"],
+      },
+      {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          type: { type: "string", enum: ["gear"] },
+          jointA: { type: "string" },
+          jointB: { type: "string" },
+          ratio: { type: "number", description: "qB = offset + ratio * qA (native units)." },
+          offset: { type: "number", description: "Optional native-unit offset." },
+        },
+        required: ["id", "type", "jointA", "jointB", "ratio"],
+      },
+    ],
+  },
 } as const;
 
 export function buildRobotOutputSchema(
@@ -517,6 +583,7 @@ export function buildRobotOutputSchema(
               },
             },
           },
+          constraints: CONSTRAINT_OUTPUT_SCHEMA,
         },
         required: ["schemaVersion", "name", "links", "joints"],
       },
@@ -618,6 +685,9 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
   }
   if (/wheel|axle|tyre|tire|mobile|rover/i.test(joined)) {
     instructions.push("Wheel repair: existing wheels must be type \"continuous\" joints with a horizontal axis ([0,1,0] for differential drive), wheel parts rotated rotationDeg [90,0,0] so the wheel cylinder axis lies along the axle, and on a mobile chassis root each wheel joint origin z must equal the wheel radius (for example z=0.035 for a 0.035 m radius wheel) with the wheel touching the outside face of a raised chassis plate (plate centre z = wheelRadius + plateThickness/2 + clearance, caster foot+standoff reaching z=0).");
+  }
+  if (/constraint|gear|closure|passive|anchor|loop/i.test(joined)) {
+    instructions.push("Constraint repair: closure constraints (\"connect\", \"ball\", \"hinge\") reference two existing links and need anchorA/anchorB local coordinates that land on the SAME world pivot at the home pose (within 3 mm); hinge constraints also need a non-zero pin axis in linkA. Gear constraints have the form q(jointB) = offset + ratio * q(jointA) in native units (degrees for angular joints, meters for prismatic joints) and both joints must be the same kind; set offset = qB_home - ratio * qA_home. Unactuated joints are allowed only as passive joints on links that participate in a closure loop.");
   }
   if (/MuJoCo|MJCF|probe|compile|finite/i.test(joined)) {
     instructions.push("Physics repair: simplify or fix geometry/mass/inertia so the robot compiles to valid MJCF and remains numerically stable under the short headless MuJoCo probe; keep realistic dimensions and joint limits.");

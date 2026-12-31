@@ -84,6 +84,7 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
               required: string[];
             };
           };
+          constraints: { type: string };
         };
         required: string[];
       };
@@ -151,6 +152,7 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
     "offsetDeg",
     "servoModel",
   ]);
+  // actuator is optional so passive joints inside closed constraint loops can omit it
   assert.deepEqual(schema.properties.robot.properties.joints.items.required, [
     "id",
     "name",
@@ -159,8 +161,8 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
     "childLinkId",
     "origin",
     "axis",
-    "actuator",
   ]);
+  assert.equal(schema.properties.robot.properties.constraints.type, "array");
   assert.deepEqual(schema.required, ["robot", "explanation", "warnings"]);
   assert.equal(ROBOT_GENERATION_MAX_OUTPUT_TOKENS, 24_576);
   assert.equal(ROBOT_GENERATION_MAX_REPAIR_ATTEMPTS, 3);

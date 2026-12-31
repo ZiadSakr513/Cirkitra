@@ -12,6 +12,7 @@ export const ROBOTICS_LIMITS = {
   maxPartsPerLink: 24,
   maxTotalParts: 200,
   maxProps: 24,
+  maxConstraints: 32,
   maxPropMassKg: 10,
   maxNameLength: 120,
   maxLinkNameLength: 80,
@@ -332,6 +333,47 @@ export const PROP_DEFAULTS = {
   densityKgM3: 1150,
 } as const;
 
+export type RobotConstraintType = "connect" | "ball" | "hinge" | "gear";
+
+interface RobotConstraintBase {
+  id: string;
+}
+
+/** Point coincidence between two links (ball joint / spherical closure). */
+export interface RobotPointConstraint extends RobotConstraintBase {
+  type: "connect" | "ball";
+  linkA: string;
+  linkB: string;
+  /** Anchor point in linkA local frame. */
+  anchorA: Vec3;
+  /** Matching anchor point in linkB local frame at the home pose. */
+  anchorB: Vec3;
+}
+
+/** Revolute closure (pin joint) between two links at a shared axis. */
+export interface RobotHingeConstraint extends RobotConstraintBase {
+  type: "hinge";
+  linkA: string;
+  linkB: string;
+  anchorA: Vec3;
+  anchorB: Vec3;
+  /** Pin axis direction in linkA local frame at the home pose. */
+  axis: Vec3;
+}
+
+/** Linear coupling between two joints: qB = offset + ratio * qA (native units). */
+export interface RobotGearConstraint extends RobotConstraintBase {
+  type: "gear";
+  jointA: string;
+  jointB: string;
+  /** Native-unit ratio: degrees/degrees for angular joints, meters/meters for prismatic. */
+  ratio: number;
+  /** Native-unit offset (degrees for angular joints, meters for prismatic). */
+  offset?: number;
+}
+
+export type RobotConstraint = RobotPointConstraint | RobotHingeConstraint | RobotGearConstraint;
+
 export interface RoboticsProject {
   schemaVersion: typeof ROBOTICS_SCHEMA_VERSION;
   name: string;
@@ -343,6 +385,8 @@ export interface RoboticsProject {
   mobile?: boolean;
   /** Optional world props (blocks, spheres, cylinders, fixed obstacles). */
   props?: RobotProp[];
+  /** Optional declarative closure/coupling constraints between links or joints. */
+  constraints?: RobotConstraint[];
 }
 
 export type RoboticsValidationIssueCode =
@@ -1105,6 +1149,65 @@ function validateProp(value: unknown, path: string, issues: RoboticsValidationIs
   }
 }
 
+function validateConstraint(value: unknown, path: string, issues: RoboticsValidationIssue[]): void {
+  if (!isRecord(value)) {
+    addIssue(issues, "invalid_type", path, "Expected a constraint object.", value);
+    return;
+  }
+  const type = readRequiredEnum(value, "type", ["connect", "ball", "hinge", "gear"] as const, path, issues);
+  if (!type) return;
+  readRequiredString(value, "id", path, issues, {
+    maxLength: ROBOTICS_LIMITS.maxIdLength,
+    pattern: SLUG_PATTERN,
+    patternLabel: "Constraint id must be a lowercase slug (a-z, 0-9, _).",
+  });
+  if (type === "gear") {
+    checkAllowedKeys(value, ["id", "type", "jointA", "jointB", "ratio", "offset"], path, issues);
+    readRequiredString(value, "jointA", path, issues, {
+      maxLength: ROBOTICS_LIMITS.maxIdLength,
+      pattern: SLUG_PATTERN,
+      patternLabel: "jointA must be a lowercase slug.",
+    });
+    readRequiredString(value, "jointB", path, issues, {
+      maxLength: ROBOTICS_LIMITS.maxIdLength,
+      pattern: SLUG_PATTERN,
+      patternLabel: "jointB must be a lowercase slug.",
+    });
+    const ratio = readRequiredFinite(value, "ratio", path, issues, { min: -1000, max: 1000 });
+    if (ratio !== undefined && Math.abs(ratio) < 1e-6) {
+      addIssue(issues, "invalid_value", `${path}.ratio`, "ratio must be non-zero.", ratio);
+    }
+    readOptionalFinite(value, "offset", path, issues, { min: -1_000_000, max: 1_000_000 });
+    return;
+  }
+  const pointKeys = ["id", "type", "linkA", "linkB", "anchorA", "anchorB"];
+  checkAllowedKeys(value, type === "hinge" ? [...pointKeys, "axis"] : pointKeys, path, issues);
+  for (const key of ["linkA", "linkB"] as const) {
+    readRequiredString(value, key, path, issues, {
+      maxLength: ROBOTICS_LIMITS.maxIdLength,
+      pattern: SLUG_PATTERN,
+      patternLabel: `${key} must be a lowercase slug.`,
+    });
+  }
+  const anchorRange = {
+    required: true,
+    min: -ROBOTICS_LIMITS.maxCoordinateMeters,
+    max: ROBOTICS_LIMITS.maxCoordinateMeters,
+  } as const;
+  readVec3(value.anchorA, `${path}.anchorA`, issues, anchorRange);
+  readVec3(value.anchorB, `${path}.anchorB`, issues, anchorRange);
+  if (type === "hinge") {
+    const axis = readVec3(value.axis, `${path}.axis`, issues, {
+      required: true,
+      min: -ROBOTICS_LIMITS.maxAxisLength,
+      max: ROBOTICS_LIMITS.maxAxisLength,
+    });
+    if (axis && Math.hypot(axis[0], axis[1], axis[2]) < ROBOTICS_LIMITS.minAxisLength) {
+      addIssue(issues, "invalid_value", `${path}.axis`, "Constraint hinge axis must be non-zero.", axis);
+    }
+  }
+}
+
 /** Parse and strictly validate a RoboticsProject without touching the circuit. */
 export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
   const issues: RoboticsValidationIssue[] = [];
@@ -1113,7 +1216,7 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
     return { success: false, issues };
   }
 
-  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors", "mobile", "props"], "$", issues);
+  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors", "mobile", "props", "constraints"], "$", issues);
   if (value.mobile !== undefined && typeof value.mobile !== "boolean") {
     addIssue(issues, "invalid_type", "$.mobile", "Expected a boolean.", value.mobile);
   }
@@ -1354,6 +1457,61 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
             );
           } else {
             seenSensorJoints.set(jointId, index);
+          }
+        }
+      });
+    }
+  }
+
+  if (value.constraints !== undefined) {
+    if (!Array.isArray(value.constraints)) {
+      addIssue(issues, "invalid_type", "$.constraints", "Expected an array of constraints.", value.constraints);
+    } else if (value.constraints.length > ROBOTICS_LIMITS.maxConstraints) {
+      addIssue(
+        issues,
+        "invalid_value",
+        "$.constraints",
+        `A robot may contain at most ${ROBOTICS_LIMITS.maxConstraints} constraints.`,
+        value.constraints.length,
+      );
+    } else {
+      const seenConstraintIds = new Set<string>();
+      const linkIdSet = new Set(linkIds);
+      const jointIdSet = new Set(
+        jointsByIndex
+          .map(({ joint }) => joint.id)
+          .filter((id): id is string => typeof id === "string"),
+      );
+      value.constraints.forEach((rawConstraint, index) => {
+        const path = `$.constraints[${index}]`;
+        validateConstraint(rawConstraint, path, issues);
+        if (!isRecord(rawConstraint)) return;
+        if (typeof rawConstraint.id === "string") {
+          if (seenConstraintIds.has(rawConstraint.id)) {
+            addIssue(issues, "invalid_value", `${path}.id`, `Duplicate constraint id "${rawConstraint.id}".`, rawConstraint.id);
+          } else {
+            seenConstraintIds.add(rawConstraint.id);
+          }
+        }
+        if (rawConstraint.type === "gear") {
+          for (const key of ["jointA", "jointB"] as const) {
+            const jointId = rawConstraint[key];
+            if (typeof jointId === "string" && !jointIdSet.has(jointId)) {
+              addIssue(issues, "invalid_value", `${path}.${key}`, `Unknown joint "${jointId}".`, jointId);
+            }
+          }
+          if (typeof rawConstraint.jointA === "string" && rawConstraint.jointA === rawConstraint.jointB) {
+            addIssue(issues, "invalid_value", `${path}.jointB`, "A gear constraint must couple two different joints.", rawConstraint.jointB);
+          }
+        } else if (rawConstraint.type === "connect" || rawConstraint.type === "ball" || rawConstraint.type === "hinge") {
+          for (const key of ["linkA", "linkB"] as const) {
+            const linkId = rawConstraint[key];
+            if (typeof linkId === "string" && !linkIdSet.has(linkId)) {
+              addIssue(issues, "invalid_value", `${path}.${key}`, `Unknown link "${linkId}".`, linkId);
+            }
+          }
+          if (typeof rawConstraint.linkA === "string" && rawConstraint.linkA === rawConstraint.linkB) {
+            addIssue(issues, "invalid_value", `${path}.linkB`, "A closure constraint must connect two different links.", rawConstraint.linkB);
           }
         }
       });

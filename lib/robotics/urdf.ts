@@ -25,6 +25,8 @@ export interface UrdfExportMetadata {
   name: string;
   homeDeg: Record<string, number>;
   actuators: Record<string, RobotJointActuator>;
+  /** Closed-loop / gear constraints that URDF cannot represent (kept in metadata only). */
+  omittedConstraints?: string[];
 }
 
 export interface UrdfBundleExport {
@@ -167,6 +169,7 @@ function buildUrdf(
   if (meshes.length > URDF_MAX_MESH_PARTS) throw new Error("Robot has too many parts for mesh export.");
   const usedMaterialList = MATERIAL_IDS.filter((id) => usedMaterials.has(id));
 
+  const omittedConstraints = (robot.constraints ?? []).map((constraint) => `${constraint.type}:${constraint.id}`);
   const exportMetadata: UrdfExportMetadata = {
     version: URDF_METADATA_VERSION,
     name: robot.name,
@@ -176,6 +179,7 @@ function buildUrdf(
         .filter((joint): joint is typeof joint & { actuator: RobotJointActuator } => Boolean(joint.actuator))
         .map((joint) => [joint.id, joint.actuator]),
     ),
+    ...(omittedConstraints.length > 0 ? { omittedConstraints } : {}),
   };
   const metadataComment = `${URDF_METADATA_PREFIX}${encodeBase64(new TextEncoder().encode(JSON.stringify(exportMetadata)))}`;
 
@@ -184,6 +188,11 @@ function buildUrdf(
     `<robot name="${escapeXml(options.slug)}">`,
     `  <!-- ${metadataComment} -->`,
   ];
+  if (omittedConstraints.length > 0) {
+    lines.push(
+      `  <!-- URDF cannot represent closed loops; exported as the open tree with passive joints. Omitted constraints: ${escapeXml(omittedConstraints.join(", "))} -->`,
+    );
+  }
   for (const materialId of usedMaterialList) {
     const rgba = MATERIAL_RGBA[materialId];
     lines.push(`  <material name="${materialId}">`, `    <color rgba="${vecText(rgba, 6)}"/>`, `  </material>`);

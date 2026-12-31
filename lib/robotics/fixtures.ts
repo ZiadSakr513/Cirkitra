@@ -948,10 +948,196 @@ const MOBILE_MANIPULATOR: RoboticsProject = {
   ],
 };
 
+/**
+ * Phase 9C proof: 4-bar parallelogram arm. Shoulder pitch drives a closed
+ * loop (upper arm, horizontal forearm, parallel level rod) through a hinge
+ * closure at the forearm tip, so the forearm/tool stays level while the
+ * shoulder sweeps. Passive elbow and rod-pivot joints close the loop.
+ */
+const PARALLELOGRAM_ARM_4DOF: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "Parallelogram Arm 4-DOF",
+  links: [
+    {
+      id: "base",
+      name: "Pedestal base",
+      parts: [
+        ...baseDeck(0.22, 0.18, 0.008, 0.026),
+        { kind: "disc", radius: 0.045, thickness: 0.01, holes: "boltCircle", material: "aluminum", origin: [0, 0, 0.051] },
+      ],
+    },
+    {
+      id: "turret",
+      name: "Turret and parallelogram supports",
+      parts: [
+        { kind: "disc", radius: 0.04, thickness: 0.008, teeth: true, holes: "boltCircle", material: "aluminum", origin: [0, 0, 0.004] },
+        { kind: "plate", size: [0.15, 0.06, 0.008], cornerRadius: 0.004, holes: "corners", material: "aluminum", origin: [0.02, 0, 0.012] },
+        { kind: "bracket", style: "u", width: 0.07, height: 0.06, depth: 0.05, thickness: 0.005, material: "aluminum", rotationDeg: [0, 0, 90], origin: [0, 0, 0.046] },
+        { kind: "plate", size: [0.016, 0.04, 0.043], cornerRadius: 0.002, holes: "none", material: "aluminum", origin: [0.065, 0, 0.0375] },
+      ],
+    },
+    {
+      id: "upper_arm",
+      name: "Upper arm",
+      parts: [
+        { kind: "link", length: 0.12, width: 0.036, thickness: 0.016, lighteningHoles: true, material: "aluminum" },
+      ],
+    },
+    {
+      id: "forearm",
+      name: "Forearm coupler",
+      parts: [
+        { kind: "link", length: 0.065, width: 0.036, thickness: 0.016, lighteningHoles: true, material: "aluminum", rotationDeg: [0, 90, 0] },
+      ],
+    },
+    {
+      id: "level_rod",
+      name: "Parallelogram level rod",
+      parts: [
+        { kind: "link", length: 0.12, width: 0.024, thickness: 0.012, lighteningHoles: false, material: "brass" },
+      ],
+    },
+    {
+      id: "tool",
+      name: "Wrist roll and gripper",
+      parts: [
+        { kind: "gripper", fingerLength: 0.05, width: 0.046, opening: 0.026, material: "plastic", rotationDeg: [0, 90, 0], actuator: { componentId: "servo_gripper", servoModel: "sg90", closedAngleDeg: 0, openAngleDeg: 180 } },
+      ],
+    },
+  ],
+  joints: [
+    {
+      id: "waist", name: "Waist", type: "revolute", parentLinkId: "base", childLinkId: "turret",
+      origin: [0, 0, 0.056], axis: [0, 0, 1], limits: { minDeg: -90, maxDeg: 90 }, homeDeg: 0,
+      damping: 0.03, armature: 0.006, frictionLoss: 0.005,
+      actuator: { componentId: "servo_waist", direction: 1, offsetDeg: -90, servoModel: "mg996r" },
+    },
+    {
+      id: "shoulder", name: "Shoulder", type: "revolute", parentLinkId: "turret", childLinkId: "upper_arm",
+      origin: [0, 0, 0.059], axis: [0, 1, 0], limits: { minDeg: -70, maxDeg: 70 }, homeDeg: 0,
+      damping: 0.03, armature: 0.008, frictionLoss: 0.005,
+      actuator: { componentId: "servo_shoulder", direction: 1, offsetDeg: -90, servoModel: "mg996r" },
+    },
+    {
+      id: "elbow", name: "Passive elbow (loop)", type: "revolute", parentLinkId: "upper_arm", childLinkId: "forearm",
+      origin: [0, 0, 0.12], axis: [0, 1, 0], limits: { minDeg: -75, maxDeg: 75 }, homeDeg: 0,
+      damping: 0.02, armature: 0.006, frictionLoss: 0.004,
+    },
+    {
+      id: "rod_pivot", name: "Passive level rod pivot", type: "revolute", parentLinkId: "turret", childLinkId: "level_rod",
+      origin: [0.065, 0, 0.059], axis: [0, 1, 0], limits: { minDeg: -75, maxDeg: 75 }, homeDeg: 0,
+      damping: 0.02, armature: 0.006, frictionLoss: 0.004,
+    },
+    {
+      id: "wrist_roll", name: "Wrist roll", type: "revolute", parentLinkId: "forearm", childLinkId: "tool",
+      origin: [0.065, 0, 0], axis: [1, 0, 0], limits: { minDeg: -180, maxDeg: 180 }, homeDeg: 0,
+      damping: 0.02, armature: 0.004, frictionLoss: 0.004,
+      actuator: { componentId: "servo_wrist", direction: 1, offsetDeg: -90, servoModel: "sg90" },
+    },
+  ],
+  constraints: [
+    // The level rod tip and the forearm tip share a pin; passive elbow and
+    // rod_pivot follow the shoulder angle so the forearm stays horizontal.
+    { id: "tip_hinge", type: "hinge", linkA: "level_rod", linkB: "forearm", anchorA: [0, 0, 0.12], anchorB: [0.065, 0, 0], axis: [0, 1, 0] },
+  ],
+};
+
+/** Build one two-segment headless quadruped leg (hip pitch + knee pitch). */
+function quadrupedLeg(tag: string, x: number, y: number) {
+  const legLength = 0.085;
+  const hipHomeDeg = 35;
+  const kneeHomeDeg = -70;
+  const upper: RoboticsProject["links"][number] = {
+    id: `upper_${tag}`,
+    name: `Upper leg ${tag}`,
+    parts: [
+      { kind: "link", length: legLength, width: 0.022, thickness: 0.016, lighteningHoles: false, material: "aluminum", rotationDeg: [180, 0, 0] },
+    ],
+  };
+  const lower: RoboticsProject["links"][number] = {
+    id: `lower_${tag}`,
+    name: `Lower leg ${tag}`,
+    parts: [
+      { kind: "link", length: legLength, width: 0.018, thickness: 0.014, lighteningHoles: false, material: "aluminum", rotationDeg: [180, 0, 0] },
+      { kind: "fastener", style: "foot", radius: 0.011, length: 0.01, material: "rubber", origin: [0, 0, -legLength] },
+    ],
+  };
+  const hip: RoboticsProject["joints"][number] = {
+    id: `hip_${tag}`,
+    name: `Hip ${tag}`,
+    type: "revolute",
+    parentLinkId: "body",
+    childLinkId: `upper_${tag}`,
+    origin: [x, y, 0.15],
+    axis: [0, 1, 0],
+    limits: { minDeg: -70, maxDeg: 70 },
+    homeDeg: hipHomeDeg,
+    damping: 0.03,
+    armature: 0.01,
+    frictionLoss: 0.005,
+    actuator: { componentId: `servo_hip_${tag}`, direction: 1, offsetDeg: hipHomeDeg - 90, servoModel: "generic" },
+  };
+  const knee: RoboticsProject["joints"][number] = {
+    id: `knee_${tag}`,
+    name: `Knee ${tag}`,
+    type: "revolute",
+    parentLinkId: `upper_${tag}`,
+    childLinkId: `lower_${tag}`,
+    origin: [0, 0, -legLength],
+    axis: [0, 1, 0],
+    limits: { minDeg: -130, maxDeg: 5 },
+    homeDeg: kneeHomeDeg,
+    damping: 0.03,
+    armature: 0.008,
+    frictionLoss: 0.005,
+    actuator: { componentId: `servo_knee_${tag}`, direction: 1, offsetDeg: kneeHomeDeg - 90, servoModel: "generic" },
+  };
+  return { upper, lower, hip, knee };
+}
+
+/**
+ * Phase 9C proof: headless 8-DOF quadruped (body + four 2-joint legs), scaled
+ * after Spot / Unitree Go2 / ANYmal proportions. No head, neck, or face.
+ */
+function buildQuadruped(): RoboticsProject {
+  const corners: Array<[string, number, number]> = [
+    ["front_left", 0.085, 0.055],
+    ["front_right", 0.085, -0.055],
+    ["rear_left", -0.085, 0.055],
+    ["rear_right", -0.085, -0.055],
+  ];
+  const legs = corners.map(([tag, x, y]) => quadrupedLeg(tag, x, y));
+  return {
+    schemaVersion: ROBOTICS_SCHEMA_VERSION,
+    name: "Headless Quadruped 8-DOF",
+    mobile: true,
+    links: [
+      {
+        id: "body",
+        name: "Headless quadruped body",
+        parts: [
+          { kind: "plate", size: [0.26, 0.14, 0.04], cornerRadius: 0.015, holes: "grid", material: "plastic", origin: [0, 0, 0.158] },
+          // Flush front sensor plate integrated into the body (no head/neck).
+          { kind: "plate", size: [0.10, 0.06, 0.012], cornerRadius: 0.004, holes: "corners", material: "aluminum", origin: [0.06, 0, 0.184] },
+        ],
+      },
+      ...legs.flatMap((leg) => [leg.upper, leg.lower]),
+    ],
+    joints: legs.flatMap((leg) => [leg.hip, leg.knee]),
+  };
+}
+
+const QUADRUPED_8DOF: RoboticsProject = buildQuadruped();
+
 export const PHASE9_FIXTURES: readonly RoboticsProject[] = [
   CARTESIAN_3DOF,
   SCARA_4DOF,
   TWIN_ARM_TURRET,
+];
+
+export const PHASE9C_FIXTURES: readonly RoboticsProject[] = [
+  PARALLELOGRAM_ARM_4DOF,
+  QUADRUPED_8DOF,
 ];
 
 export const PHASE9B_FIXTURES: readonly RoboticsProject[] = [
@@ -982,4 +1168,6 @@ export {
   ROVER_4WD,
   GRIPPER_GRASP_TEST,
   MOBILE_MANIPULATOR,
+  PARALLELOGRAM_ARM_4DOF,
+  QUADRUPED_8DOF,
 };

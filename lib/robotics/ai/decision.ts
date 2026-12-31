@@ -169,7 +169,7 @@ export function robotBindingsCompatible(robot: RoboticsProject, project: Circuit
   const boundSteppers = new Set<string>();
   for (const joint of robot.joints) {
     const actuator = joint.actuator;
-    if (!actuator) return false;
+    if (!actuator) continue; // passive joint inside a closed loop
     if ((actuator.drive ?? "servo") === "dcMotor") {
       if (!motorById.has(actuator.componentId) || boundMotors.has(actuator.componentId)) return false;
       boundMotors.add(actuator.componentId);
