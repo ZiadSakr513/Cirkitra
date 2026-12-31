@@ -3760,6 +3760,34 @@ test("invalid targeted edits leave the original project untouched", () => {
   assert.deepEqual(original, snapshot);
 });
 
+test("component removal tolerates redundant remove_connection operations for auto-removed wires", () => {
+  const original = createDefaultBlinkProject();
+  const target = original.components.find((component) =>
+    component.type !== "arduino-uno"
+    && original.connections.some((wire) => wire.from.componentId === component.id || wire.to.componentId === component.id))!;
+  const attachedWireIds = original.connections
+    .filter((wire) => wire.from.componentId === target.id || wire.to.componentId === target.id)
+    .map((wire) => wire.id);
+  assert.ok(attachedWireIds.length > 0);
+  const result = applyCircuitEditOperations(original, [
+    { type: "remove_component", componentId: target.id },
+    ...attachedWireIds.map((connectionId) => ({ type: "remove_connection", connectionId })),
+  ]);
+  assert.equal(result.ok, true, result.ok ? "" : JSON.stringify(result.issues));
+  if (!result.ok) return;
+  const components = result.project.components as Array<{ id: string }>;
+  const wires = result.project.connections as Array<{ id: string }>;
+  assert.equal(components.some((component) => component.id === target.id), false);
+  for (const wireId of attachedWireIds) assert.equal(wires.some((wire) => wire.id === wireId), false);
+  assert.equal(original.components.some((component) => component.id === target.id), true, "original project is untouched");
+
+  const genuinelyUnknown = applyCircuitEditOperations(original, [
+    { type: "remove_component", componentId: target.id },
+    { type: "remove_connection", connectionId: "never-existed" },
+  ]);
+  assert.equal(genuinelyUnknown.ok, false, "unknown wire ids still fail validation");
+});
+
 test("an AI edit patch adds and simulates a buzzer without replacing the open circuit", async context => {
   const originalFetch = globalThis.fetch;
   const originalKey = process.env.GEMINI_API_KEY;

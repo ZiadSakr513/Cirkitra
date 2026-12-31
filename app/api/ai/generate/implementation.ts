@@ -1167,9 +1167,9 @@ ${mode === "edit" ? `
 EDIT RESPONSE CONTRACT (this contract overrides the full-project output contract below): Return a targeted patch in operations, NEVER a replacement project or a complete component/wire list. The server applies operations to a clone of currentProject and validates the complete result. Use only these minimal operations:
 - add_component: { type, component: { id, type, label, x, y, rotation, properties } }
 - update_component: { type, componentId, changes: { label?, x?, y?, rotation?, properties? } }; properties are merged into the existing properties.
-- remove_component: { type, componentId }
+- remove_component: { type, componentId }; this also removes every wire attached to that component, so never add remove_connection operations for its old wires
 - add_connection: { type, from: { componentId, pin }, to: { componentId, pin } }
-- remove_connection: { type, connectionId }
+- remove_connection: { type, connectionId }; copy connectionId exactly from currentProject.connections (only for wires that still exist after any component removals)
 - set_program: { type, boardId, code }; code is the complete sketch for only the affected board.
 New component IDs must be unique and identifier-safe. For set_program, copy boardId exactly from the currentProject controller component's id (not its type or label); when there is exactly one board, omitting boardId is also valid. Preserve every unrelated component's ID, properties, position, every existing wire, and every unrequested board program. For rewiring, remove only the exact connection(s) being replaced and add only the necessary new connection(s). For additions whose behavior is unspecified, infer the smallest useful behavior that fits the existing circuit, preserve the old behavior, and include that assumption in assumptions and explanation. If safe application is impossible, return no operations and explain the limitation; never silently rebuild the circuit.
 When the requested new behavior explicitly changes how an existing output behaves, replace conflicting writes to that output in the affected sketch; do not retain old blink/toggle logic that fights the requested input control. For momentary held/released behavior, sample the exact wired input on every loop and drive the requested output level from that state. Use active-low logic with INPUT_PULLUP when the input is wired to GND. Use edge-triggered latches only when the prompt asks for an action such as toggle, mute, or select. Unrelated outputs and behavior must remain unchanged.
@@ -1351,6 +1351,10 @@ export function applyCircuitEditOperations(currentProject: unknown, operations: 
   const components = project.components as Array<Record<string, unknown>>;
   const connections = project.connections as Array<Record<string, unknown>>;
   const issues: string[] = [];
+  // Wire ids already deleted by an earlier remove_component in this patch.
+  // A provider often removes the component and then redundantly asks to remove
+  // its old wires; that second request is a harmless no-op, not an invalid id.
+  const autoRemovedConnectionIds = new Set<string>();
   let generatedWireIndex = 1;
   const nextWireId = () => {
     const ids = new Set(connections.map(connection => String(connection.id)));
@@ -1429,6 +1433,10 @@ export function applyCircuitEditOperations(currentProject: unknown, operations: 
           issues.push(`${path} cannot remove the circuit's controller board`);
           break;
         }
+        const removedConnections = connections.filter(connection => [connection.from, connection.to].some(endpoint => isRecord(endpoint) && endpoint.componentId === rawOperation.componentId));
+        for (const connection of removedConnections) {
+          if (typeof connection.id === "string") autoRemovedConnectionIds.add(connection.id);
+        }
         components.splice(0, components.length, ...components.filter(item => item.id !== rawOperation.componentId));
         connections.splice(0, connections.length, ...connections.filter(connection => ![connection.from, connection.to].some(endpoint => isRecord(endpoint) && endpoint.componentId === rawOperation.componentId)));
         break;
@@ -1460,6 +1468,7 @@ export function applyCircuitEditOperations(currentProject: unknown, operations: 
           break;
         }
         if (!connections.some(connection => connection.id === rawOperation.connectionId)) {
+          if (autoRemovedConnectionIds.has(rawOperation.connectionId)) break;
           issues.push(`${path}.connectionId does not identify a current wire`);
           break;
         }
@@ -5063,6 +5072,9 @@ export function generationRepairInstructions(issues: readonly string[]): string[
   }
   if (/componentId does not reference a component|componentId must identify a board in the current circuit/i.test(joined)) {
     instructions.push("Reference repair: every wire endpoint must use the exact id of a component in the current candidate, and every set_program boardId must use the exact existing controller component id from currentProject. Do not use a board type, display label, or invented alias as an id. If an id is uncertain, omit the affected operation rather than guessing.");
+  }
+  if (/connectionId does not identify a current wire/i.test(joined)) {
+    instructions.push("Wire-removal repair: remove_component already deletes every wire connected to that component, so omit remove_connection operations for those wires. For a wire that remains, copy its exact id from currentProject.connections; never invent, rename, or abbreviate a connectionId, and omit redundant removals.");
   }
   if (/button behavior|pressing .* produces no observable circuit change|does not preserve the requested change after release/i.test(joined)) {
     instructions.push("Button behavior repair: in the complete sketch returned by set_program, read the new button's exact wired board GPIO with INPUT_PULLUP (pressed is LOW), and explicitly drive the requested output for both pressed and released states on every loop. For a request like ‘output on while held, off when released’, remove conflicting old blink/toggle writes to that same output and use direct level control equivalent to digitalWrite(outputPin, digitalRead(buttonPin) == LOW ? HIGH : LOW); do not use a press-edge latch unless the request says toggle. Confirm the change in the simulator's before/after state; Serial logging or changing an unconnected pin is not an observable button action. Keep the button's signal wire on the GPIO used by digitalRead() and its other terminal on the same circuit GND.");
