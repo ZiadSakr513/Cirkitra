@@ -262,6 +262,8 @@ function gripperIssues(robot: RoboticsProject, prompt: string): string[] {
 
 const JOINT_GEOMETRY_TOLERANCE_M = 0.003;
 const JOINT_AUTO_SNAP_LIMIT_M = 0.045;
+const SCHEMA_GROUND_TOLERANCE_M = 0.005;
+const ROOT_AUTO_GROUND_LIMIT_M = 0.05;
 
 function distanceToAabb(point: Vec3, box: Aabb): number {
   let squared = 0;
@@ -283,6 +285,50 @@ function nearestPointOnAabb(point: Vec3, box: Aabb): Vec3 {
 
 const formatSnapNumber = (value: number) => String(Number(value.toFixed(4)));
 const formatSnapVec = (value: Vec3) => `[${value.map(formatSnapNumber).join(", ")}]`;
+
+/**
+ * Schemas require the root link to rest on z=0. Generated robots occasionally
+ * sink the base by a centimeter or less; shift the whole root frame
+ * (root geometry + joints attached to the root) so descendants move rigidly
+ * and contacts stay intact. Large grounding errors remain schema failures.
+ */
+function snapSmallRootGroundOffset(rawRobot: unknown, warnings: string[]): unknown {
+  if (!isRecord(rawRobot) || !Array.isArray(rawRobot.links) || !Array.isArray(rawRobot.joints)) return rawRobot;
+  let candidate: RoboticsProject;
+  try {
+    candidate = structuredClone(rawRobot) as unknown as RoboticsProject;
+  } catch {
+    return rawRobot;
+  }
+  try {
+    const childIds = new Set<string>();
+    for (const joint of candidate.joints) {
+      if (isRecord(joint) && typeof joint.childLinkId === "string") childIds.add(joint.childLinkId);
+    }
+    const roots = candidate.links.filter((link) => isRecord(link) && typeof link.id === "string" && !childIds.has(link.id));
+    if (roots.length !== 1) return rawRobot;
+    const root = roots[0]!;
+    const lowest = linkAabb(root).min[2];
+    const offset = -lowest;
+    if (Math.abs(offset) <= SCHEMA_GROUND_TOLERANCE_M || Math.abs(offset) > ROOT_AUTO_GROUND_LIMIT_M) return rawRobot;
+    for (const part of root.parts) {
+      const origin = part.origin ?? [0, 0, 0];
+      part.origin = [origin[0], origin[1], origin[2] + offset];
+    }
+    if (root.centerOfMass) {
+      root.centerOfMass = [root.centerOfMass[0], root.centerOfMass[1], root.centerOfMass[2] + offset];
+    }
+    for (const joint of candidate.joints) {
+      if (isRecord(joint) && joint.parentLinkId === root.id && Array.isArray(joint.origin)) {
+        joint.origin = [joint.origin[0], joint.origin[1], joint.origin[2] + offset];
+      }
+    }
+    warnings.push(`Shifted robot root "${root.id}" by ${formatSnapVec([0, 0, offset])} to rest on the ground plane (lowest point was ${lowest.toFixed(4)} m).`);
+    return candidate;
+  } catch {
+    return rawRobot;
+  }
+}
 
 /**
  * Small placement mistakes (for example a joint 1.5 cm above the top of its
@@ -374,8 +420,10 @@ export async function validateGeneratedRobot(
 ): Promise<RobotValidationResult> {
   const issues: string[] = [];
   issues.push(...electronicPartIssues(rawRobot));
+  const warnings: string[] = [];
+  const groundedInput = snapSmallRootGroundOffset(rawRobot, warnings);
 
-  const parsed = safeParseRoboticsProject(rawRobot);
+  const parsed = safeParseRoboticsProject(groundedInput);
   if (!parsed.success) {
     for (const issue of parsed.issues.slice(0, 24)) {
       issues.push(`${issue.path}: ${issue.message}`);
@@ -385,7 +433,6 @@ export async function validateGeneratedRobot(
   // safeParseRoboticsProject returns the input object; clone before applying
   // deterministic gap snapping so callers' raw robots stay untouched.
   const robot = structuredClone(parsed.data);
-  const warnings: string[] = [];
   snapSmallJointGaps(robot, warnings);
 
   issues.push(...bindingIssues(robot, options.circuitProject));

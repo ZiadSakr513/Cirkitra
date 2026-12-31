@@ -623,6 +623,8 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
   assert.match(validate, /JOINT_GEOMETRY_TOLERANCE_M = 0\.003/);
   assert.match(validate, /JOINT_AUTO_SNAP_LIMIT_M = 0\.045/);
   assert.match(validate, /function snapSmallJointGaps/);
+  assert.match(validate, /const ROOT_AUTO_GROUND_LIMIT_M = 0\.05/);
+  assert.match(validate, /function snapSmallRootGroundOffset/);
   assert.match(validate, /within \$\{JOINT_GEOMETRY_TOLERANCE_M\} m of its parts/);
   assert.match(design, /A "bracket" is centered on its origin: height h spans origin\.z ± h\/2/);
   assert.match(validate, /child link parts must start at or touch \(0,0,0\)/);

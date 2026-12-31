@@ -339,6 +339,48 @@ test("small floating joint gaps are auto-snapped to parent geometry with a warni
   }
 });
 
+test("small root ground offsets are auto-grounded while large offsets still fail", async () => {
+  const sunk = structuredClone(ARM_3DOF);
+  const delta = -0.01;
+  for (const part of sunk.links[0]!.parts) {
+    const origin = part.origin ?? [0, 0, 0];
+    part.origin = [origin[0], origin[1], origin[2] + delta];
+  }
+  for (const joint of sunk.joints.filter((item) => item.parentLinkId === "base")) {
+    joint.origin = [joint.origin[0], joint.origin[1], joint.origin[2] + delta];
+  }
+  const untouched = structuredClone(sunk);
+
+  const result = await validateGeneratedRobot(sunk, {
+    circuitProject: arm3Circuit,
+    prompt: "Create a 3-DOF robot arm",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.ok ? [] : result.issues));
+  if (result.ok) {
+    const fixedBase = result.robot.links.find((link) => link.id === "base")!;
+    const originalBaseZ = ARM_3DOF.links.find((link) => link.id === "base")!.parts[0]!.origin?.[2] ?? 0;
+    assert.ok(Math.abs((fixedBase.parts[0]!.origin?.[2] ?? 0) - originalBaseZ) < 1e-9);
+    const fixedWaist = result.robot.joints.find((joint) => joint.id === "waist")!;
+    assert.ok(Math.abs(fixedWaist.origin[2] - ARM_3DOF.joints.find((joint) => joint.id === "waist")!.origin[2]) < 1e-9);
+    assert.ok(result.warnings.some((warning) => /Shifted robot root "base"/.test(warning)));
+    assert.deepEqual(sunk, untouched, "validation must not mutate the caller's raw robot");
+  }
+
+  const tooDeep = structuredClone(sunk);
+  for (const part of tooDeep.links[0]!.parts) {
+    const origin = part.origin ?? [0, 0, 0];
+    part.origin = [origin[0], origin[1], origin[2] - 0.1];
+  }
+  const failed = await validateGeneratedRobot(tooDeep, {
+    circuitProject: arm3Circuit,
+    prompt: "Create a 3-DOF robot arm",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(failed.ok, false);
+  if (!failed.ok) assert.ok(failed.issues.some((issue) => /must rest on the ground plane/.test(issue)));
+});
+
 test("grounded root and connected-tree requirements reject floating, disconnected, and cyclic robots", async () => {
   const validate = (robot: unknown) => validateGeneratedRobot(robot, {
     circuitProject: arm3Circuit,
