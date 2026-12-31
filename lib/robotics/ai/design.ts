@@ -61,7 +61,7 @@ export const ROBOT_MECHANICAL_CATALOG = [
     kind: "rail",
     required: "length",
     optional: "width, height",
-    use: "linear guide rails along +Z from z=0 to z=length (use with prismatic joints/carriages). Never add size, radius, depth, opening, holes, or style.",
+    use: "linear guide rails along +Z from z=0 to z=length (use with prismatic joints/carriages). Rails are NOT automatically oriented: rotate the part to match its joint axis - X axis rotationDeg [0,90,0], Y axis rotationDeg [90,0,0], vertical Z axis rotationDeg [0,0,0]. Never add size, radius, depth, opening, holes, or style.",
   },
 ] as const;
 
@@ -114,8 +114,8 @@ export const ROBOT_ARCHETYPES = [
   {
     id: "cartesian-gantry",
     title: "Cartesian 3-axis gantry (3 prismatic joints, 3 actuators)",
-    links: "frame (grounded base plate + two parallel rails), x_carriage (plate), y_carriage (plate), z_tool (plate + flange + gripper)",
-    joints: "x_axis: type prismatic, axis [1,0,0], limits {minMeters:-0.08,maxMeters:0.08}, homeMeters 0, origin on frame top; y_axis: type prismatic, axis [0,1,0], limits {minMeters:-0.055,maxMeters:0.055}, homeMeters 0, origin on x_carriage top; z_axis: type prismatic, axis [0,0,1], limits {minMeters:0,maxMeters:0.09}, homeMeters 0.02, origin on y_carriage top; every prismatic actuator uses offsetDeg 0, direction 1, metersPerDeg 0.0005-0.0008",
+    links: "frame: grounded base plate [0.32,0.30,0.012] (z=0..0.012) + TWO parallel horizontal X rails (rail parts: length 0.28, width 0.02, height 0.016, rotationDeg [0,90,0] so they run along +/-X, placed at y=+/-0.10 and origin x=-0.14, origin z=0.022 so they rest on the plate); x_carriage: plate [0.14,0.26,0.014] at origin z=0.007 spanning above the X rails; y_carriage: plate [0.12,0.12,0.012] at origin z=0.006 plus TWO horizontal Y rails on top (rail parts: length 0.22, width 0.018, height 0.012, rotationDeg [90,0,0] so they run along +/-Y, placed at x=+/-0.055, origin y=+0.11, origin z=0.018); z_tool: plate [0.07,0.07,0.01] at origin z=0.005 + optional vertical Z rail (rotationDeg [0,0,0]) + rod + fixed gripper at the tool end",
+    joints: "x_axis: type prismatic, axis [1,0,0], limits {minMeters:-0.08,maxMeters:0.08}, homeMeters 0, origin [0,0,0.032] on the frame/rail top; y_axis: type prismatic, axis [0,1,0], limits {minMeters:-0.055,maxMeters:0.055}, homeMeters 0, origin [0,0,0.014] on the x_carriage top (or top of its Y rails); z_axis: type prismatic, axis [0,0,1], limits {minMeters:0,maxMeters:0.09}, homeMeters 0.02, origin [0,0,0.012] on the y_carriage top. Every prismatic actuator uses direction 1, offsetDeg 0, metersPerDeg 0.0005-0.0008. NEVER stand rails vertically as posts for a horizontal X/Y axis: rotate X rails [0,90,0] and Y rails [90,0,0] so they lie flat in the stage plane.",
     servos: "three servos/linear actuators matched to circuit components; bind one per prismatic joint",
     gripper: "fixed gripper on the z_tool link; optional extra servo can drive fingers",
   },
@@ -561,8 +561,8 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
   if (/origin|geometry|rest on the ground|ground plane|child link|disconnected|touch|clevis|bracket/i.test(joined)) {
     instructions.push("Geometry repair: keep the single root link's lowest point at z=0 (for example rubber feet plus a base plate), place every joint origin on or inside the parent link geometry with no gap, and make the child link's parts start at or touch the child frame origin (0,0,0). Remember a bracket of height h is centered on its origin (spans z +/- h/2), while a link spans z=0..length; compute the actual surface before placing a joint. All parts in one link must touch or overlap (a turret disc and its shoulder bracket must share a face; no floating brackets). For a shoulder/elbow pitch joint about [0,1,0], orient the supporting U-bracket with rotationDeg [0,0,90] so its ears flank the arm across the pivot axis, and put the joint origin inside the clevis ears (about 72% up the bracket height), not on the outer top edge.");
   }
-  if (/limit|homeDeg|homeMeters|axis|revolute|continuous|prismatic|tree|root|cycle|unreachable|duplicate/i.test(joined)) {
-    instructions.push("Structure repair: keep exactly one grounded root link and one connected tree (branched trees allowed), use type \"revolute\" with {minDeg,maxDeg} and homeDeg, \"continuous\" with homeDeg and no limits, or \"prismatic\" with {minMeters,maxMeters} and homeMeters. Non-zero principal axes, valid limits, home inside limits.");
+  if (/limit|homeDeg|homeMeters|axis|revolute|continuous|prismatic|tree|root|cycle|unreachable|duplicate|rail/i.test(joined)) {
+    instructions.push("Structure repair: keep exactly one grounded root link and one connected tree (branched trees allowed), use type \"revolute\" with {minDeg,maxDeg} and homeDeg, \"continuous\" with homeDeg and no limits, or \"prismatic\" with {minMeters,maxMeters} and homeMeters. Non-zero principal axes, valid limits, home inside limits. Orient rail parts along their prismatic axis: X axis rotationDeg [0,90,0], Y axis rotationDeg [90,0,0], Z axis [0,0,0]; never leave X/Y rails vertical.");
   }
   if (/MuJoCo|MJCF|probe|compile|finite/i.test(joined)) {
     instructions.push("Physics repair: simplify or fix geometry/mass/inertia so the robot compiles to valid MJCF and remains numerically stable under the short headless MuJoCo probe; keep realistic dimensions and joint limits.");
