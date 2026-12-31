@@ -263,7 +263,7 @@ test("gripper rule requires one end-link gripper for arm-like robots unless expl
   }
 
   const panTiltWithGripper = structuredClone(PAN_TILT_2DOF);
-  panTiltWithGripper.links.find((link) => link.id === "head")!.parts.push(structuredClone(gripperPart));
+  panTiltWithGripper.links.find((link) => link.id === "head")!.parts.push({ ...structuredClone(gripperPart), origin: [0, 0, 0] });
   const panTiltResult = await validateGeneratedRobot(panTiltWithGripper, {
     circuitProject: panTiltCircuit,
     prompt: "Build a 2-DOF pan-tilt mount",
@@ -302,8 +302,8 @@ test("joint origins must sit on parent geometry and child geometry must touch it
 
 test("small floating joint gaps are auto-snapped to parent geometry with a warning", async () => {
   const floating = structuredClone(ARM_3DOF);
-  const shoulder = floating.joints.find((joint) => joint.id === "shoulder")!;
-  shoulder.origin = [0, 0, 0.095]; // turret geometry top is z=0.080: a 1.5 cm visible gap
+  const elbow = floating.joints.find((joint) => joint.id === "elbow")!;
+  elbow.origin = [0, 0, 0.16]; // upper arm top is z=0.145: a 1.5 cm visible gap
   const untouched = structuredClone(floating);
 
   const result = await validateGeneratedRobot(floating, {
@@ -313,9 +313,9 @@ test("small floating joint gaps are auto-snapped to parent geometry with a warni
   });
   assert.equal(result.ok, true, JSON.stringify(result.ok ? [] : result.issues));
   if (result.ok) {
-    const snappedOrigin = result.robot.joints.find((joint) => joint.id === "shoulder")!.origin;
-    assert.ok(Math.abs(snappedOrigin[2] - 0.08) < 1e-9, `expected shoulder z near 0.08, got ${snappedOrigin[2]}`);
-    assert.ok(result.warnings.some((warning) => /Snapped joint "shoulder" origin from \[0, 0, 0\.095\] to \[0, 0, 0\.08\]/.test(warning)));
+    const snappedOrigin = result.robot.joints.find((joint) => joint.id === "elbow")!.origin;
+    assert.ok(Math.abs(snappedOrigin[2] - 0.145) < 1e-9, `expected elbow z near 0.145, got ${snappedOrigin[2]}`);
+    assert.ok(result.warnings.some((warning) => /Snapped joint "elbow" origin from \[0, 0, 0\.16\] to \[0, 0, 0\.145\]/.test(warning)));
     assert.deepEqual(floating, untouched, "validation must not mutate the caller's raw robot");
   }
 
@@ -335,7 +335,49 @@ test("small floating joint gaps are auto-snapped to parent geometry with a warni
     assert.ok(childResult.warnings.some((warning) => /Shifted child link "forearm" geometry/.test(warning)));
     const fixedForearm = childResult.robot.links.find((link) => link.id === "forearm")!;
     const gripper = fixedForearm.parts.find((part) => part.kind === "gripper")!;
-    assert.ok(Math.abs((gripper.origin?.[2] ?? 0) - 0.12) < 1e-9, "child geometry should shift back to the joint frame");
+    assert.ok(Math.abs((gripper.origin?.[2] ?? 0) - 0.125) < 1e-9, "child geometry should shift back to the joint frame");
+  }
+});
+
+test("misoriented clevis brackets are rotated to flank the pitch axis and disconnected link parts are rejected", async () => {
+  const aligned = await validateGeneratedRobot(ARM_3DOF, {
+    circuitProject: arm3Circuit,
+    prompt: "Create a 3-DOF robot arm",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(aligned.ok, true, JSON.stringify(aligned.ok ? [] : aligned.issues));
+  if (aligned.ok) {
+    assert.equal(aligned.warnings.some((warning) => /Rotated clevis bracket/.test(warning)), false);
+  }
+
+  const misoriented = structuredClone(ARM_3DOF);
+  const bracket = misoriented.links.find((link) => link.id === "turret")!.parts.find((part) => part.kind === "bracket")!;
+  bracket.rotationDeg = [0, 0, 0];
+  const untouchedMisoriented = structuredClone(misoriented);
+  const misorientedResult = await validateGeneratedRobot(misoriented, {
+    circuitProject: arm3Circuit,
+    prompt: "Create a 3-DOF robot arm",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(misorientedResult.ok, true, JSON.stringify(misorientedResult.ok ? [] : misorientedResult.issues));
+  if (misorientedResult.ok) {
+    const fixedBracket = misorientedResult.robot.links.find((link) => link.id === "turret")!.parts.find((part) => part.kind === "bracket")!;
+    assert.deepEqual(fixedBracket.rotationDeg, [0, 0, 90]);
+    assert.ok(misorientedResult.warnings.some((warning) => /Rotated clevis bracket on link "turret"/.test(warning)));
+    assert.deepEqual(misoriented, untouchedMisoriented, "validation must not mutate the caller's raw robot");
+  }
+
+  const disconnected = structuredClone(ARM_3DOF);
+  const floatingBracket = disconnected.links.find((link) => link.id === "turret")!.parts.find((part) => part.kind === "bracket")!;
+  floatingBracket.origin = [(floatingBracket.origin?.[0] ?? 0), (floatingBracket.origin?.[1] ?? 0), (floatingBracket.origin?.[2] ?? 0) + 0.012];
+  const disconnectedResult = await validateGeneratedRobot(disconnected, {
+    circuitProject: arm3Circuit,
+    prompt: "Create a 3-DOF robot arm",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(disconnectedResult.ok, false);
+  if (!disconnectedResult.ok) {
+    assert.ok(disconnectedResult.issues.some((issue) => /disconnected part\(s\)/.test(issue) && /do not touch the rest of the link/.test(issue)));
   }
 });
 

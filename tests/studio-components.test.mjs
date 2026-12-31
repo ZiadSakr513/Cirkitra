@@ -550,6 +550,7 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
     validate,
     generate,
     bindings,
+    partsThree,
     nextConfig,
     styles,
     packageJson,
@@ -560,6 +561,7 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
     readFile(new URL("../lib/robotics/ai/validate.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/robotics/ai/generate.ts", import.meta.url), "utf8"),
     readFile(new URL("../lib/robotics/bindings.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-parts-three.ts", import.meta.url), "utf8"),
     readFile(new URL("../next.config.ts", import.meta.url), "utf8"),
     readFile(globalStylesUrl, "utf8"),
     readFile(new URL("../package.json", import.meta.url), "utf8"),
@@ -625,8 +627,18 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
   assert.match(validate, /function snapSmallJointGaps/);
   assert.match(validate, /const ROOT_AUTO_GROUND_LIMIT_M = 0\.05/);
   assert.match(validate, /function snapSmallRootGroundOffset/);
+  assert.match(validate, /function alignClevisBrackets/);
+  assert.match(validate, /function linkConnectivityIssues/);
   assert.match(validate, /within \$\{JOINT_GEOMETRY_TOLERANCE_M\} m of its parts/);
-  assert.match(design, /A "bracket" is centered on its origin: height h spans origin\.z ± h\/2/);
+  assert.match(design, /REAL-WORLD REFERENCE DESIGNS/);
+  assert.match(design, /MeArm/);
+  assert.match(design, /Dobot Magician/);
+  assert.match(design, /EEZYbotARM Mk2/);
+  assert.match(design, /A "bracket" is centered on its origin: height h spans origin\.z/);
+  assert.match(design, /depth d spans origin\.y/);
+  assert.match(design, /"rotationDeg": \[0, 0, 90\]/);
+  assert.match(partsThree, /function createLinkLocalGroup/);
+  assert.match(partsThree, /link-hub/);
   assert.match(validate, /child link parts must start at or touch \(0,0,0\)/);
   assert.match(generate, /for \(let attempt = 0; attempt <= maxRepairs; attempt \+= 1\)/);
   assert.match(generate, /robotRepairInstructions\(lastIssues\)/);

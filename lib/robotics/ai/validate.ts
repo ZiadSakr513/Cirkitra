@@ -1,7 +1,7 @@
 import type { MjData, MjModel } from "@mujoco/mujoco";
 
 import { compileRobotToMjcf } from "../compiler.ts";
-import { linkAabb, type Aabb } from "../parts.ts";
+import { linkAabb, partAabb, type Aabb } from "../parts.ts";
 import {
   ROBOT_PART_KINDS,
   safeParseRoboticsProject,
@@ -264,6 +264,8 @@ const JOINT_GEOMETRY_TOLERANCE_M = 0.003;
 const JOINT_AUTO_SNAP_LIMIT_M = 0.045;
 const SCHEMA_GROUND_TOLERANCE_M = 0.005;
 const ROOT_AUTO_GROUND_LIMIT_M = 0.05;
+const LINK_PART_TOUCH_TOLERANCE_M = 0.0035;
+const CLEVIS_ALIGN_MIN_DOT = 0.98;
 
 function distanceToAabb(point: Vec3, box: Aabb): number {
   let squared = 0;
@@ -374,6 +376,94 @@ function snapSmallJointGaps(robot: RoboticsProject, warnings: string[]): void {
   }
 }
 
+/**
+ * U and pan-tilt brackets have their ears on +/-X before rotation. For a
+ * shoulder/elbow pitch about Y the ears must lie on +/-Y, otherwise the pivot
+ * drum floats through the open side of the bracket. Rotate clean (Z-only)
+ * brackets that sit at a horizontal joint so the ears flank the pivot axis.
+ */
+function alignClevisBrackets(robot: RoboticsProject, warnings: string[]): void {
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  for (const joint of robot.joints) {
+    const parent = linksById.get(joint.parentLinkId);
+    if (!parent) continue;
+    const horizontal = Math.hypot(joint.axis[0], joint.axis[1]);
+    if (horizontal < 0.5) continue;
+    const dx = joint.axis[0] / horizontal;
+    const dy = joint.axis[1] / horizontal;
+    const targetMod = ((Math.atan2(dy, dx) * 180) / Math.PI + 180) % 180;
+    for (const part of parent.parts) {
+      if (part.kind !== "bracket" || (part.style !== "u" && part.style !== "pan-tilt")) continue;
+      let box: Aabb;
+      try {
+        box = partAabb(part);
+      } catch {
+        continue;
+      }
+      if (distanceToAabb(joint.origin, box) > 0.005) continue;
+      const rotation = part.rotationDeg ?? [0, 0, 0];
+      if (Math.abs(rotation[0]) > 1e-6 || Math.abs(rotation[1]) > 1e-6) continue;
+      const rad = (rotation[2] * Math.PI) / 180;
+      const alignment = Math.abs(Math.cos(rad) * dx + Math.sin(rad) * dy);
+      if (alignment >= CLEVIS_ALIGN_MIN_DOT) continue;
+      const currentMod = ((rotation[2] % 180) + 180) % 180;
+      let delta = targetMod - currentMod;
+      if (delta > 90) delta -= 180;
+      if (delta < -90) delta += 180;
+      const nextZ = Number((rotation[2] + delta).toFixed(4));
+      part.rotationDeg = [0, 0, nextZ];
+      warnings.push(`Rotated clevis bracket on link "${parent.id}" (rotationDeg z ${rotation[2]} -> ${nextZ}) so its ears flank joint "${joint.id}" axis [${joint.axis.join(", ")}].`);
+    }
+  }
+}
+
+function aabbGap(a: Aabb, b: Aabb): number {
+  let squared = 0;
+  for (let axis = 0; axis < 3; axis += 1) {
+    const gap = Math.max(0, a.min[axis] - b.max[axis], b.min[axis] - a.max[axis]);
+    squared += gap * gap;
+  }
+  return Math.sqrt(squared);
+}
+
+/**
+ * Every part inside one link must be physically connected to the rest of the
+ * link. Generated turrets sometimes place the shoulder bracket 1 cm above the
+ * slewing disc, leaving a floating part even though every joint passes.
+ */
+function linkConnectivityIssues(robot: RoboticsProject): string[] {
+  const issues: string[] = [];
+  robot.links.forEach((link, linkIndex) => {
+    if (link.parts.length < 2) return;
+    let boxes: Aabb[];
+    try {
+      boxes = link.parts.map((part) => partAabb(part));
+    } catch {
+      issues.push(`$.links[${linkIndex}] parts geometry bounds could not be computed for link "${link.id}".`);
+      return;
+    }
+    const reached = new Set<number>([0]);
+    const queue = [0];
+    while (queue.length) {
+      const current = queue.pop()!;
+      for (let index = 0; index < boxes.length; index += 1) {
+        if (reached.has(index)) continue;
+        if (aabbGap(boxes[current], boxes[index]) <= LINK_PART_TOUCH_TOLERANCE_M) {
+          reached.add(index);
+          queue.push(index);
+        }
+      }
+    }
+    if (reached.size === boxes.length) return;
+    const floating = link.parts
+      .map((part, index) => ({ part, index }))
+      .filter(({ index }) => !reached.has(index))
+      .map(({ part }) => `${part.kind} at ${formatSnapVec(part.origin ?? [0, 0, 0])}`);
+    issues.push(`$.links[${linkIndex}] (link "${link.id}") has disconnected part(s): ${floating.join(", ")} do not touch the rest of the link; all parts in one link must touch or overlap so the link is one rigid body with no floating pieces.`);
+  });
+  return issues;
+}
+
 function geometryIssues(robot: RoboticsProject): string[] {
   const issues: string[] = [];
   const linksById = new Map(robot.links.map((link) => [link.id, link]));
@@ -431,12 +521,14 @@ export async function validateGeneratedRobot(
     return { ok: false, issues: [...new Set(issues)].slice(0, 30) };
   }
   // safeParseRoboticsProject returns the input object; clone before applying
-  // deterministic gap snapping so callers' raw robots stay untouched.
+  // deterministic mounting repairs so callers' raw robots stay untouched.
   const robot = structuredClone(parsed.data);
+  alignClevisBrackets(robot, warnings);
   snapSmallJointGaps(robot, warnings);
 
   issues.push(...bindingIssues(robot, options.circuitProject));
   issues.push(...gripperIssues(robot, options.prompt));
+  issues.push(...linkConnectivityIssues(robot));
   issues.push(...geometryIssues(robot));
   if (issues.length) return { ok: false, issues: [...new Set(issues)].slice(0, 30) };
 

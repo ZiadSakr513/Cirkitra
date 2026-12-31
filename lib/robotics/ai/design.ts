@@ -25,7 +25,7 @@ export const ROBOT_MECHANICAL_CATALOG = [
     kind: "link",
     required: "length",
     optional: "width, thickness, lighteningHoles:boolean",
-    use: "beam links along +Z from z=0 to z=length. Never add size, height, depth, opening, cornerRadius, holes, teeth, or style to a link.",
+    use: "beam links along +Z from z=0 to z=length. width is the beam breadth along X (in the swing plane for a Y-axis pitch joint); thickness is along Y (the pivot axis). Never add size, height, depth, opening, cornerRadius, holes, teeth, or style to a link.",
   },
   {
     kind: "bracket",
@@ -61,39 +61,64 @@ export const ROBOT_ARCHETYPES = [
   {
     id: "pan-tilt-2dof",
     title: "Pan-tilt mount (2 servos, 2 joints)",
-    links: "base (grounded deck with disc), yaw_stage (disc platter + pan-tilt bracket), head (head plates)",
-    joints: "yaw: axis [0,0,1], limits [-90,90], home 0; tilt: axis [0,1,0], limits [-60,60], home 0",
-    servos: "two small servos (sg90 if named/generic); waist joint on base top, tilt joint at yoke height",
+    links: "base (grounded deck with slewing disc), yaw_stage (disc platter + pan-tilt bracket whose ears are on +/-X), head (plate + disc hub between the ears)",
+    joints: "yaw: axis [0,0,1], limits [-90,90], home 0, origin on the base disc top; tilt: axis [1,0,0], limits [-60,60], home 0, origin at the pan-tilt yoke ear centers (inside the bracket ears)",
+    servos: "two small servos (sg90 if named/generic); yaw joint on base top, tilt joint at the yoke ear centers",
     gripper: "not required for pan-tilt mounts unless requested",
   },
   {
     id: "arm-3dof",
-    title: "3-DOF robot arm (3 servos, 3 joints)",
-    links: "base (grounded layered deck), turret (disc + shoulder tower), upper_arm (link), forearm (link + gripper when required)",
-    joints: "waist: axis [0,0,1], limits [-90,90], home 0; shoulder: axis [0,1,0], limits [-90,90] or [-100,100], home 0; elbow: axis [0,1,0], limits [-10,140], home 90",
-    servos: "SG90 for waist/wrist or light joints; MG996R for shoulder/elbow on full arms; always match the actual circuit servo type",
+    title: "3-DOF robot arm (MeArm/desktop-arm class, 3 servos, 3 joints)",
+    links: "base (feet + bottom plate + standoffs + top plate), turret (slewing disc + U-bracket shoulder clevis rotated [0,0,90]), upper_arm (one wide link), forearm (one narrower link + gripper at its end)",
+    joints: "waist: axis [0,0,1], limits [-90,90], home 0, origin on base slewing disc top; shoulder: axis [0,1,0], limits [-90,90] or [-100,100], home 0, origin inside the U-bracket clevis about 72% up its height; elbow: axis [0,1,0], limits [-10,140], home 90, origin [0,0,upperArm.length]",
+    servos: "SG90 for waist or light joints; MG996R for shoulder/elbow on full arms; always match the actual circuit servo type",
     gripper: "default one gripper part at the forearm end unless explicitly excluded",
   },
   {
     id: "arm-4dof-gripper",
-    title: "4-DOF robot arm with gripper (4 servos, 4 joints)",
-    links: "base, turret, upper_arm, forearm, wrist (gripper part mounted on the wrist link)",
-    joints: "waist [0,0,1] home 0 limits [-90,90]; shoulder [0,1,0] home 0 limits [-90,90]; elbow [0,1,0] home 90 limits [-10,140]; wrist [0,0,1] home 0 limits [-90,90]",
+    title: "4-DOF robot arm with gripper (MeArm/Dobot Magician class, 4 servos, 4 joints)",
+    links: "base, turret (slewing disc + rotated U-bracket shoulder clevis), upper_arm (wide link), forearm (narrower link), wrist (small flange disc + compact gripper)",
+    joints: "waist [0,0,1] home 0 limits [-90,90]; shoulder [0,1,0] home 0 limits [-90,90] with origin inside the clevis; elbow [0,1,0] home 90 limits [-10,140] at upperArm end; wrist_roll [0,0,1] home 0 limits [-90,90] at forearm end",
     servos: "typically 2 light (SG90) + 2 high-torque (MG996R); match the circuit component types exactly",
-    gripper: "one gripper part on the wrist/end link unless explicitly excluded",
+    gripper: "one compact gripper part on the wrist/end link unless explicitly excluded",
+  },
+  {
+    id: "arm-6dof-industrial",
+    title: "6-DOF industrial robot arm (ABB IRB/KUKA KR class, 6 servos, 6 joints)",
+    links: "base (pedestal), waist_turret (rotating column), upper_arm (offset shoulder yoke), forearm, wrist_1 (roll), wrist_2 (pitch), wrist_3 (roll + flange/gripper)",
+    joints: "waist [0,0,1]; shoulder [0,1,0]; elbow [0,1,0]; wrist_roll [0,0,1]; wrist_pitch [0,1,0]; tool_roll [0,0,1]; shoulder/elbow links thick with prominent hub discs, wrist compact",
+    servos: "match the supplied circuit servos; use the strongest servos on shoulder and elbow",
+    gripper: "compact gripper or flange on the final wrist link unless excluded",
   },
 ] as const;
+
+export const ROBOT_REFERENCE_DESIGNS = `REAL-WORLD REFERENCE DESIGNS (follow these proven mechanical layouts)
+1. MeArm (open-source 4-DOF acrylic arm): laser-cut base plate stack with rubber feet and standoffs, 4 micro servos (base, shoulder, elbow, gripper), slewing base plate, side-plate shoulder tower, two flat-plate arm links (~80 mm between pivots), compact claw. Open-frame look with visible pivot bosses, not a sealed column.
+2. Dobot Magician (4-DOF desktop arm): 158 mm square footprint, ~130 mm base pedestal, round rotating turret, rear arm ~135 mm, forearm ~147 mm, wrist ~60 mm, compact tool flange (gripper or suction). Links fold into an offset Z; the shoulder yoke wraps the upper-arm hub; links are wide rounded beams, never thin sticks.
+3. EEZYbotARM Mk2 (4-axis 3D-printed arm): 240 mm base, ~253 mm reach, yaw with slewing ring, shoulder and elbow mounted low in a bracket driving levers/parallel rods, quick-release compact gripper; broad printed beams with lightening cutouts.
+4. Industrial 6-axis arm (ABB IRB / KUKA KR / FANUC class): cast base -> rotating waist column -> offset shoulder yoke -> upper arm -> elbow -> forearm -> 3-axis spherical wrist -> tool flange; shoulder/elbow housings visibly larger than wrist; circular bearing covers at every pitch joint.
+
+REFERENCE 4-DOF DESKTOP ARM LAYOUT (use this concrete recipe unless the user asks for another style)
+- Proportions: base footprint 0.18-0.22 m and 0.040-0.056 m tall; shoulder pivot 0.10-0.13 m above ground; upper arm 0.13-0.16 m; forearm 0.11-0.15 m; wrist + gripper 0.05-0.07 m. Upper arm : forearm about 1.0-1.2 : 1.
+- Base: 4 rubber feet (style "foot", radius 0.008-0.010, length 0.004-0.006, origin z=radius); bottom plate [0.18-0.22, 0.16-0.20, 0.008-0.010] with origin z=height/2; 4 brass standoffs (length 0.022-0.035, radius 0.003-0.004) from the bottom plate top; top plate same footprint, thickness 0.008-0.010, resting on the standoffs. All parts touch. A slewing disc (radius 0.038-0.048, thickness 0.008-0.012, teeth true, holes boltCircle) rests on the top plate with origin z = topPlateTopZ + thickness/2.
+- Turret and shoulder clevis: a "bracket" style "u" sits DIRECTLY on the slewing disc (bottom = disc top, NO air gap) and is rotated "rotationDeg": [0, 0, 90] so its two ears lie on +/-Y and flank the upper arm for pitch joint axis [0,1,0]. Bracket width 0.078-0.094 (ear spacing along Y), depth 0.052-0.068 (along X), height 0.050-0.065, thickness 0.005-0.007, origin z = discTop + height/2. Put the shoulder joint origin INSIDE the clevis at [0, 0, discTop + height*0.72] (12-18 mm below the ear tops), never on the outer top edge. A "u" bracket with rotationDeg [0,0,0] has ears on +/-X and would hold an X-axis pivot only.
+- Upper arm: one thick "link" part at [0,0,0] from the shoulder pivot, length 0.13-0.16, width 0.040-0.055 (X, in the swing plane), thickness 0.018-0.026 (Y, pivot axis), lighteningHoles true. Rendered circular hub bosses at z=0 and z=length act as its bearing eyes.
+- Elbow: joint origin [0, 0, upperArm.length], axis [0,1,0], limits [-10,140], home 90. Forearm: one "link" at [0,0,0], length 0.11-0.15, width 0.032-0.045, thickness 0.016-0.024, lighteningHoles true.
+- Wrist roll (4-DOF): joint origin [0, 0, forearm.length], axis [0,0,1], limits [-90,90], home 0. Wrist link: at most one small flange disc (radius <= 0.022, thickness <= 0.008, origin z = thickness/2) plus the gripper. Never add a large puck disc.
+- Gripper: one "gripper" part at the forearm/wrist end (origin [0,0,length] for 3-DOF, origin [0,0,flangeThickness or 0] on the wrist link for 4-DOF), fingerLength 0.055-0.070, width 0.050-0.062, opening 0.028-0.040. Jaws point along +Z.
+- Pitfalls that make an arm look wrong: thin ruler-like links, a wide flat base with no turret/tower, a bracket floating above the turret disc, a shoulder pivot on the bracket's outer top edge instead of inside the ears, U-bracket ears rotated 90 degrees away from the pitch axis, oversized wrist discs, disconnected decorative parts, or links that do not meet at a common pivot.`;
 
 export const ROBOT_STRUCTURE_GUIDANCE = `GEOMETRY AND PHYSICS CONVENTIONS
 - Units are meters, radians are avoided in the schema: angles are in degrees. World is +Z up. The root link is fixed to the world and must rest on the floor z=0 within 0.005 m.
 - Use exactly one root link and a connected tree: every other link has exactly one parent joint; every joint has a parentLinkId and childLinkId.
 - A joint's origin is in the parent link frame. The child link frame origin sits at that joint origin, so the child link's parts must include geometry touching or starting near (0,0,0).
+- All parts within one link must touch or overlap each other (no disconnected floating brackets, discs, or plates).
 - Use part recipes:
   * Base recipe: rubber feet (fastener style "foot" with radius and optional length, origin z=radius) at the corners, a bottom plate resting on z=0 (lowest point exactly 0), brass standoffs (fastener style "standoff" with length and radius), and a top plate. Keep it rigid and wider than the first moving link so the center of mass stays over the support.
-  * Joint recipe: place the joint origin exactly on the parent geometry surface (turret top, link end, yoke height) with NO gap. Use axis [0,0,1] for waist/yaw/wrist roll, axis [0,1,0] for shoulder/elbow/tilt pitch. For an arm, place the next joint at the far end of a link (for example z=link.length) so links connect end-to-end.
-  * Part bounds: a "link" at origin z=0 spans z=0..length. A "plate" or "disc" spans origin.z ± thickness/2. A "bracket" is centered on its origin: height h spans origin.z ± h/2 and depth d spans origin.y ± d/2 (it does NOT start at origin.z). For example, a u-bracket with height 0.06 at origin [0,0,0.03] spans z=0..0.06, so the shoulder joint above it is at z=0.06; if the bracket is at z=0.005 the top is 0.035. Compute the real top surface before placing a child joint; never leave a visible air gap between a joint and its parent parts.
-  * Link recipe: a "link" part at [0,0,0] runs from z=0 to z=length along +Z; add small plate/bracket details only where needed. Realistic link lengths are 0.10-0.16 m for arms, base width/depth 0.14-0.24 m, thickness 0.010-0.02 m.
-  * Gripper recipe: one "gripper" part on the end/leaf link at the link end (for example origin [0,0,length] on the forearm/wrist); its jaws extend along +Z. The gripper is fixed tooling on the driven link, so it does not add a joint or need an extra servo.
+  * Joint recipe: place the joint origin on the parent geometry with NO gap. For a clevis-mounted pitch joint, put the origin INSIDE the U-bracket ears near their centers (not on the bracket's outer top edge) and rotate the U-bracket rotationDeg [0,0,90] so its ears flank the arm across the [0,1,0] pivot axis. Use axis [0,0,1] for waist/yaw/wrist roll, axis [0,1,0] for shoulder/elbow/tilt pitch. For an arm, place the next joint at the far end of a link (for example z=link.length) so links connect end-to-end.
+  * Part bounds: a "link" at origin z=0 spans z=0..length, with width along X (in the swing plane for a pitch joint about Y) and thickness along Y (the pivot axis). A "plate" or "disc" spans origin.z +/- thickness/2. A "bracket" is centered on its origin: height h spans origin.z +/- h/2 and depth d spans origin.y +/- d/2 (it does NOT start at origin.z). A "u" or "pan-tilt" bracket has ears on +/-X before rotation. Compute the real surface before placing a child joint; never leave a visible air gap between a joint and its parent parts or between parts of the same link.
+  * Link recipe: a "link" part at [0,0,0] runs from z=0 to z=length along +Z; it renders circular hub bosses at both ends. Make arm links substantial beams: upper arm width 0.040-0.055 and thickness 0.018-0.026; forearm width 0.032-0.045 and thickness 0.016-0.024; lighteningHoles true. Realistic link lengths are 0.11-0.16 m for arms, base width/depth 0.18-0.22 m. Never make a shoulder/upper arm link thinner than 0.018 m.
+  * Gripper recipe: one "gripper" part on the end/leaf link at the link end (for example origin [0,0,length] on the forearm, or at the wrist flange); its jaws extend along +Z. Keep it compact (fingerLength 0.055-0.070, width 0.050-0.062); its own built-in wrist flange is enough, so do not stack a large disc behind it. The gripper is fixed tooling on the driven link, so it does not add a joint or need an extra servo.
 - Realistic joint limits and home angles:
   * waist/yaw: limits [-90,90], home 0; shoulder: [-90,90] (or [-100,100]), home 0; elbow: [-10,140], home 90 (or [0,135], home 90); wrist: [-90,90], home 0; tilt: [-60,60], home 0.
   * homeDeg must lie inside [minDeg, maxDeg] and limits must be sensible (positive span, at most 300 degrees).
@@ -133,6 +158,8 @@ ${ROBOT_MECHANICAL_CATALOG.map((part) => `- ${part.kind}: ${part.required || "(n
 
 REFERENCE ARCHETYPES
 ${ROBOT_ARCHETYPES.map((archetype) => `- ${archetype.title}: links: ${archetype.links}. joints: ${archetype.joints}. servos: ${archetype.servos}. gripper: ${archetype.gripper}.`).join("\n")}
+
+${ROBOT_REFERENCE_DESIGNS}
 
 ${ROBOT_PART_FIELD_CONTRACT}
 
@@ -189,9 +216,9 @@ const PART_OUTPUT_BRANCHES = [
     properties: {
       kind: { type: "string", enum: ["link"] },
       ...PART_COMMON_PROPERTIES,
-      length: { type: "number", description: "Link length along +Z from z=0 to z=length in meters." },
-      width: { type: "number", description: "Optional width along Y in meters." },
-      thickness: { type: "number", description: "Optional thickness along X in meters." },
+      length: { type: "number", description: "Beam length along +Z from z=0 to z=length in meters." },
+      width: { type: "number", description: "Beam breadth along X in meters (in the arm swing plane for Y-axis pitch joints)." },
+      thickness: { type: "number", description: "Beam thickness along Y in meters (along the pivot axis for Y-axis pitch joints)." },
       lighteningHoles: { type: "boolean" },
     },
     required: ["kind", "origin", "material", "length"],
@@ -202,10 +229,10 @@ const PART_OUTPUT_BRANCHES = [
       kind: { type: "string", enum: ["bracket"] },
       ...PART_COMMON_PROPERTIES,
       style: { type: "string", enum: ["u", "l", "pan-tilt"] },
-      width: { type: "number" },
-      height: { type: "number" },
-      depth: { type: "number" },
-      thickness: { type: "number" },
+      width: { type: "number", description: "Overall X width in meters; u/pan-tilt ears sit on +/-X before rotation." },
+      height: { type: "number", description: "Overall Z height in meters, centered on origin.z (spans origin.z +/- height/2)." },
+      depth: { type: "number", description: "Overall Y depth in meters, centered on origin.y (spans origin.y +/- depth/2)." },
+      thickness: { type: "number", description: "Wall/ear thickness in meters." },
     },
     required: ["kind", "origin", "material", "style"],
   },
@@ -396,8 +423,8 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
   if (/gripper/i.test(joined)) {
     instructions.push("Gripper repair: include exactly one gripper part on an end/leaf link for arm-like robots unless the request explicitly excludes a gripper; when excluded, include no gripper parts.");
   }
-  if (/origin|geometry|rest on the ground|ground plane|child link/i.test(joined)) {
-    instructions.push("Geometry repair: keep the single root link's lowest point at z=0 (for example rubber feet plus a base plate), place every joint origin exactly on the parent link geometry with no gap, and make the child link's parts start at or touch the child frame origin (0,0,0). Remember a bracket of height h is centered on its origin (spans z ± h/2), while a link spans z=0..length; compute the actual top surface (for example u-bracket height 0.06 at origin z=0.005 has top z=0.035).");
+  if (/origin|geometry|rest on the ground|ground plane|child link|disconnected|touch|clevis|bracket/i.test(joined)) {
+    instructions.push("Geometry repair: keep the single root link's lowest point at z=0 (for example rubber feet plus a base plate), place every joint origin on or inside the parent link geometry with no gap, and make the child link's parts start at or touch the child frame origin (0,0,0). Remember a bracket of height h is centered on its origin (spans z +/- h/2), while a link spans z=0..length; compute the actual surface before placing a joint. All parts in one link must touch or overlap (a turret disc and its shoulder bracket must share a face; no floating brackets). For a shoulder/elbow pitch joint about [0,1,0], orient the supporting U-bracket with rotationDeg [0,0,90] so its ears flank the arm across the pivot axis, and put the joint origin inside the clevis ears (about 72% up the bracket height), not on the outer top edge.");
   }
   if (/limit|homeDeg|axis|revolute|tree|root|cycle|unreachable|duplicate/i.test(joined)) {
     instructions.push("Structure repair: keep exactly one grounded root link and one connected tree, use type \"revolute\", non-zero principal axes, valid limits with minDeg < maxDeg, and homeDeg inside the limits.");

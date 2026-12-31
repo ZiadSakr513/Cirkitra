@@ -293,14 +293,57 @@ function linkGeometry(part: Extract<RobotPart, { kind: "link" }>): THREE.BufferG
     });
     geometry.translate(0, 0, -thickness / 2);
     const mapping = new THREE.Matrix4().set(
-      0, 0, 1, 0,
       1, 0, 0, 0,
+      0, 0, 1, 0,
       0, 1, 0, 0,
       0, 0, 0, 1,
     );
     geometry.applyMatrix4(mapping);
     return geometry;
   });
+}
+
+function linkHubRadius(part: Extract<RobotPart, { kind: "link" }>): number {
+  const width = part.width ?? PART_DEFAULTS.link.width;
+  return Math.min(width * 0.62, part.length * 0.3);
+}
+
+/** A link beam with circular bearing hubs at both pivot ends (z=0 and z=length). */
+function createLinkLocalGroup(part: Extract<RobotPart, { kind: "link" }>): THREE.Group {
+  const group = new THREE.Group();
+  const material = partMaterial(defaultPartMaterial(part));
+  attachMesh(group, linkGeometry(part), material);
+
+  const thickness = part.thickness ?? PART_DEFAULTS.link.thickness;
+  const width = part.width ?? PART_DEFAULTS.link.width;
+  const bossRadius = linkHubRadius(part);
+  const bossThickness = thickness * 1.42;
+  // Keep the hub visually meaningful but avoid oversized wheels on tiny links.
+  if (part.length < 0.035 || bossRadius > width * 0.7) return group;
+  const hubGeometry = cachedGeometry(
+    `link-hub:${numKey(bossRadius)}:${numKey(bossThickness)}`,
+    () => new THREE.CylinderGeometry(bossRadius, bossRadius, bossThickness, 40),
+  );
+  const capRadius = bossRadius * 0.44;
+  const capGeometry = cachedGeometry(
+    `link-hub-cap:${numKey(capRadius)}`,
+    () => new THREE.CylinderGeometry(capRadius, capRadius, 0.0022, 28),
+  );
+  const pinGeometry = cachedGeometry(
+    `link-hub-pin:${numKey(bossRadius * 0.16)}`,
+    () => new THREE.CylinderGeometry(bossRadius * 0.16, bossRadius * 0.16, 0.0032, 20),
+  );
+  const steel = hardwareMaterial("hubSteel");
+  const bearing = hardwareMaterial("darkBearing");
+  for (const z of [0, part.length]) {
+    attachMesh(group, hubGeometry, material, [0, 0, z]);
+    for (const side of [-1, 1]) {
+      const y = side * (bossThickness / 2 + 0.0008);
+      attachMesh(group, capGeometry, steel, [0, y, z]);
+      attachMesh(group, pinGeometry, bearing, [0, side * (bossThickness / 2 + 0.0019), z]);
+    }
+  }
+  return group;
 }
 
 function createBracketLocalGroup(part: Extract<RobotPart, { kind: "bracket" }>): THREE.Group {
@@ -439,8 +482,7 @@ export function createPartGroup(part: RobotPart): THREE.Group {
     local = new THREE.Group();
     attachMesh(local, discGeometry(part), material);
   } else if (part.kind === "link") {
-    local = new THREE.Group();
-    attachMesh(local, linkGeometry(part), material);
+    local = createLinkLocalGroup(part);
   } else if (part.kind === "bracket") {
     local = createBracketLocalGroup(part);
   } else if (part.kind === "gripper") {

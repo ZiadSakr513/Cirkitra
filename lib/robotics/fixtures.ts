@@ -176,28 +176,41 @@ const PAN_TILT_2DOF: RoboticsProject = {
   ],
 };
 
+const TURRET_DISC_THICKNESS = 0.012;
+
+/**
+ * MeArm/Dobot-class turret: a slewing disc resting on the base deck and a
+ * U-bracket shoulder clevis rotated 90 degrees so its ears lie on +/-Y,
+ * flanking the upper arm across the pitch pivot.
+ */
 function armTurret(towerWidth: number, towerHeight: number): RobotPart[] {
   return [
     {
       kind: "disc",
-      radius: 0.036,
-      thickness: 0.008,
+      radius: 0.038,
+      thickness: TURRET_DISC_THICKNESS,
       teeth: true,
-      holes: "center",
+      holes: "boltCircle",
       material: "aluminum",
-      origin: [0, 0, 0.004],
+      origin: [0, 0, TURRET_DISC_THICKNESS / 2],
     },
     {
       kind: "bracket",
       style: "u",
       width: towerWidth,
       height: towerHeight,
-      depth: 0.04,
-      thickness: 0.005,
+      depth: 0.06,
+      thickness: 0.006,
       material: "aluminum",
-      origin: [0, 0, 0.008 + towerHeight / 2],
+      rotationDeg: [0, 0, 90],
+      origin: [0, 0, TURRET_DISC_THICKNESS + towerHeight / 2],
     },
   ];
+}
+
+/** Shoulder pivot sits inside the clevis, 72% up the bracket ears. */
+function armShoulderHeight(towerHeight: number): number {
+  return TURRET_DISC_THICKNESS + towerHeight * 0.72;
 }
 
 function armBase(): RobotPart[] {
@@ -216,21 +229,23 @@ function armBase(): RobotPart[] {
 
 const ARM_BASE_TOP = baseDeckTop(0.2, 0.16, 0.008, 0.028) + 0.008; // 0.056 m
 
+const ARM_TURRET_3DOF = { width: 0.09, height: 0.06 };
+
 const ARM_3DOF: RoboticsProject = {
   schemaVersion: ROBOTICS_SCHEMA_VERSION,
   name: "3-DOF Robot Arm",
   links: [
     { id: "base", name: "Base", parts: armBase() },
-    { id: "turret", name: "Turret and shoulder tower", parts: armTurret(0.046, 0.072) },
+    { id: "turret", name: "Turret and shoulder tower", parts: armTurret(ARM_TURRET_3DOF.width, ARM_TURRET_3DOF.height) },
     {
       id: "upper_arm",
       name: "Upper arm",
       parts: [
         {
           kind: "link",
-          length: 0.14,
-          width: 0.024,
-          thickness: 0.012,
+          length: 0.145,
+          width: 0.048,
+          thickness: 0.02,
           lighteningHoles: true,
           material: "aluminum",
         },
@@ -242,19 +257,19 @@ const ARM_3DOF: RoboticsProject = {
       parts: [
         {
           kind: "link",
-          length: 0.12,
-          width: 0.022,
-          thickness: 0.01,
+          length: 0.125,
+          width: 0.038,
+          thickness: 0.018,
           lighteningHoles: true,
           material: "aluminum",
         },
         {
           kind: "gripper",
-          fingerLength: 0.065,
-          width: 0.06,
-          opening: 0.035,
+          fingerLength: 0.06,
+          width: 0.056,
+          opening: 0.036,
           material: "plastic",
-          origin: [0, 0, 0.12],
+          origin: [0, 0, 0.125],
         },
       ],
     },
@@ -286,7 +301,7 @@ const ARM_3DOF: RoboticsProject = {
       type: "revolute",
       parentLinkId: "turret",
       childLinkId: "upper_arm",
-      origin: [0, 0, 0.076],
+      origin: [0, 0, armShoulderHeight(ARM_TURRET_3DOF.height)],
       axis: [0, 1, 0],
       limits: { minDeg: -100, maxDeg: 100 },
       homeDeg: 0,
@@ -306,7 +321,7 @@ const ARM_3DOF: RoboticsProject = {
       type: "revolute",
       parentLinkId: "upper_arm",
       childLinkId: "forearm",
-      origin: [0, 0, 0.14],
+      origin: [0, 0, 0.145],
       axis: [0, 1, 0],
       limits: { minDeg: -10, maxDeg: 140 },
       homeDeg: 90,
@@ -323,21 +338,23 @@ const ARM_3DOF: RoboticsProject = {
   ],
 };
 
+const ARM_TURRET_4DOF = { width: 0.088, height: 0.058 };
+
 const ARM_4DOF_GRIPPER: RoboticsProject = {
   schemaVersion: ROBOTICS_SCHEMA_VERSION,
   name: "4-DOF Robot Arm with Gripper",
   links: [
     { id: "base", name: "Base", parts: armBase() },
-    { id: "turret", name: "Turret and shoulder tower", parts: armTurret(0.042, 0.068) },
+    { id: "turret", name: "Turret and shoulder tower", parts: armTurret(ARM_TURRET_4DOF.width, ARM_TURRET_4DOF.height) },
     {
       id: "upper_arm",
       name: "Upper arm",
       parts: [
         {
           kind: "link",
-          length: 0.13,
-          width: 0.022,
-          thickness: 0.011,
+          length: 0.145,
+          width: 0.046,
+          thickness: 0.02,
           lighteningHoles: true,
           material: "aluminum",
         },
@@ -349,9 +366,9 @@ const ARM_4DOF_GRIPPER: RoboticsProject = {
       parts: [
         {
           kind: "link",
-          length: 0.1,
-          width: 0.02,
-          thickness: 0.01,
+          length: 0.115,
+          width: 0.036,
+          thickness: 0.018,
           lighteningHoles: true,
           material: "aluminum",
         },
@@ -362,19 +379,20 @@ const ARM_4DOF_GRIPPER: RoboticsProject = {
       name: "Wrist and gripper",
       parts: [
         {
-          kind: "gripper",
-          fingerLength: 0.065,
-          width: 0.06,
-          opening: 0.035,
-          material: "plastic",
-        },
-        {
           kind: "disc",
-          radius: 0.021,
+          radius: 0.019,
           thickness: 0.006,
           holes: "center",
           material: "aluminum",
-          origin: [0, 0, -0.003],
+          origin: [0, 0, 0.003],
+        },
+        {
+          kind: "gripper",
+          fingerLength: 0.055,
+          width: 0.052,
+          opening: 0.032,
+          material: "plastic",
+          origin: [0, 0, 0.006],
         },
       ],
     },
@@ -406,7 +424,7 @@ const ARM_4DOF_GRIPPER: RoboticsProject = {
       type: "revolute",
       parentLinkId: "turret",
       childLinkId: "upper_arm",
-      origin: [0, 0, 0.072],
+      origin: [0, 0, armShoulderHeight(ARM_TURRET_4DOF.height)],
       axis: [0, 1, 0],
       limits: { minDeg: -100, maxDeg: 100 },
       homeDeg: 0,
@@ -426,7 +444,7 @@ const ARM_4DOF_GRIPPER: RoboticsProject = {
       type: "revolute",
       parentLinkId: "upper_arm",
       childLinkId: "forearm",
-      origin: [0, 0, 0.13],
+      origin: [0, 0, 0.145],
       axis: [0, 1, 0],
       limits: { minDeg: -10, maxDeg: 140 },
       homeDeg: 90,
@@ -442,12 +460,12 @@ const ARM_4DOF_GRIPPER: RoboticsProject = {
     },
     {
       id: "wrist",
-      name: "Wrist",
+      name: "Wrist roll",
       type: "revolute",
       parentLinkId: "forearm",
       childLinkId: "wrist",
-      origin: [0, 0, 0.1],
-      axis: [0, 1, 0],
+      origin: [0, 0, 0.115],
+      axis: [0, 0, 1],
       limits: { minDeg: -90, maxDeg: 90 },
       homeDeg: 0,
       damping: 0.02,

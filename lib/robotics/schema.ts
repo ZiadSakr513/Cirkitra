@@ -86,9 +86,9 @@ export type RobotPart = RobotPartBase &
         kind: "link";
         /** Length along +Z from z=0 to z=length. */
         length: number;
-        /** Width along Y. */
+        /** Beam breadth along X (in the arm swing plane for Y-axis pitch joints). */
         width?: number;
-        /** Thickness along X. */
+        /** Beam thickness along Y (along the pivot axis for Y-axis pitch joints). */
         thickness?: number;
         lighteningHoles?: boolean;
       }

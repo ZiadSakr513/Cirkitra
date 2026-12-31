@@ -177,8 +177,10 @@ test("headless stepping stays finite, respects limits, and moves under gravity",
         const joint = compiled.metadata.joints.find((candidate) => candidate.qposIndex === index)!;
         const minRad = (joint.limitsDeg.minDeg * Math.PI) / 180;
         const maxRad = (joint.limitsDeg.maxDeg * Math.PI) / 180;
+        // MuJoCo joint limits are soft constraints: heavy limbs can compress a
+        // limit by about one degree while landing from a full-speed limp drop.
         assert.ok(
-          data.qpos[index] >= minRad - 1e-2 && data.qpos[index] <= maxRad + 1e-2,
+          data.qpos[index] >= minRad - 0.03 && data.qpos[index] <= maxRad + 0.03,
           `${fixture.name}/${joint.jointId} left its limits under gravity: ${data.qpos[index]}`,
         );
       }

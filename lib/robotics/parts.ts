@@ -57,6 +57,7 @@ export const PART_DEFAULTS: PartDefaults = {
   plate: { cornerRadius: 0.004, holes: "none", material: "aluminum" },
   disc: { thickness: 0.006, teeth: false, holes: "none", material: "aluminum" },
   link: { width: 0.024, thickness: 0.012, lighteningHoles: false, material: "aluminum" },
+  // Link width runs along X (in the swing plane), thickness along Y (pivot axis).
   bracket: { width: 0.08, height: 0.06, depth: 0.05, thickness: 0.004, material: "aluminum" },
   gripper: { fingerLength: 0.065, width: 0.06, opening: 0.035, material: "plastic" },
   fastener: {
@@ -149,7 +150,7 @@ function localPrimitives(part: RobotPart): LocalPrimitive[] {
       return [
         {
           shape: "box",
-          size: [thickness, width, part.length],
+          size: [width, thickness, part.length],
           center: [0, 0, part.length / 2],
         },
       ];
@@ -234,6 +235,28 @@ export function partCollisionShapes(part: RobotPart): CollisionShape[] {
 export interface Aabb {
   min: Vec3;
   max: Vec3;
+}
+
+/** Axis-aligned bounds of a single part in its link frame. */
+export function partAabb(part: RobotPart): Aabb {
+  const min: Vec3 = [Infinity, Infinity, Infinity];
+  const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+  for (const shape of partCollisionShapes(part)) {
+    const rotation = mat3FromQuat(shape.quaternion);
+    const half: Vec3 = shape.type === "box"
+      ? [shape.size[0] / 2, shape.size[1] / 2, shape.size[2] / 2]
+      : [shape.radius, shape.radius, shape.height / 2];
+    for (let axis = 0; axis < 3; axis += 1) {
+      const row = axis * 3;
+      const extent =
+        Math.abs(rotation[row]) * half[0] +
+        Math.abs(rotation[row + 1]) * half[1] +
+        Math.abs(rotation[row + 2]) * half[2];
+      min[axis] = Math.min(min[axis], shape.origin[axis] - extent);
+      max[axis] = Math.max(max[axis], shape.origin[axis] + extent);
+    }
+  }
+  return { min, max };
 }
 
 /** World/link-frame axis-aligned bounding box of all collision shapes in a link. */

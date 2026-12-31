@@ -68,8 +68,8 @@ test("collision primitives match part dimensions, defaults, and transforms", () 
   assert.equal(linkShapes.length, 1);
   if (linkShapes[0].type === "box") {
     assert.deepEqual(linkShapes[0].size, [
-      PART_DEFAULTS.link.thickness,
       PART_DEFAULTS.link.width,
+      PART_DEFAULTS.link.thickness,
       0.14,
     ]);
     assert.deepEqual(linkShapes[0].origin, [0, 0, 0.07]);
@@ -128,8 +128,8 @@ test("link AABB accounts for part rotation and anchor offsets", () => {
   });
   approx(linkBounds.min[2], 0, 1e-12);
   approx(linkBounds.max[2], 0.2, 1e-12);
-  approx(linkBounds.min[0], -0.005, 1e-12);
-  approx(linkBounds.max[1], 0.015, 1e-12);
+  approx(linkBounds.min[0], -0.015, 1e-12);
+  approx(linkBounds.max[1], 0.005, 1e-12);
 });
 
 test("single-box mass and inertia match analytic formulas", () => {

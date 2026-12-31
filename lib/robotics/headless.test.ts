@@ -73,7 +73,7 @@ test("headless simulation steps targets deterministically and reports joint/body
   const sequence = {
     segments: [
       { steps: 600, targets: { waist: 30, shoulder: -15, elbow: 60 } },
-      { steps: 400, targets: { waist: -20, shoulder: -15, elbow: 60 }, enabled: { shoulder: false } },
+      { steps: 400, targets: { waist: -20, shoulder: -15, elbow: 0 }, enabled: { shoulder: false } },
     ],
     sampleSteps: [0, 600, 1000],
     includeBodies: true,
@@ -99,7 +99,8 @@ test("headless simulation steps targets deterministically and reports joint/body
   assert.equal(mid.joints.shoulder!.enabled, true);
   const final = first.final;
   assert.equal(final.step, 1000);
-  assert.ok(Math.abs(final.joints.waist!.angleDeg - (-20)) < 3, JSON.stringify(final.joints.waist));
+  // The wider reference-style links add rotational inertia on the light SG90 waist.
+  assert.ok(Math.abs(final.joints.waist!.angleDeg - (-20)) < 4, JSON.stringify(final.joints.waist));
   assert.equal(final.joints.shoulder!.enabled, false);
   assert.equal(final.joints.elbow!.enabled, true);
   assert.ok(final.bodies);

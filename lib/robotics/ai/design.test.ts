@@ -27,6 +27,15 @@ test("robot prompt covers the mechanical catalog, archetypes, bindings, gripper 
   assert.match(instruction, /Pan-tilt mount/i);
   assert.match(instruction, /3-DOF robot arm/i);
   assert.match(instruction, /4-DOF robot arm with gripper/i);
+  assert.match(instruction, /REAL-WORLD REFERENCE DESIGNS/);
+  assert.match(instruction, /MeArm/);
+  assert.match(instruction, /Dobot Magician/);
+  assert.match(instruction, /EEZYbotARM Mk2/);
+  assert.match(instruction, /REFERENCE 4-DOF DESKTOP ARM LAYOUT/);
+  assert.match(instruction, /"rotationDeg": \[0, 0, 90\]/);
+  assert.match(instruction, /shoulder joint origin INSIDE the clevis/);
+  assert.match(instruction, /all parts within one link must touch/i);
+  assert.match(instruction, /width is the beam breadth along X/i);
   assert.match(instruction, /root link is fixed to the world and must rest on the floor z=0 within 0\.005 m/i);
   assert.match(instruction, /child link frame origin sits at that joint origin/i);
   assert.match(instruction, /Every robot joint must have one actuator and every servo component in the supplied circuit must be bound exactly once/i);
@@ -38,7 +47,7 @@ test("robot prompt covers the mechanical catalog, archetypes, bindings, gripper 
   assert.match(instruction, /fastener: required style \(screw\|standoff\|foot\); optional length, radius/);
   assert.match(instruction, /Never add height, width, depth, size, thickness, opening, holes, or teeth to a fastener/);
   assert.match(instruction, /fastener style "foot" with radius and optional length, origin z=radius/);
-  assert.ok(!/height\/2/.test(instruction), "fastener guidance must not mention the invalid height field");
+  assert.ok(!/height\/2/.test(instruction.split("\n").find((line) => line.startsWith("- fastener:")) ?? ""), "fastener guidance must not mention the invalid height field");
   assert.ok(!/electronics:\s*\[/.test(instruction), "electronics are never part of the robot output contract");
 });
 
