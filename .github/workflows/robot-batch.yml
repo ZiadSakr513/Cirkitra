@@ -1,0 +1,24 @@
+name: Robot Batch CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  robot-batch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - name: Run deterministic robot batch
+        run: npm run robot-batch -- --spec examples/robot-batch.json --out robot-batch-results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: robot-batch-results
+          path: robot-batch-results.json
