@@ -2,7 +2,7 @@
 
 ## Current status
 
-Phases 0–6B are implemented and verified: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, circuit/firmware-coupled robot control with live potentiometers, AI robot generation with deterministic validation + headless MuJoCo probing, and live prompt QA/hardening. Gate 6B review / full MVP demo is next.
+Phases 0–7 are implemented and verified: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, circuit/firmware-coupled robot control with live potentiometers, AI robot generation with deterministic validation + headless MuJoCo probing, live prompt QA/hardening, engineering inspector + exports/URDF import + deterministic headless runner. Gate 7 review is next.
 
 - Working branch: `feat/mujoco-robotics` (created from GitHub `main` at `d17105b`)
 - Baseline date: 2026-12-31
@@ -571,6 +571,83 @@ On core-01 in the browser, after pot 1 changed to 80%: schematic pot badge `80%`
 - The browser QA used the dev Studio lab with a real owner session and temporary local helpers (removed); no production cloud projects were written. Edge-08 provider failure was exercised through the real route implementation with a forced 503 on robot-design calls (the dev route runs in an isolated worker, so a browser-side fetch patch could not intercept it).
 - Next.js security upgrade recommendation remains pending user decision.
 
+## Phase 7 — Engineering editing, export, import, and headless runner
+
+### Files
+
+- `lib/robotics/inspector.ts` + `inspector.test.ts` — pure validated model edits for material, mass, friction, joint limits/home/damping, servo model/torque/speed; resets overrides at derived/rated values; never mutates input; validates via `safeParseRoboticsProject`.
+- `app/robot-inspector.tsx` — compact Robot Inspector inside the Physics panel: link cards (material select, mass, friction), joint cards (limits, home, damping, servo model, torque, speed), inline error/status feedback, export buttons, and URDF zip import. Notices are lifted into `RobotViewport` so import success feedback survives physics recompilation.
+- `app/robot-viewport.tsx` — replaces the old two-field model settings block with `<RobotInspector>` while keeping one Undo commit and automatic worker recompile/reset per change.
+- `lib/robotics/mesh.ts` — deterministic binary STL generator from part collision shapes (boxes/cylinders) in link-local coordinates.
+- `lib/robotics/urdf.ts` — URDF export with per-part STL meshes, collision primitives, full inertia, materials, joint limits/dynamics, Cirkitra metadata comment (home angles + actuator bindings), ROS 2 package generator (`package.xml`, `CMakeLists.txt`, URDF + `<ros2_control>`, meshes, controller YAML, launch, RViz config), deterministic stored ZIP; base64 helpers.
+- `lib/robotics/xml.ts` — small strict XML parser used by URDF import (rejects DTD/ENTITY, mismatched tags, duplicate attributes, invalid character references).
+- `lib/robotics/zip.ts` + `zip.test.ts` — deterministic stored-ZIP writer and strict ZIP reader (store + deflate via `DecompressionStream`), CRC-32, path traversal/absolute path rejection, encryption/ZIP64/method rejection, entry/size/total limits.
+- `lib/robotics/urdf-import.ts` — size-limited async URDF archive import: one `.urdf` + referenced meshes; extracts links, revolute joints, limits, mass/CoM/diagonal inertia, damping/friction, box/cylinder geometry and materials; restores Cirkitra home/binding metadata; auto-grounds root with warning; validates + compiles before returning; clear errors for unsupported constructs.
+- `lib/robotics/math.ts` — added `rpyRadFromQuat` for URDF origins.
+- `lib/robotics/headless.ts` + `headless.test.ts` — deterministic browser-free MuJoCo session runner with sequence validation, target/enabled/servoPower segments, sample steps, optional body poses, fixed 6-decimal rounding.
+- `scripts/robot-simulate.ts` + `package.json` script `robot:simulate` — CLI for projects, generated envelopes, or standalone robot JSON with `--sequence`, `--steps`, `--targets`, `--samples`, `--bodies`, `--out`; deterministic JSON output and clear exit codes.
+- `app/globals.css` — compact scrollable inspector cards, grid layout, status/error text, visually hidden file input; single-column inspector fields at narrow canvas widths.
+- `tests/studio-components.test.mjs` — Phase 7 source regression checks; new test files registered in `npm test`.
+
+### Robot Inspector behavior
+
+- **Links:** material select applies the chosen material to every part in that link (shows `Mixed` when parts differ); mass and friction inputs show effective values; leaving an input blank or entering the derived value clears the override. Every edit validates, commits exactly once through Studio's `commitProject` (one Undo step), and recompiles/resets the physics worker.
+- **Joints:** min/max/home limits validate ordering, span ≤ 360°, ±360° bounds, and home containment; invalid changes show an inline `role="alert"` message and revert the input without committing. Damping edits accept optional overrides (blank resets to default 0.02). Servo model switches clear torque/speed overrides to the new model's rated values; torque/speed inputs set overrides or reset when blank/rated.
+- **Feedback:** success/error messages stay in the Physics panel; invalid inputs never mutate the project.
+
+### Exports
+
+- **MJCF XML:** deterministic `compileRobotToMjcf` output downloaded as `<slug>.xml`. Verified to open/step in official `@mujoco/mujoco` Wasm (same engine as the app) including edited mass/torque/limits/damping.
+- **URDF bundle zip:** `<slug>.urdf` + `meshes/<link>_part<index>.stl` (one binary STL per mechanical part, 16 meshes for the 3-DOF fixture). Visuals use the STL meshes with named global materials; collisions use box/cylinder primitives; inertial origin/mass/full inertia and joint origin/axis/limits (radians, effort N·m, velocity rad/s) and dynamics damping/friction are emitted. A valid XML comment carries base64 `cirkitra-robot-metadata` (`homeDeg`, actuator bindings) for lossless round-trip of Cirkitra-specific fields that standard URDF lacks.
+- **ROS 2 description package zip:** `<package>_description/` containing `package.xml` (format 3, ament_cmake, runtime deps), `CMakeLists.txt` installing `config launch meshes rviz urdf`, `README.md`, `urdf/<slug>.urdf` with `<ros2_control>` (`mock_components/GenericSystem`, position command + position/velocity state interfaces per revolute joint), `meshes/*.stl`, `config/ros2_controllers.yaml` (`joint_state_broadcaster` + `joint_trajectory_controller` with joint list), `launch/display.launch.py` (`robot_state_publisher`, `joint_state_publisher_gui`, `rviz2`), and `rviz/view_robot.rviz`. ZIP bytes are deterministic (fixed timestamps/attributes/stored method).
+
+### URDF import behavior and limits
+
+- Limits: archive ≤ 8 MiB, ≤ 256 entries, each ≤ 8 MiB, total ≤ 32 MiB, XML ≤ 2M chars; exactly one `.urdf` entry required; mesh references (`package://` or archive-relative) must exist in the archive.
+- Supported: URDF `<link>` with box/cylinder visual or collision geometry, inertial mass/CoM/diagonal inertia (off-diagonal terms produce a warning and are preserved as diagonal only), top-level/inline material colors or names mapping to Cirkitra materials, `<joint type="revolute">` with limit/origin/axis/dynamics, our metadata comment restoration, and vertical auto-grounding of the root link with warning.
+- Explicit unsupported errors: `<sphere>`, mesh-only geometry, fixed/continuous/prismatic/planar/floating joints, mimic joints, rotated joint origins (`rpy ≠ 0`), rotated inertial frames, missing limits, non-zero/absolute mesh paths, missing referenced meshes, malformed XML/DTD, encrypted/ZIP64/traversal/multi-disk archives, duplicate/unknown links, and Cirkitra schema violations (link/joint/part limits, disconnected trees, grounding failures after auto-ground).
+- Imported robots are validated with `safeParseRoboticsProject` and compiled with `compileRobotToMjcf` before returning; imported primitive geometry becomes `plate` (box) and `disc` (cylinder) parts with mapped materials/origins/rotations.
+
+### Headless runner
+
+```bash
+node --experimental-transform-types scripts/robot-simulate.ts work/robotics-verification/phase7-engineering/demo-project.json \
+  --sequence work/robotics-verification/phase7-engineering/sequence.json \
+  --out work/robotics-verification/phase7-engineering/headless-a.json
+# or
+npm run robot:simulate -- <project-or-robot.json> --steps 600 --targets '{"waist":30,"elbow":70}' --samples 0,300,600 --bodies
+```
+
+Sequence JSON accepts `{ steps, targets?, enabled?, servoPower?, sampleSteps?, includeBodies? }`, an array of segments, or `{ initialTargets?, initialEnabled?, servoPower?, segments: [{ steps, targets?, enabled?, servoPower? }] }`. Unknown/invalid joint ids, non-finite targets, empty segments, >1,000,000 total steps, and conflicting top-level/segment fields are rejected. Output includes schema version, robot summary, timestep, sample/final joint angle/target/torque/enabled states, contacts, optional body positions/quaternions, and a finite/contacts summary, rounded to 6 decimals with sorted keys. Two CLI runs on the same inputs produced identical SHA-256 (`4F4DEAB2…`).
+
+### Opening exports in MuJoCo, Gazebo, and ROS 2
+
+- **MuJoCo:** save the downloaded `<slug>.xml` and open it with `python -m mujoco.viewer --mjcf <slug>.xml` (or load via `mujoco.MjModel.from_xml_path`). The model includes the ground plane, home keyframe, joint limits/damping, and torque motors (`ctrl` in N·m ± rated torque). Note that browser Cirkitra maps servo angles to joint targets with a PD controller, while exported MJCF exposes raw torque motors; use `ctrl` values accordingly.
+- **Gazebo:** unzip the URDF bundle (`<slug>.urdf` + `meshes/`) or the ROS 2 description package. URDF uses meters, Z-up, STL meshes, box/cylinder collisions, inertials, limits, and damping; from a sourced ROS 2/Gazebo environment run `gz sdf -p $(pwd)/<slug>.urdf` (or spawn via `ros_gz_sim`) to inspect/convert the model. For the package URDF, `package://<pkg>/meshes/...` resolves after installing the package.
+- **ROS 2:** unzip the `_description` package into a workspace `src/`, run `colcon build --packages-select <pkg>`, `source install/setup.bash`, then `ros2 launch <pkg> display.launch.py` to view the robot in RViz with joint state GUI. The URDF `<ros2_control>` block uses mock hardware with position command and position/velocity state interfaces; `config/ros2_controllers.yaml` defines `joint_state_broadcaster` and `joint_trajectory_controller` for use with `ros2_control`/`controller_manager` (mock hardware, not a physical servo driver).
+
+### Phase 7 verification (2026-12-31)
+
+| Check | Result |
+|---|---|
+| `npx tsc --noEmit` | Pass |
+| `npm run lint` | Pass |
+| `npm run build` | Pass (after Next.js upgrade-reminder retry) |
+| `npm test` | Pass — **840 tests, 0 failures** |
+| Exported MJCF in official MuJoCo | Pass — compiled XML parsed/stepped via `@mujoco/mujoco` Wasm; browser-downloaded edited XML also parsed/stepped, edited servo/torque/limits/damping present |
+| Independent archive/XML checks | Pass — Python `zipfile.testzip()` CRC OK for URDF/ROS bundles; `package.xml`/URDF parsed with ElementTree; launch file passed `py_compile` |
+| URDF import round-trip | Pass — ROS package and standalone bundle imported; schema/compile pass; headless MuJoCo stepping passes; bindings active against demo circuit; external primitive URDF auto-grounded; unsupported constructs produce clear errors |
+| Headless CLI | Pass — byte-identical SHA-256 across two runs; targets/disabled joints/servo power/passive joints/body poses validated |
+| Browser QA (Chromium 826×622, `/lab/studio` dev lab) | Pass — inspector edits (material, mass, friction, limits, home, damping, servo model, torque, speed) persisted and recompiled; one Ctrl+Z Undo restored mass; invalid elbow max limit showed inline alert and reverted; mass 1.25 kg confirmed in localStorage; exported MJCF/URDF/ROS 2 downloads captured and independently validated; imported 4-DOF ROS package (5 links/4 joints, restored bindings) and 3-DOF standalone bundle recompiled to ready; imported 3-DOF ran with all bindings Active; bad zip showed clear inline error and kept model; panel had no horizontal overflow (`clientW = scrollW = 127`) |
+| Evidence | `work/robotics-verification/phase7-engineering/` — exported artifacts, browser downloads, headless output/hash, screenshots (gitignored) |
+
+### Phase 7 notes
+
+- URDF/Gazebo import/export is intentionally primitive-focused; arbitrary mesh-only URDF robots are rejected with a clear message instead of approximated into misleading geometry.
+- Full inertia off-diagonals are exported in URDF; Cirkitra's schema supports diagonal inertia only, so URDF import preserves diagonal terms and warns when off-diagonals were present.
+- The dev-lab browser session shows expected `/api/ai/usage` and cloud-save 401 noise only (no right-side Supabase auth in the local harness); no robotics or inspector errors occurred.
+- Next.js `16.4.0` security upgrade recommendation remains pending user decision.
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
@@ -580,4 +657,5 @@ On core-01 in the browser, after pot 1 changed to 80%: schematic pot badge `80%`
 - **Phase 4 — 2026-12-31:** live MuJoCo physics worker, pure servo controller, flat world-pose rendering, physics/joint controls, mass/torque editing with recompile+reset, lifecycle cleanup, production CSP WebAssembly support, and headless/browser/production-performance verification complete; 762 tests pass. Ready for Gate 4 review.
 - **Phase 5 — 2026-12-31:** binding resolver, demo 3-servo/3-pot project, shared circuit+physics lifecycle and playback speed, per-joint torque gating, silent live pot updates, schematic pot dial + 3D Inputs overlay fast paths, single-Undo/cancel behavior, layout and regression verification complete; 775 tests pass. Ready for Gate 5 review.
 - **Phase 6 — 2026-12-31:** AI robot decision rules, mechanical-only prompt + per-kind schema, deterministic validator + headless MuJoCo probe, 3-attempt repair loop, route integration with usage/retry/isolation, live 3-prompt candidate verification, Studio browser smoke, responsive/bindings fixes, and regression tests complete; 817 tests pass. Gate 6 approved.
-- **Phase 6B — 2026-12-31:** live prompt QA across 3 core prompts and 6 edge cases; fixed negative part constraints, redundant edit wire-removal handling, and generic-servo schematic horn sync; full browser/headless/screenshot evidence recorded; 820 tests pass. Ready for Gate 6B review / full MVP demo.
+- **Phase 6B — 2026-12-31:** live prompt QA across 3 core prompts and 6 edge cases; fixed negative part constraints, redundant edit wire-removal handling, and generic-servo schematic horn sync; full browser/headless/screenshot evidence recorded; 820 tests pass. Gate 6B approved.
+- **Phase 7 — 2026-12-31:** robot inspector (material/mass/friction, limits/home/damping, servo model/torque/speed with one-Undo commits), MJCF/URDF+mesh/ROS 2 package exports with valid structure, size-limited URDF zip import with clear unsupported-construct errors, deterministic headless MuJoCo CLI, and documentation/browser/independent verification complete; 840 tests pass. Ready for Gate 7 review.
