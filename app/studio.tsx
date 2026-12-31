@@ -158,6 +158,7 @@ type MarqueeState = {
 };
 
 const DEFAULT_PANEL_SIZES: PanelSizes = { left: 232, right: 356, bottom: 230, assistantPrompt: 320 };
+const COLLAPSED_PANEL_WIDTH = 28;
 const PANEL_LIMITS = {
   left: { min: 176, max: 380 },
   right: { min: 280, max: 560 },
@@ -468,6 +469,8 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const [bottomTab, setBottomTab] = useState<BottomTab>("code");
   const [bottomOpen, setBottomOpen] = useState(true);
   const [panelSizes, setPanelSizes] = useState<PanelSizes>(DEFAULT_PANEL_SIZES);
+  const [leftPanelCollapsed, setLeftPanelCollapsed] = useState(false);
+  const [rightPanelCollapsed, setRightPanelCollapsed] = useState(false);
   const [layoutHydrated, setLayoutHydrated] = useState(false);
   const [panelResize, setPanelResize] = useState<PanelResizeState | null>(null);
   const [zoom, setZoom] = useState(0.9);
@@ -821,11 +824,18 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     if (typeof window === 'undefined') return;
     
     let restored: Partial<PanelSizes> = DEFAULT_PANEL_SIZES;
+    let restoredLeftCollapsed = false;
+    let restoredRightCollapsed = false;
     try {
       const saved = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved) as unknown;
-        if (parsed && typeof parsed === "object") restored = parsed as Partial<PanelSizes>;
+        if (parsed && typeof parsed === "object") {
+          const layout = parsed as Partial<PanelSizes> & { leftCollapsed?: unknown; rightCollapsed?: unknown };
+          restored = layout;
+          restoredLeftCollapsed = layout.leftCollapsed === true;
+          restoredRightCollapsed = layout.rightCollapsed === true;
+        }
       }
     } catch {
       // Invalid layout preferences fall back to a balanced default layout.
@@ -833,6 +843,8 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     const next = constrainPanelSizes(restored, window.innerWidth, window.innerHeight);
     queueMicrotask(() => {
       setPanelSizes(next);
+      setLeftPanelCollapsed(restoredLeftCollapsed);
+      setRightPanelCollapsed(restoredRightCollapsed);
       setLayoutHydrated(true);
     });
   }, []);
@@ -840,11 +852,15 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   useEffect(() => {
     if (!layoutHydrated) return;
     try {
-      window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(panelSizes));
+      window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify({
+        ...panelSizes,
+        leftCollapsed: leftPanelCollapsed,
+        rightCollapsed: rightPanelCollapsed,
+      }));
     } catch {
       // The layout remains usable when storage is unavailable.
     }
-  }, [layoutHydrated, panelSizes]);
+  }, [layoutHydrated, panelSizes, leftPanelCollapsed, rightPanelCollapsed]);
 
   useEffect(() => {
     const keepLayoutInViewport = () => {
@@ -1991,6 +2007,8 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       style={{
         "--left-panel-width": `${panelSizes.left}px`,
         "--right-panel-width": `${panelSizes.right}px`,
+        "--workspace-left-width": leftPanelCollapsed ? `${COLLAPSED_PANEL_WIDTH}px` : "var(--left-panel-width)",
+        "--workspace-right-width": rightPanelCollapsed ? `${COLLAPSED_PANEL_WIDTH}px` : "var(--right-panel-width)",
         "--bottom-drawer-height": `${panelSizes.bottom}px`,
         "--assistant-prompt-height": `${panelSizes.assistantPrompt}px`,
       } as React.CSSProperties}
@@ -2033,11 +2051,32 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       </header>
 
       <section className="workspace">
-        <aside className={`parts-panel ${mobilePanel === "library" ? "mobile-open" : ""}`} id="components-panel">
+        <aside className={`parts-panel ${leftPanelCollapsed ? "is-collapsed" : ""} ${mobilePanel === "library" ? "mobile-open" : ""}`} id="components-panel">
+          <button
+            type="button"
+            className="panel-rail-toggle"
+            onClick={() => setLeftPanelCollapsed(false)}
+            aria-label="Expand Components panel"
+            aria-controls="components-panel"
+            aria-expanded={false}
+            title="Expand Components panel"
+          >
+            <span className="panel-rail-chevron" aria-hidden="true">›</span>
+            <span className="panel-rail-label">Components</span>
+          </button>
           <div className="panel-heading">
             <div><span className="eyebrow">Library</span><h2>Components</h2></div>
             <div className="panel-heading-actions">
               <span className="count-badge">{SUPPORTED_COMPONENT_TYPES.length}</span>
+              <button
+                type="button"
+                className="panel-collapse-button"
+                onClick={() => setLeftPanelCollapsed(true)}
+                aria-label="Minimize Components panel"
+                aria-controls="components-panel"
+                aria-expanded={true}
+                title="Minimize Components panel"
+              >«</button>
               <button className="mobile-panel-close" onClick={() => setMobilePanel(null)} aria-label="Close component library">×</button>
             </div>
           </div>
@@ -2358,7 +2397,19 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
           )}
         </section>
 
-        <aside className={`ai-panel ${mobilePanel === "assistant" ? "mobile-open" : ""}`} id="ai-panel">
+        <aside className={`ai-panel ${rightPanelCollapsed ? "is-collapsed" : ""} ${mobilePanel === "assistant" ? "mobile-open" : ""}`} id="ai-panel">
+          <button
+            type="button"
+            className="panel-rail-toggle"
+            onClick={() => setRightPanelCollapsed(false)}
+            aria-label="Expand AI and Inspector panel"
+            aria-controls="ai-panel"
+            aria-expanded={false}
+            title="Expand AI and Inspector panel"
+          >
+            <span className="panel-rail-chevron" aria-hidden="true">‹</span>
+            <span className="panel-rail-label">{sideTab === "assistant" ? "AI assistant" : "Inspector"}</span>
+          </button>
           <button
             type="button"
             role="separator"
@@ -2378,6 +2429,15 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
           <div className="side-tabs" role="tablist">
             <button className={sideTab === "assistant" ? "active" : ""} onClick={() => setSideTab("assistant")}>AI assistant <span className="spark">✦</span></button>
             <button className={sideTab === "inspector" ? "active" : ""} onClick={() => setSideTab("inspector")}>Inspector</button>
+            <button
+              type="button"
+              className="panel-collapse-button"
+              onClick={() => setRightPanelCollapsed(true)}
+              aria-label="Minimize AI and Inspector panel"
+              aria-controls="ai-panel"
+              aria-expanded={true}
+              title="Minimize AI and Inspector panel"
+            >»</button>
             <button className="mobile-panel-close" onClick={() => setMobilePanel(null)} aria-label="Close AI assistant">×</button>
           </div>
 

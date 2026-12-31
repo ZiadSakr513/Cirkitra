@@ -916,3 +916,37 @@ test("Phase 8 couples servo electrical loads, supply droop, warnings, charts, an
     assert.ok(parsedPackage.scripts.test.includes(`lib/robotics/${name}.test.ts`), `${name} tests registered`);
   }
 });
+
+test("left and right side panels can be minimized to rails and restored", async () => {
+  const [source, styles] = await Promise.all([
+    readFile(studioUrl, "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+  ]);
+
+  assert.match(source, /const COLLAPSED_PANEL_WIDTH = 28/);
+  assert.match(source, /const \[leftPanelCollapsed, setLeftPanelCollapsed\] = useState\(false\)/);
+  assert.match(source, /const \[rightPanelCollapsed, setRightPanelCollapsed\] = useState\(false\)/);
+  assert.match(source, /"--workspace-left-width": leftPanelCollapsed \? `\$\{COLLAPSED_PANEL_WIDTH\}px` : "var\(--left-panel-width\)"/);
+  assert.match(source, /"--workspace-right-width": rightPanelCollapsed \? `\$\{COLLAPSED_PANEL_WIDTH\}px` : "var\(--right-panel-width\)"/);
+  assert.match(source, /restoredLeftCollapsed = layout\.leftCollapsed === true/);
+  assert.match(source, /restoredRightCollapsed = layout\.rightCollapsed === true/);
+  assert.match(source, /leftCollapsed: leftPanelCollapsed,\s*rightCollapsed: rightPanelCollapsed/);
+  assert.match(source, /className=\{`parts-panel \$\{leftPanelCollapsed \? "is-collapsed" : ""\}/);
+  assert.match(source, /className=\{`ai-panel \$\{rightPanelCollapsed \? "is-collapsed" : ""\}/);
+  assert.match(source, /onClick=\{\(\) => setLeftPanelCollapsed\(true\)\}/);
+  assert.match(source, /onClick=\{\(\) => setLeftPanelCollapsed\(false\)\}/);
+  assert.match(source, /onClick=\{\(\) => setRightPanelCollapsed\(true\)\}/);
+  assert.match(source, /onClick=\{\(\) => setRightPanelCollapsed\(false\)\}/);
+  assert.match(source, /aria-label="Minimize Components panel"/);
+  assert.match(source, /aria-label="Expand Components panel"/);
+  assert.match(source, /aria-label="Minimize AI and Inspector panel"/);
+  assert.match(source, /aria-label="Expand AI and Inspector panel"/);
+  assert.match(source, /<span className="panel-rail-label">Components<\/span>/);
+  assert.match(source, /<span className="panel-rail-label">\{sideTab === "assistant" \? "AI assistant" : "Inspector"\}<\/span>/);
+
+  assert.match(styles, /grid-template-columns: var\(--workspace-left-width, var\(--left-panel-width\)\) minmax\(420px, 1fr\) var\(--workspace-right-width, var\(--right-panel-width\)\)/);
+  assert.match(styles, /@media \(min-width: 721px\) \{[\s\S]*?\.parts-panel\.is-collapsed > :not\(\.panel-rail-toggle\),\s*\.ai-panel\.is-collapsed > :not\(\.panel-rail-toggle\) \{ display: none !important; \}/);
+  assert.match(styles, /\.panel-rail-label \{ writing-mode: vertical-rl/);
+  assert.match(styles, /\.side-tabs \{ display: grid; grid-template-columns: 1fr 1fr 34px;/);
+  assert.match(styles, /@media \(max-width: 720px\) \{[\s\S]*?\.panel-collapse-button \{ display: none; \}/);
+});
