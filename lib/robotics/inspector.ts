@@ -294,3 +294,52 @@ export function commitServoMaxSpeed(
   candidate.joints.find((item) => item.id === jointId)!.actuator!.maxSpeedDegPerSec = maxSpeedDegPerSec;
   return finalize(robot, candidate, true);
 }
+
+const SENSOR_COMPONENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+
+/** Bind a physical joint angle to a circuit angle sensor component. */
+export function commitAddSensor(
+  robot: RoboticsProject,
+  jointId: string,
+  componentId: string,
+): InspectorChangeResult {
+  if (!robot.joints.some((joint) => joint.id === jointId)) {
+    return fail(`Unknown joint "${jointId}".`);
+  }
+  if (
+    componentId.length === 0
+    || componentId.length > ROBOTICS_LIMITS.maxComponentIdLength
+    || !SENSOR_COMPONENT_ID_PATTERN.test(componentId)
+  ) {
+    return fail("Sensor component id must use letters, digits, _ or -.");
+  }
+  const existing = robot.sensors?.find((sensor) => sensor.jointId === jointId);
+  if (existing) {
+    return existing.componentId === componentId
+      ? unchanged(robot)
+      : fail(`Joint "${jointId}" already uses sensor "${existing.componentId}". Remove it first.`);
+  }
+  const componentOwner = robot.sensors?.find((sensor) => sensor.componentId === componentId);
+  if (componentOwner) {
+    return fail(`Sensor "${componentId}" is already bound to joint "${componentOwner.jointId}".`);
+  }
+  if ((robot.sensors?.length ?? 0) >= ROBOTICS_LIMITS.maxJoints) {
+    return fail(`A robot may contain at most ${ROBOTICS_LIMITS.maxJoints} sensor bindings.`);
+  }
+  const candidate = structuredClone(robot);
+  candidate.sensors = [...(candidate.sensors ?? []), { componentId, jointId }];
+  return finalize(robot, candidate, true);
+}
+
+/** Remove the feedback sensor bound to a joint. */
+export function commitRemoveSensor(
+  robot: RoboticsProject,
+  jointId: string,
+): InspectorChangeResult {
+  const sensors = robot.sensors ?? [];
+  if (!sensors.some((sensor) => sensor.jointId === jointId)) return unchanged(robot);
+  const candidate = structuredClone(robot);
+  candidate.sensors = sensors.filter((sensor) => sensor.jointId !== jointId);
+  if (candidate.sensors.length === 0) delete candidate.sensors;
+  return finalize(robot, candidate, true);
+}

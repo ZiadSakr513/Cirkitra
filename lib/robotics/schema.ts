@@ -165,11 +165,21 @@ export interface RobotJoint {
   actuator?: RobotJointActuator;
 }
 
+/** Maps a physical joint angle to a circuit angle sensor (e.g. AS5600). */
+export interface RobotSensorBinding {
+  /** Circuit component id of the angle sensor. */
+  componentId: string;
+  /** Robot joint whose physical angle drives the sensor. */
+  jointId: string;
+}
+
 export interface RoboticsProject {
   schemaVersion: typeof ROBOTICS_SCHEMA_VERSION;
   name: string;
   links: RobotLink[];
   joints: RobotJoint[];
+  /** Optional closed-loop feedback sensors bound to robot joints. */
+  sensors?: RobotSensorBinding[];
 }
 
 export type RoboticsValidationIssueCode =
@@ -776,7 +786,7 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
     return { success: false, issues };
   }
 
-  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints"], "$", issues);
+  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors"], "$", issues);
 
   if (value.schemaVersion !== ROBOTICS_SCHEMA_VERSION) {
     addIssue(
@@ -889,6 +899,83 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
         jointsByIndex.push({ joint: rawJoint as unknown as RobotJoint, index });
       }
     });
+  }
+
+  if (value.sensors !== undefined) {
+    if (!Array.isArray(value.sensors)) {
+      addIssue(issues, "invalid_type", "$.sensors", "Expected an array of sensor bindings.", value.sensors);
+    } else if (value.sensors.length > ROBOTICS_LIMITS.maxJoints) {
+      addIssue(
+        issues,
+        "invalid_value",
+        "$.sensors",
+        `A robot may contain at most ${ROBOTICS_LIMITS.maxJoints} sensor bindings.`,
+        value.sensors.length,
+      );
+    } else {
+      const knownJointIds = new Set(
+        jointsByIndex
+          .map(({ joint }) => joint.id)
+          .filter((id): id is string => typeof id === "string"),
+      );
+      const seenSensorComponents = new Map<string, number>();
+      const seenSensorJoints = new Map<string, number>();
+      value.sensors.forEach((rawSensor, index) => {
+        const path = `$.sensors[${index}]`;
+        if (!isRecord(rawSensor)) {
+          addIssue(issues, "invalid_type", path, "Expected a sensor binding object.", rawSensor);
+          return;
+        }
+        checkAllowedKeys(rawSensor, ["componentId", "jointId"], path, issues);
+        const componentId = readRequiredString(rawSensor, "componentId", path, issues, {
+          maxLength: ROBOTICS_LIMITS.maxComponentIdLength,
+          pattern: COMPONENT_ID_PATTERN,
+          patternLabel: "componentId must use letters, digits, _ or -.",
+        });
+        const jointId = readRequiredString(rawSensor, "jointId", path, issues, {
+          maxLength: ROBOTICS_LIMITS.maxIdLength,
+          pattern: SLUG_PATTERN,
+          patternLabel: "jointId must be a lowercase slug.",
+        });
+        if (componentId) {
+          const previous = seenSensorComponents.get(componentId);
+          if (previous !== undefined) {
+            addIssue(
+              issues,
+              "invalid_value",
+              `${path}.componentId`,
+              `Sensor component "${componentId}" is already bound at $.sensors[${previous}].`,
+              componentId,
+            );
+          } else {
+            seenSensorComponents.set(componentId, index);
+          }
+        }
+        if (jointId) {
+          if (!knownJointIds.has(jointId)) {
+            addIssue(
+              issues,
+              "invalid_value",
+              `${path}.jointId`,
+              `Unknown joint "${jointId}".`,
+              jointId,
+            );
+          }
+          const previous = seenSensorJoints.get(jointId);
+          if (previous !== undefined) {
+            addIssue(
+              issues,
+              "invalid_value",
+              `${path}.jointId`,
+              `Joint "${jointId}" already has a sensor binding at $.sensors[${previous}].`,
+              jointId,
+            );
+          } else {
+            seenSensorJoints.set(jointId, index);
+          }
+        }
+      });
+    }
   }
 
   // Structural tree validation is only meaningful when the link/joint
