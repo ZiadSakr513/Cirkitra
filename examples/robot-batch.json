@@ -41,44 +41,6 @@
         "robot_right:shoulder": { "targetDeg": 60, "enabled": true },
         "robot_right:elbow": { "targetDeg": 72, "enabled": true }
       }
-    },
-    {
-      "id": "policy_arm",
-      "fixture": "ARM_3DOF",
-      "steps": 1200,
-      "policy": {
-        "format": "cirkitra-policy-v1",
-        "name": "arm-pose-bias",
-        "observation": { "joints": ["waist", "shoulder", "elbow"], "includeVelocity": false },
-        "layers": [
-          {
-            "weights": [
-              [0.1, 0.0, 0.0],
-              [0.0, 0.1, 0.0],
-              [0.0, 0.0, 0.1],
-              [0.05, -0.05, 0.05]
-            ],
-            "bias": [0, 0, 0, 0],
-            "activation": "tanh"
-          },
-          {
-            "weights": [
-              [0, 0, 0, 0],
-              [0, 0, 0, 0],
-              [0, 0, 0, 0]
-            ],
-            "bias": [0.6, -0.4, 0.5],
-            "activation": "linear"
-          }
-        ],
-        "output": {
-          "joints": ["waist", "shoulder", "elbow"],
-          "scale": [30, 25, 20],
-          "offset": [0, 0, 0],
-          "clamp": [-1, 1]
-        }
-      },
-      "policyRollout": { "controlEverySteps": 20, "recordEverySteps": 60 }
     }
   ]
 }

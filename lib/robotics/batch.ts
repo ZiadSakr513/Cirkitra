@@ -1,5 +1,4 @@
 import { ARM_3DOF, CARTESIAN_3DOF, GRIPPER_GRASP_TEST, QUADRUPED_8DOF, TWO_ARM_WORKCELL_SCENE } from "./fixtures.ts";
-import { safeParsePolicy, runPolicyRollout, type RobotPolicy, type PolicyTrajectorySample } from "./policy.ts";
 import { safeParseRoboticsScene, type RoboticsScene } from "./scene.ts";
 import { RobotScenePhysicsSession, type SceneGripperDriveInput, type SceneJointDriveInput } from "./scene-simulation.ts";
 import { safeParseRoboticsProject, type RoboticsProject } from "./schema.ts";
@@ -23,9 +22,6 @@ export interface RobotBatchJob {
   /** Joint drives keyed jointId (robot) or robotId:jointId (scene). */
   drives?: Record<string, SceneJointDriveInput>;
   gripperDrives?: Record<string, SceneGripperDriveInput>;
-  /** Optional declarative MLP policy (robot jobs only); replaces drives with policy targets. */
-  policy?: RobotPolicy;
-  policyRollout?: { controlEverySteps?: number; recordEverySteps?: number };
 }
 
 export interface RobotBatchSpec {
@@ -39,14 +35,12 @@ export interface BatchValidationIssue { path: string; message: string }
 export interface RobotBatchJobResult {
   id: string;
   ok: boolean;
-  mode: "simulate" | "policy";
   steps: number;
   simTimeSec?: number;
   contacts?: number;
   stable?: boolean;
   digest?: string;
   final?: Record<string, unknown>;
-  trajectory?: PolicyTrajectorySample[];
   error?: string;
 }
 
@@ -99,16 +93,6 @@ export function validateBatchSpec(value: unknown): BatchValidationIssue[] {
     if (typeof raw.steps !== "number" || !Number.isInteger(raw.steps) || raw.steps < BATCH_LIMITS.minSteps || raw.steps > BATCH_LIMITS.maxSteps) {
       issues.push({ path: `${path}.steps`, message: `steps must be an integer between ${BATCH_LIMITS.minSteps} and ${BATCH_LIMITS.maxSteps}.` });
     }
-    if (raw.policy !== undefined) {
-      const fixtureSource = typeof raw.fixture === "string" ? BATCH_FIXTURES[raw.fixture] : undefined;
-      const policyOnScene = raw.scene !== undefined
-        || (fixtureSource !== undefined && isScene(fixtureSource))
-        || (raw.robot === undefined && raw.fixture === undefined);
-      if (policyOnScene) issues.push({ path: `${path}.policy`, message: "Policy jobs require a robot or robot fixture (scenes are not supported for policy playback yet)." });
-      for (const issue of safeParsePolicy(raw.policy).success ? [] : (safeParsePolicy(raw.policy) as { issues: { path: string; message: string }[] }).issues) {
-        issues.push({ path: `${path}.policy${issue.path.slice(1)}`, message: issue.message });
-      }
-    }
   });
   return issues;
 }
@@ -157,27 +141,6 @@ export function runRobotBatch(runtime: MujocoRuntime, spec: RobotBatchSpec): Rob
   for (const job of spec.jobs) {
     try {
       const source = resolveJobSource(job);
-      if (job.policy) {
-        if (isScene(source)) throw new Error("Policy playback for scenes is not supported yet.");
-        const rollout = runPolicyRollout(runtime, source, job.policy, {
-          steps: job.steps,
-          controlEverySteps: job.policyRollout?.controlEverySteps,
-          recordEverySteps: job.policyRollout?.recordEverySteps,
-        });
-        results.push({
-          id: job.id,
-          ok: rollout.stable,
-          mode: "policy",
-          steps: rollout.steps,
-          simTimeSec: rollout.simTimeSec,
-          stable: rollout.stable,
-          digest: rollout.digest,
-          final: rollout.final as unknown as Record<string, unknown>,
-          trajectory: rollout.trajectory,
-          ...(rollout.stable ? {} : { error: rollout.issues.join(" ") || "Policy rollout became unstable." }),
-        });
-        continue;
-      }
       if (isScene(source)) {
         const session = new RobotScenePhysicsSession(runtime, source);
         try {
@@ -188,7 +151,7 @@ export function runRobotBatch(runtime: MujocoRuntime, spec: RobotBatchSpec): Rob
           const finite = Object.values(snapshot.bodies).every((pose) => pose.position.every(Number.isFinite));
           const final = { contacts: snapshot.contacts, bodies: snapshot.bodies, joints: snapshot.joints, props: snapshot.props };
           results.push({
-            id: job.id, ok: finite, mode: "simulate", steps: job.steps, simTimeSec: snapshot.simTimeSec, contacts: snapshot.contacts, stable: finite,
+            id: job.id, ok: finite, steps: job.steps, simTimeSec: snapshot.simTimeSec, contacts: snapshot.contacts, stable: finite,
             digest: stableDigest(final), final: final as unknown as Record<string, unknown>,
             ...(finite ? {} : { error: "Non-finite scene state after simulation." }),
           });
@@ -209,7 +172,7 @@ export function runRobotBatch(runtime: MujocoRuntime, spec: RobotBatchSpec): Rob
         const finite = Object.values(snapshot.bodies).every((pose) => pose.position.every(Number.isFinite)) && Object.values(snapshot.joints).every((joint) => Number.isFinite(joint.angleDeg));
         const final = { contacts: snapshot.contacts, bodies: snapshot.bodies, joints: snapshot.joints, props: snapshot.props, grippers: snapshot.grippers };
         results.push({
-          id: job.id, ok: finite, mode: "simulate", steps: job.steps, simTimeSec: snapshot.simTimeSec, contacts: snapshot.contacts, stable: finite,
+          id: job.id, ok: finite, steps: job.steps, simTimeSec: snapshot.simTimeSec, contacts: snapshot.contacts, stable: finite,
           digest: stableDigest(final), final: final as unknown as Record<string, unknown>,
           ...(finite ? {} : { error: "Non-finite robot state after simulation." }),
         });
@@ -217,7 +180,7 @@ export function runRobotBatch(runtime: MujocoRuntime, spec: RobotBatchSpec): Rob
         session.dispose();
       }
     } catch (error) {
-      results.push({ id: job.id, ok: false, mode: job.policy ? "policy" : "simulate", steps: job.steps, error: error instanceof Error ? error.message : String(error) });
+      results.push({ id: job.id, ok: false, steps: job.steps, error: error instanceof Error ? error.message : String(error) });
     }
   }
   const passed = results.filter((result) => result.ok).length;
