@@ -24,6 +24,10 @@ export interface MujocoRuntime {
 export interface RobotJointDriveInput {
   targetDeg?: number;
   enabled?: boolean;
+  /** Supply-voltage torque multiplier (1 = rated, 0 = brownout/no torque). */
+  torqueScale?: number;
+  /** Supply-voltage no-load speed multiplier (1 = rated, 0 = stopped). */
+  speedScale?: number;
 }
 
 export interface RobotPhysicsSessionOptions {
@@ -39,11 +43,17 @@ export interface RobotPhysicsSnapshot {
   servoPower: boolean;
   targets: Record<string, number>;
   bodies: Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
-  joints: Record<string, { angleDeg: number; targetDeg: number; torqueNm: number; enabled: boolean }>;
+  joints: Record<string, {
+    angleDeg: number;
+    targetDeg: number;
+    torqueNm: number;
+    enabled: boolean;
+    angularVelocityRadPerSec: number;
+  }>;
 }
 
 export const ROBOT_STATE_FLOATS_PER_BODY = 7; // x y z qw qx qy qz
-export const ROBOT_STATE_FLOATS_PER_JOINT = 4; // angleRad targetRad torqueNm enabled(0|1)
+export const ROBOT_STATE_FLOATS_PER_JOINT = 5; // angleRad targetRad torqueNm enabled(0|1) angularVelocityRadPerSec
 
 /**
  * Owns one compiled MuJoCo model + data pair and advances it with torque-limited
@@ -59,6 +69,8 @@ export class RobotPhysicsSession {
   private readonly bodyMuJoCoIds: number[];
   private readonly targets = new Map<string, number>();
   private readonly jointEnabled = new Map<string, boolean>();
+  private readonly jointTorqueScale = new Map<string, number>();
+  private readonly jointSpeedScale = new Map<string, number>();
   private servoPowerEnabled: boolean;
   private disposed = false;
 
@@ -141,6 +153,12 @@ export class RobotPhysicsSession {
       if (typeof drive.enabled === "boolean") {
         this.jointEnabled.set(joint.jointId, drive.enabled);
       }
+      if (typeof drive.torqueScale === "number" && Number.isFinite(drive.torqueScale)) {
+        this.jointTorqueScale.set(joint.jointId, clampNumber(drive.torqueScale, 0, 1.25));
+      }
+      if (typeof drive.speedScale === "number" && Number.isFinite(drive.speedScale)) {
+        this.jointSpeedScale.set(joint.jointId, clampNumber(drive.speedScale, 0, 1.25));
+      }
     }
   }
 
@@ -168,6 +186,8 @@ export class RobotPhysicsSession {
     }
     this.data.ctrl.fill(0);
     this.data.qvel.fill(0);
+    this.jointTorqueScale.clear();
+    this.jointSpeedScale.clear();
     this.runtime.mj_forward(this.model, this.data);
     if (resetTargets) {
       this.targets.clear();
@@ -187,12 +207,14 @@ export class RobotPhysicsSession {
       const actuator = joint.actuator;
       if (!actuator) continue;
       const targetDeg = this.targets.get(joint.jointId) ?? joint.homeDeg;
+      const torqueScale = this.jointTorqueScale.get(joint.jointId) ?? 1;
+      const speedScale = this.jointSpeedScale.get(joint.jointId) ?? 1;
       this.data.ctrl[actuator.actuatorIndex] = servoControlTorque({
         currentAngleRad: this.data.qpos[joint.qposIndex],
         angularVelocityRadPerSec: this.data.qvel[joint.dofIndex],
         targetDeg,
-        maxTorqueNm: actuator.servo.maxTorqueNm,
-        noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec,
+        maxTorqueNm: actuator.servo.maxTorqueNm * torqueScale,
+        noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec * speedScale,
         enabled: this.isJointEnabled(joint.jointId),
       });
     }
@@ -221,7 +243,7 @@ export class RobotPhysicsSession {
     }
   }
 
-  /** Fill [angleRad, targetRad, torqueNm, enabled(0|1)] per joint in metadata.joints order. */
+  /** Fill [angleRad, targetRad, torqueNm, enabled(0|1), angularVelocityRadPerSec] per joint. */
   writeJointStateBuffer(buffer: Float64Array): void {
     this.assertAlive();
     const required = this.metadata.joints.length * ROBOT_STATE_FLOATS_PER_JOINT;
@@ -234,6 +256,7 @@ export class RobotPhysicsSession {
       buffer[out + 1] = degreesToRadians(targetDeg);
       buffer[out + 2] = joint.actuator ? this.data.ctrl[joint.actuator.actuatorIndex] : 0;
       buffer[out + 3] = joint.actuator && this.isJointEnabled(joint.jointId) ? 1 : 0;
+      buffer[out + 4] = this.data.qvel[joint.dofIndex];
     }
   }
 
@@ -264,6 +287,7 @@ export class RobotPhysicsSession {
         targetDeg: radiansToDegrees(jointBuffer[out + 1]),
         torqueNm: jointBuffer[out + 2],
         enabled: jointBuffer[out + 3] === 1,
+        angularVelocityRadPerSec: jointBuffer[out + 4],
       };
     }
     return {

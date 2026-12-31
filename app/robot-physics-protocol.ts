@@ -4,6 +4,8 @@ import type { RoboticsProject } from "../lib/robotics/schema.ts";
 export interface RobotJointDriveCommand {
   targetDeg: number;
   enabled: boolean;
+  torqueScale?: number;
+  speedScale?: number;
 }
 
 export type RobotPhysicsClientMessage =
@@ -37,7 +39,7 @@ export interface RobotPhysicsStateMessage {
   forceUpdate?: boolean;
   /** [x,y,z,qw,qx,qy,qz] per body in metadata.bodies order. */
   bodyPoseBuffer: Float64Array;
-  /** [angleRad,targetRad,torqueNm,enabled(0|1)] per joint in metadata.joints order. */
+  /** [angleRad,targetRad,torqueNm,enabled(0|1),angularVelocityRadPerSec] per joint in metadata.joints order. */
   jointStateBuffer: Float64Array;
 }
 
