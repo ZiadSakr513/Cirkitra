@@ -120,6 +120,14 @@ export const ROBOT_ARCHETYPES = [
     gripper: "fixed gripper on the z_tool link; optional extra servo can drive fingers",
   },
   {
+    id: "rover-2wd",
+    title: "2WD differential-drive rover (2 DC motors + caster)",
+    links: "chassis (grounded plate + battery/motor mounts + low-friction caster/foot), left_wheel and right_wheel links (wheel parts with rotationDeg [90,0,0], axle along Y); two continuous wheel joints on the chassis at y=+/-half-track, z=wheel radius",
+    joints: "left_wheel: type continuous, axis [0,1,0], homeDeg 0, no limits, origin [0,+track/2,wheelRadius], actuator {componentId:<left dc-motor id>, drive:\"dcMotor\", direction:1, offsetDeg:0, maxTorqueNm:1.5, maxSpeedDegPerSec:360}; right_wheel: same at y=-track/2 with drive dcMotor",
+    servos: "two dc-motor components wired through H-bridge driver channels (L293D/L298/TB6612/DRV8833); mark the robotics project mobile:true so the chassis root is free; DC-motor joints are not counted as servo components",
+    gripper: "none for a plain rover unless requested",
+  },
+  {
     id: "scara-4dof",
     title: "SCARA 4-DOF desktop arm (2 revolute + prismatic Z + wrist roll)",
     links: "base (plate + slewing disc + column), turret (disc + horizontal first arm), forearm (disc + horizontal second arm), z_carriage (stepped rod/quill + wrist flange), tool (gripper)",
@@ -180,6 +188,7 @@ export const ROBOT_BINDING_GUIDANCE = `ACTUATOR BINDINGS
 - actuator.componentId must be one of the exact supplied servo component IDs. Never reuse an ID across joints and grippers, and never invent an ID.
 - actuator.servoModel must match the component type: sg90-servo -> "sg90", mg996r-servo -> "mg996r", servo -> "generic".
 - actuator.direction is 1 or -1. Set actuator.offsetDeg = homeDeg - direction * 90 so that a centered 90-degree servo command maps to the joint's home angle.
+- DC-motor wheels: continuous joints may set actuator.drive = "dcMotor" and a circuit dc-motor componentId (driven through an H-bridge driver) with offsetDeg 0, direction 1/-1, maxTorqueNm 1-2 and maxSpeedDegPerSec 200-400. Motor-driven joints do not consume servo components; set mobile: true on the robot so the chassis root floats freely.
 - Joint IDs and link IDs are lowercase slugs (a-z, 0-9, underscore); component IDs keep their exact supplied case.`;
 
 export const ROBOT_GRIPPER_GUIDANCE = `DEFAULT GRIPPER RULE
@@ -360,7 +369,8 @@ const PART_OUTPUT_SCHEMA = {
 const ACTUATOR_OUTPUT_SCHEMA = {
   type: "object",
   properties: {
-    componentId: { type: "string", description: "Exact circuit servo component ID bound to this joint." },
+    componentId: { type: "string", description: "Exact circuit servo or dc-motor component ID bound to this joint." },
+    drive: { type: "string", enum: ["servo", "dcMotor"], description: "Optional actuator kind; default servo. Use dcMotor for wheels bound to a circuit dc-motor component (continuous joints)." },
     direction: { type: "integer", enum: [1, -1] },
     offsetDeg: { type: "number", description: "Angular joints: must equal homeDeg - direction * 90. Prismatic joints: set 0." },
     metersPerDeg: { type: "number", description: "Prismatic joints: travel in meters per servo degree (default 0.001)." },
@@ -464,6 +474,7 @@ export function buildRobotOutputSchema(servoComponents: readonly RobotServoCompo
         properties: {
           schemaVersion: { type: "integer", enum: [1] },
           name: { type: "string" },
+          mobile: { type: "boolean", description: "True for mobile/wheeled robots with a free-floating chassis root; omit for fixed robots." },
           links: {
             type: "array",
             items: {

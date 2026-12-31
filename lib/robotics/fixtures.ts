@@ -662,10 +662,101 @@ const TWIN_ARM_TURRET: RoboticsProject = {
   ],
 };
 
+function driveWheelLink(id: string, name: string) {
+  return {
+    id,
+    name,
+    parts: [
+      { kind: "wheel" as const, radius: 0.035, width: 0.022, tread: "street" as const, hub: "standard" as const, material: "rubber" as const, rotationDeg: [90, 0, 0] as [number, number, number], origin: [0, 0, 0] as [number, number, number] },
+    ],
+  };
+}
+
+function driveWheelJoint(id: string, name: string, parentLinkId: string, childLinkId: string, origin: [number, number, number], componentId: string) {
+  return {
+    id,
+    name,
+    type: "continuous" as const,
+    parentLinkId,
+    childLinkId,
+    origin,
+    axis: [0, 1, 0] as [number, number, number],
+    homeDeg: 0,
+    damping: 0.01,
+    armature: 0.01,
+    frictionLoss: 0.008,
+    actuator: {
+      componentId,
+      drive: "dcMotor" as const,
+      direction: 1 as const,
+      offsetDeg: 0,
+      maxTorqueNm: 0.9,
+      maxSpeedDegPerSec: 240,
+    },
+  };
+}
+
+/** Phase 9B proof: 2WD differential-drive rover on a free chassis (2 DC motors). */
+const ROVER_2WD: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "2WD Differential Rover",
+  mobile: true,
+  links: [
+    {
+      id: "chassis",
+      name: "Rover chassis",
+      parts: [
+        { kind: "plate", size: [0.24, 0.20, 0.014], cornerRadius: 0.01, holes: "grid", material: "plastic", origin: [0, 0, 0.042] },
+        { kind: "fastener", style: "foot", radius: 0.012, length: 0.008, material: "plastic", origin: [0.10, 0, 0.004] },
+        { kind: "fastener", style: "standoff", radius: 0.004, length: 0.027, material: "brass", origin: [0.10, 0, 0.0215] },
+        { kind: "plate", size: [0.10, 0.08, 0.008], cornerRadius: 0.004, holes: "corners", material: "aluminum", origin: [0.03, 0, 0.053] },
+      ],
+    },
+    driveWheelLink("left_wheel", "Left drive wheel"),
+    driveWheelLink("right_wheel", "Right drive wheel"),
+  ],
+  joints: [
+    driveWheelJoint("left_wheel_joint", "Left wheel", "chassis", "left_wheel", [0, 0.10, 0.035], "left_motor"),
+    driveWheelJoint("right_wheel_joint", "Right wheel", "chassis", "right_wheel", [0, -0.10, 0.035], "right_motor"),
+  ],
+};
+
+/** Phase 9B proof: 4WD skid-steer rover with four independently driven DC motor wheels. */
+const ROVER_4WD: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "4WD Rover",
+  mobile: true,
+  links: [
+    {
+      id: "chassis",
+      name: "4WD chassis",
+      parts: [
+        { kind: "plate", size: [0.28, 0.22, 0.014], cornerRadius: 0.01, holes: "grid", material: "plastic", origin: [0, 0, 0.042] },
+        { kind: "plate", size: [0.12, 0.10, 0.008], cornerRadius: 0.004, holes: "corners", material: "aluminum", origin: [0.02, 0, 0.053] },
+      ],
+    },
+    driveWheelLink("front_left_wheel", "Front left wheel"),
+    driveWheelLink("front_right_wheel", "Front right wheel"),
+    driveWheelLink("rear_left_wheel", "Rear left wheel"),
+    driveWheelLink("rear_right_wheel", "Rear right wheel"),
+  ],
+  joints: [
+    driveWheelJoint("front_left_joint", "Front left wheel", "chassis", "front_left_wheel", [0.085, 0.10, 0.035], "front_left_motor"),
+    driveWheelJoint("front_right_joint", "Front right wheel", "chassis", "front_right_wheel", [0.085, -0.10, 0.035], "front_right_motor"),
+    driveWheelJoint("rear_left_joint", "Rear left wheel", "chassis", "rear_left_wheel", [-0.085, 0.10, 0.035], "rear_left_motor"),
+    driveWheelJoint("rear_right_joint", "Rear right wheel", "chassis", "rear_right_wheel", [-0.085, -0.10, 0.035], "rear_right_motor"),
+  ],
+};
+
 export const PHASE9_FIXTURES: readonly RoboticsProject[] = [
   CARTESIAN_3DOF,
   SCARA_4DOF,
   TWIN_ARM_TURRET,
+];
+
+export const PHASE9B_FIXTURES: readonly RoboticsProject[] = [
+  ROVER_2WD,
+  ROVER_4WD,
 ];
 
 export const VALID_ROBOT_FIXTURES: readonly RoboticsProject[] = [
@@ -678,4 +769,4 @@ export function cloneRobotFixture(fixture: RoboticsProject): RoboticsProject {
   return structuredClone(fixture);
 }
 
-export { PAN_TILT_2DOF, ARM_3DOF, ARM_4DOF_GRIPPER, CARTESIAN_3DOF, SCARA_4DOF, TWIN_ARM_TURRET };
+export { PAN_TILT_2DOF, ARM_3DOF, ARM_4DOF_GRIPPER, CARTESIAN_3DOF, SCARA_4DOF, TWIN_ARM_TURRET, ROVER_2WD, ROVER_4WD };

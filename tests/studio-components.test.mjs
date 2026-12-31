@@ -351,6 +351,8 @@ test("3D Robot tab is a lazy workspace view behind a Schematic/3D Robot switch",
   assert.match(fixturePreview, /CARTESIAN_3DOF/);
   assert.match(fixturePreview, /SCARA_4DOF/);
   assert.match(fixturePreview, /TWIN_ARM_TURRET/);
+  assert.match(fixturePreview, /ROVER_2WD/);
+  assert.match(fixturePreview, /ROVER_4WD/);
 });
 
 test("live robot physics runs MuJoCo in a worker with typed-array telemetry and clean lifecycle", async () => {

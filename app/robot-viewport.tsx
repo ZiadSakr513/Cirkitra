@@ -63,6 +63,7 @@ export interface RobotViewportLifecycle {
 
 export interface RobotViewportDrive {
   targetDeg: number;
+  targetVelocityDegPerSec?: number;
   enabled: boolean;
   torqueScale?: number;
   speedScale?: number;
@@ -291,7 +292,7 @@ export function RobotViewport({
       .sort()
       .map((jointId) => {
         const drive = drives[jointId];
-        return `${jointId}:${drive.enabled ? 1 : 0}:${drive.targetDeg.toFixed(3)}:${(drive.torqueScale ?? 1).toFixed(3)}:${(drive.speedScale ?? 1).toFixed(3)}`;
+        return `${jointId}:${drive.enabled ? 1 : 0}:${drive.targetDeg.toFixed(3)}:${(drive.targetVelocityDegPerSec ?? 0).toFixed(3)}:${(drive.torqueScale ?? 1).toFixed(3)}:${(drive.speedScale ?? 1).toFixed(3)}`;
       })
       .join("|")
     : "";

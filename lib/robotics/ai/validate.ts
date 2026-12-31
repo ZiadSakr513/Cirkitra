@@ -216,14 +216,17 @@ function electronicPartIssues(rawRobot: unknown): string[] {
 function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): string[] {
   const issues: string[] = [];
   const servos = listCircuitServoComponents(circuitProject);
-  if (servos.length === 0) return ["The circuit has no servo components to bind to robot joints."];
+  const hasServoBoundJoint = robot.joints.some((joint) => (joint.actuator?.drive ?? "servo") !== "dcMotor");
+  if (servos.length === 0 && hasServoBoundJoint) return ["The circuit has no servo components to bind to robot joints."];
   const byId = new Map(servos.map((servo) => [servo.componentId, servo]));
   const actuatedGrippers = robot.links.flatMap((link) =>
     link.parts
       .map((part, partIndex) => ({ link, part, partIndex }))
       .filter((entry) => entry.part.kind === "gripper" && entry.part.actuator !== undefined),
   );
-  const drivenCount = robot.joints.length + actuatedGrippers.length;
+  // DC-motor joints are driven from motor components and do not consume servos.
+  const servoJointCount = robot.joints.filter((joint) => (joint.actuator?.drive ?? "servo") !== "dcMotor").length;
+  const drivenCount = servoJointCount + actuatedGrippers.length;
   if (drivenCount !== servos.length) {
     if (actuatedGrippers.length === 0) {
       issues.push(`Robot must have exactly ${servos.length} joint${servos.length === 1 ? "" : "s"}, one for each supplied servo component, but it has ${robot.joints.length}.`);
@@ -239,6 +242,20 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
       return;
     }
     const servo = byId.get(actuator.componentId);
+    if ((actuator.drive ?? "servo") === "dcMotor") {
+      const motor = circuitProject.components.find((component) => component.id === actuator.componentId && component.type === "dc-motor");
+      if (!motor) {
+        issues.push(`$.joints[${index}].actuator.componentId "${actuator.componentId}" is not a dc-motor component in the supplied circuit; DC-motor joints must bind a circuit dc-motor component driven by an H-bridge.`);
+      } else {
+        const previousMotor = used.get(`motor:${actuator.componentId}`);
+        if (previousMotor) {
+          issues.push(`$.joints[${index}].actuator.componentId "${actuator.componentId}" is already bound to ${previousMotor}; each dc-motor may drive only one joint.`);
+        } else {
+          used.set(`motor:${actuator.componentId}`, `joint "${joint.id}"`);
+        }
+      }
+      return;
+    }
     if (!servo) {
       issues.push(`$.joints[${index}].actuator.componentId "${actuator.componentId}" is not a supplied circuit servo component. Use exactly one of: ${servos.map((item) => `${item.componentId} (${item.type})`).join(", ")}.`);
       return;

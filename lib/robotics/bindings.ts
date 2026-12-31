@@ -30,6 +30,8 @@ export const ROBOT_BINDING_STATUS_LABELS: Readonly<Record<RobotJointBindingStatu
 export interface RobotJointDriveCommand {
   /** Native target: degrees for angular joints, meters for prismatic joints. */
   targetDeg: number;
+  /** Wheel/continuous joints driven by a DC motor: target angular velocity in deg/s. */
+  targetVelocityDegPerSec?: number;
   /** True only when the circuit binding is active (wired + attached + powered). */
   enabled: boolean;
 }
@@ -44,6 +46,10 @@ export interface RobotJointBinding {
   jointType?: RobotJointType;
   /** Mapped joint target (native units); falls back to home when no sketch command exists. */
   targetDeg: number;
+  /** Motor-driven wheel joints: target angular velocity in deg/s. */
+  targetVelocityDegPerSec?: number;
+  /** Actuator kind backing this joint. */
+  drive?: "servo" | "dcMotor";
   /** True only for active bindings. */
   enabled: boolean;
   servoAngleDeg: number | null;
@@ -188,6 +194,53 @@ export function resolveRobotJointDrives(
     const limits = jointLimits(joint);
     const home = joint.type === "prismatic" ? joint.homeMeters : joint.homeDeg;
     const homeTarget = limits ? clampNumber(home, limits.min, limits.max) : home;
+    if ((actuator.drive ?? "servo") === "dcMotor") {
+      const component = project?.components.find((candidate) => candidate.id === actuator.componentId);
+      const state = snapshot?.componentStates?.[actuator.componentId];
+      let status: RobotJointBindingStatus = "unbound";
+      let enabled = false;
+      let targetVelocityDegPerSec: number | undefined;
+      if (project && snapshot && component && component.type === "dc-motor") {
+        if (!state) {
+          status = "not-attached";
+        } else if (!state.powered) {
+          status = "unpowered";
+        } else {
+          status = "active";
+          const direction = state.direction;
+          const speed = clampNumber(state.speed ?? 0, 0, 1);
+          const moving = direction === "forward" || direction === "reverse";
+          const signed = moving ? (direction === "forward" ? 1 : -1) : 0;
+          const maxSpeed = actuator.maxSpeedDegPerSec ?? 360;
+          targetVelocityDegPerSec = signed * actuator.direction * speed * maxSpeed;
+          enabled = direction !== "coast";
+        }
+      } else if (project && component && component.type !== "dc-motor") {
+        status = "unbound";
+      }
+      const binding: RobotJointBinding = {
+        jointId: joint.id,
+        jointName: joint.name,
+        componentId: actuator.componentId,
+        componentLabel: component?.label ?? null,
+        status,
+        jointType: joint.type,
+        drive: "dcMotor",
+        targetDeg: homeTarget,
+        targetVelocityDegPerSec,
+        enabled,
+        servoAngleDeg: null,
+        servoPin: null,
+      };
+      if (status === "active") activeCount += 1;
+      joints[joint.id] = binding;
+      drives[joint.id] = {
+        targetDeg: homeTarget,
+        ...(targetVelocityDegPerSec !== undefined ? { targetVelocityDegPerSec } : {}),
+        enabled,
+      };
+      continue;
+    }
     const signal = resolveServoSignal(project, snapshot, actuator);
     let targetDeg = homeTarget;
     if (signal.servoAngleDeg !== null) {
@@ -207,6 +260,7 @@ export function resolveRobotJointDrives(
       componentLabel: signal.componentLabel,
       status: signal.status,
       jointType: joint.type,
+      drive: "servo",
       targetDeg,
       enabled: signal.status === "active",
       servoAngleDeg: signal.servoAngleDeg,

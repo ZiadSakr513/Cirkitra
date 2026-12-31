@@ -164,8 +164,10 @@ export interface RobotJointLimits {
 }
 
 export interface RobotJointActuator {
-  /** Circuit component id of the servo driving this joint. */
+  /** Circuit component id of the actuator driving this joint. */
   componentId: string;
+  /** Actuator kind: servo (default) or a DC motor component driven by an H-bridge circuit. */
+  drive?: "servo" | "dcMotor";
   direction: 1 | -1;
   /** Joint angle contribution at servo angle 0: jointDeg = offsetDeg + direction * servoDeg. */
   offsetDeg: number;
@@ -300,6 +302,8 @@ export interface RoboticsProject {
   joints: RobotJoint[];
   /** Optional closed-loop feedback sensors bound to robot joints. */
   sensors?: RobotSensorBinding[];
+  /** Mobile robots have a free-floating root body (wheels/chassis move in world space). */
+  mobile?: boolean;
 }
 
 export type RoboticsValidationIssueCode =
@@ -795,10 +799,11 @@ function validateActuator(
   }
   checkAllowedKeys(
     value,
-    ["componentId", "direction", "offsetDeg", "servoModel", "maxTorqueNm", "maxSpeedDegPerSec", "metersPerDeg", "offsetMeters"],
+    ["componentId", "drive", "direction", "offsetDeg", "servoModel", "maxTorqueNm", "maxSpeedDegPerSec", "metersPerDeg", "offsetMeters"],
     path,
     issues,
   );
+  readOptionalEnum(value, "drive", ["servo", "dcMotor"] as const, path, issues);
   readRequiredString(value, "componentId", path, issues, {
     maxLength: ROBOTICS_LIMITS.maxComponentIdLength,
     pattern: COMPONENT_ID_PATTERN,
@@ -985,7 +990,10 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
     return { success: false, issues };
   }
 
-  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors"], "$", issues);
+  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors", "mobile"], "$", issues);
+  if (value.mobile !== undefined && typeof value.mobile !== "boolean") {
+    addIssue(issues, "invalid_type", "$.mobile", "Expected a boolean.", value.mobile);
+  }
 
   if (value.schemaVersion !== ROBOTICS_SCHEMA_VERSION) {
     addIssue(
@@ -1314,7 +1322,16 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
       try {
         const bounds = linkAabb(rootLink.link);
         const tolerance = ROBOTICS_LIMITS.groundToleranceMeters;
-        if (bounds.min[2] < -tolerance || bounds.min[2] > tolerance) {
+        if (value.mobile === true) {
+          if (bounds.min[2] < -tolerance || bounds.min[2] > 0.15) {
+            addIssue(
+              issues,
+              "invalid_value",
+              rootPathPrefix,
+              `Mobile robot root link "${rootLink.link.id}" must clear the ground plane within 0..0.15 m: lowest point is ${bounds.min[2].toFixed(4)} m.`,
+            );
+          }
+        } else if (bounds.min[2] < -tolerance || bounds.min[2] > tolerance) {
           addIssue(
             issues,
             "invalid_value",

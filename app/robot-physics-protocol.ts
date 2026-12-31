@@ -3,6 +3,7 @@ import type { RoboticsProject } from "../lib/robotics/schema.ts";
 
 export interface RobotJointDriveCommand {
   targetDeg: number;
+  targetVelocityDegPerSec?: number;
   enabled: boolean;
   torqueScale?: number;
   speedScale?: number;

@@ -114,3 +114,23 @@ export function servoControlForce(input: LinearServoControlInput): number {
   if (!Number.isFinite(raw)) return 0;
   return clampNumber(raw, -limit, limit);
 }
+
+export interface VelocityServoControlInput {
+  currentAngularVelocityRadPerSec: number;
+  targetAngularVelocityRadPerSec: number;
+  maxTorqueNm: number;
+  enabled?: boolean;
+  kp?: number;
+}
+
+/** Pure velocity controller for DC-motor wheels: torque = clamp(kp * (targetVel - vel), ±maxTorque). */
+export function servoVelocityTorque(input: VelocityServoControlInput): number {
+  if (input.enabled === false) return 0;
+  const limit = Number.isFinite(input.maxTorqueNm) ? Math.max(0, input.maxTorqueNm) : 0;
+  if (limit === 0) return 0;
+  if (!Number.isFinite(input.currentAngularVelocityRadPerSec) || !Number.isFinite(input.targetAngularVelocityRadPerSec)) return 0;
+  const kp = Number.isFinite(input.kp) ? Math.max(0, input.kp!) : 6;
+  const raw = kp * (input.targetAngularVelocityRadPerSec - input.currentAngularVelocityRadPerSec);
+  if (!Number.isFinite(raw)) return 0;
+  return clampNumber(raw, -limit, limit);
+}

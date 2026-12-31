@@ -7,7 +7,7 @@ import {
   type RobotCompilationMetadata,
 } from "./compiler.ts";
 import { clampNumber, degreesToRadians, radiansToDegrees } from "./math.ts";
-import { servoControlForce, servoControlTorque } from "./servo-controller.ts";
+import { servoControlForce, servoControlTorque, servoVelocityTorque } from "./servo-controller.ts";
 import type { RoboticsProject, RobotJointType, Vec3 } from "./schema.ts";
 
 /** Minimal surface of @mujoco/mujoco used by the simulation session. */
@@ -24,6 +24,8 @@ export interface MujocoRuntime {
 
 export interface RobotJointDriveInput {
   targetDeg?: number;
+  /** Wheel/motor joints: target angular velocity in deg/s (DC motor drive). */
+  targetVelocityDegPerSec?: number;
   enabled?: boolean;
   /** Supply-voltage torque multiplier (1 = rated, 0 = brownout/no torque). */
   torqueScale?: number;
@@ -88,6 +90,7 @@ export class RobotPhysicsSession {
   private readonly runtime: MujocoRuntime;
   private readonly bodyMuJoCoIds: number[];
   private readonly targets = new Map<string, number>();
+  private readonly velocityTargets = new Map<string, number>();
   private readonly jointEnabled = new Map<string, boolean>();
   private readonly jointTorqueScale = new Map<string, number>();
   private readonly jointSpeedScale = new Map<string, number>();
@@ -164,6 +167,9 @@ export class RobotPhysicsSession {
       if (typeof drive.targetDeg === "number" && Number.isFinite(drive.targetDeg)) {
         this.targets.set(joint.jointId, clampJointTargetDeg(joint, drive.targetDeg));
       }
+      if (typeof drive.targetVelocityDegPerSec === "number" && Number.isFinite(drive.targetVelocityDegPerSec)) {
+        this.velocityTargets.set(joint.jointId, drive.targetVelocityDegPerSec);
+      }
       if (typeof drive.enabled === "boolean") {
         this.jointEnabled.set(joint.jointId, drive.enabled);
       }
@@ -202,6 +208,7 @@ export class RobotPhysicsSession {
     this.data.qvel.fill(0);
     this.jointTorqueScale.clear();
     this.jointSpeedScale.clear();
+    this.velocityTargets.clear();
     this.runtime.mj_forward(this.model, this.data);
     if (resetTargets) {
       this.targets.clear();
@@ -221,7 +228,15 @@ export class RobotPhysicsSession {
       const target = this.targets.get(joint.jointId) ?? (joint.jointType === "prismatic" ? joint.homeMeters : joint.homeDeg);
       const torqueScale = this.jointTorqueScale.get(joint.jointId) ?? 1;
       const speedScale = this.jointSpeedScale.get(joint.jointId) ?? 1;
-      if (joint.jointType === "prismatic") {
+      if (this.velocityTargets.has(joint.jointId)) {
+        const targetVelocityDegPerSec = (this.velocityTargets.get(joint.jointId) ?? 0) * speedScale;
+        this.data.ctrl[actuator.actuatorIndex] = servoVelocityTorque({
+          currentAngularVelocityRadPerSec: this.data.qvel[joint.dofIndex],
+          targetAngularVelocityRadPerSec: degreesToRadians(targetVelocityDegPerSec),
+          maxTorqueNm: actuator.servo.maxTorqueNm * torqueScale,
+          enabled: this.isJointEnabled(joint.jointId),
+        });
+      } else if (joint.jointType === "prismatic") {
         const noLoadSpeedMPerSec = (actuator.servo.noLoadSpeedDegPerSec * Math.PI / 180) * actuator.metersPerDeg;
         this.data.ctrl[actuator.actuatorIndex] = servoControlForce({
           currentMeters: this.data.qpos[joint.qposIndex],

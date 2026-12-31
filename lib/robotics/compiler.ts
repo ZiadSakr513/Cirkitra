@@ -114,6 +114,7 @@ export interface RobotCompilationMetadata {
   timeStepSeconds: number;
   gravity: number;
   floorGeomName: string | null;
+  mobile: boolean;
   bodies: CompiledRobotBody[];
   joints: CompiledRobotJoint[];
   keyframeName: string | null;
@@ -230,11 +231,12 @@ export function compileRobotToMjcf(
   }
   const physical: RobotPhysicalSummary = { totalMassKg, links: physicalLinks };
 
+  const mobile = project.mobile === true;
   const bodies: CompiledRobotBody[] = [];
   const joints: CompiledRobotJoint[] = [];
   const worldLines: string[] = [];
-  let qposCursor = 0;
-  let dofCursor = 0;
+  let qposCursor = mobile ? 7 : 0;
+  let dofCursor = mobile ? 6 : 0;
   let actuatorCursor = 0;
 
   const renderLink = (linkId: string, incomingJoint: RobotJoint | null, depth: number) => {
@@ -247,6 +249,9 @@ export function compileRobotToMjcf(
     const position: Vec3 = incomingJoint ? incomingJoint.origin : [0, 0, 0];
 
     worldLines.push(`${indent}<body name="${bodyName}" pos="${vecText(position)}">`);
+    if (link.id === rootLink.id && mobile) {
+      worldLines.push(`${childIndent}<freejoint name="free_root"/>`);
+    }
 
     let jointNameForBody: string | null = null;
     if (incomingJoint) {
@@ -397,9 +402,10 @@ export function compileRobotToMjcf(
     );
   }
 
-  const homeQposRad: number[] = new Array(joints.length).fill(0);
+  const homeQposRad: number[] = new Array(qposCursor).fill(0);
+  if (mobile) homeQposRad[3] = 1;
   for (const joint of joints) homeQposRad[joint.qposIndex] = joint.homeValue;
-  const keyframeName = joints.length > 0 ? "home" : null;
+  const keyframeName = joints.length > 0 || mobile ? "home" : null;
 
   const lines: string[] = [
     `<mujoco model="${escapeXmlAttribute(project.name)}">`,
@@ -448,6 +454,7 @@ export function compileRobotToMjcf(
     timeStepSeconds,
     gravity,
     floorGeomName,
+    mobile,
     bodies,
     joints,
     keyframeName,

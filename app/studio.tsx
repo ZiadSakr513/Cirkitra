@@ -1295,7 +1295,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const robotDrives = useMemo(() => {
     if (!robotBindings) return undefined;
     if (!robotElectrical) return robotBindings.drives;
-    const next: Record<string, { targetDeg: number; enabled: boolean; torqueScale: number; speedScale: number }> = {};
+    const next: Record<string, { targetDeg: number; targetVelocityDegPerSec?: number; enabled: boolean; torqueScale: number; speedScale: number }> = {};
     for (const [jointId, drive] of Object.entries(robotBindings.drives)) {
       const reading = robotElectrical.readings[jointId];
       next[jointId] = reading
