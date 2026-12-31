@@ -33,11 +33,30 @@ export interface RobotJointDriveInput {
   speedScale?: number;
 }
 
+export interface RobotGripperDriveInput {
+  /** 0 = jaws closed, 1 = jaws fully open. */
+  openFraction?: number;
+  enabled?: boolean;
+  /** Supply-voltage force multiplier (1 = rated, 0 = brownout/no force). */
+  torqueScale?: number;
+  /** Supply-voltage speed multiplier (1 = rated, 0 = stopped). */
+  speedScale?: number;
+}
+
 export interface RobotPhysicsSessionOptions {
   servoPower?: boolean;
   targets?: Record<string, number>;
   /** Per-joint torque enable + target drives (inactive joints stay limp). */
   drives?: Record<string, RobotJointDriveInput>;
+  /** Circuit-resolved gripper jaw drives keyed by gripperActuatorKey(linkId, partIndex). */
+  gripperDrives?: Record<string, RobotGripperDriveInput>;
+}
+
+export interface RobotGripperSnapshot {
+  openFraction: number;
+  targetFraction: number;
+  jawForceN: number;
+  enabled: boolean;
 }
 
 export interface RobotPhysicsSnapshot {
@@ -46,6 +65,8 @@ export interface RobotPhysicsSnapshot {
   servoPower: boolean;
   targets: Record<string, number>;
   bodies: Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
+  props: Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
+  grippers: Record<string, RobotGripperSnapshot>;
   joints: Record<string, {
     /** Angular position in degrees (0 for prismatic joints). */
     angleDeg: number;
@@ -66,6 +87,7 @@ export interface RobotPhysicsSnapshot {
 
 export const ROBOT_STATE_FLOATS_PER_BODY = 7; // x y z qw qx qy qz
 export const ROBOT_STATE_FLOATS_PER_JOINT = 5; // positionRadOrMeters targetRadOrMeters actuatorOutput enabled(0|1) velocityRadOrMPerSec
+export const ROBOT_STATE_FLOATS_PER_GRIPPER = 4; // openFraction targetFraction jawForceN enabled(0|1)
 
 /** Native target clamp: degrees for angular joints (unbounded for continuous), meters for prismatic. */
 function clampJointTargetDeg(joint: CompiledRobotJoint, value: number): number {
@@ -89,11 +111,16 @@ export class RobotPhysicsSession {
   readonly data: MjData;
   private readonly runtime: MujocoRuntime;
   private readonly bodyMuJoCoIds: number[];
+  private readonly propMuJoCoIds: number[];
   private readonly targets = new Map<string, number>();
   private readonly velocityTargets = new Map<string, number>();
   private readonly jointEnabled = new Map<string, boolean>();
   private readonly jointTorqueScale = new Map<string, number>();
   private readonly jointSpeedScale = new Map<string, number>();
+  private readonly gripperTargets = new Map<string, number>();
+  private readonly gripperEnabled = new Map<string, boolean>();
+  private readonly gripperTorqueScale = new Map<string, number>();
+  private readonly gripperSpeedScale = new Map<string, number>();
   private servoPowerEnabled: boolean;
   private disposed = false;
 
@@ -119,10 +146,20 @@ export class RobotPhysicsSession {
         if (id < 0) throw new Error(`Compiled model is missing body "${body.bodyName}".`);
         return id;
       });
+      this.propMuJoCoIds = this.metadata.props.map((prop) => {
+        const id = runtime.mj_name2id(
+          this.model,
+          runtime.mjtObj.mjOBJ_BODY.value,
+          prop.bodyName,
+        );
+        if (id < 0) throw new Error(`Compiled model is missing prop body "${prop.bodyName}".`);
+        return id;
+      });
       this.servoPowerEnabled = options.servoPower !== false;
       this.reset(true);
       if (options.targets) this.setTargets(options.targets);
       if (options.drives) this.setJointDrives(options.drives);
+      if (options.gripperDrives) this.setGripperDrives(options.gripperDrives);
     } catch (error) {
       try {
         data?.delete();
@@ -186,12 +223,41 @@ export class RobotPhysicsSession {
     return this.servoPowerEnabled && (this.jointEnabled.get(jointId) ?? true);
   }
 
+  /** Apply circuit/coupled physical gripper drives keyed by gripperActuatorKey. */
+  setGripperDrives(drives: Record<string, RobotGripperDriveInput>): void {
+    this.assertAlive();
+    for (const gripper of this.metadata.grippers) {
+      const drive = drives[gripper.key];
+      if (!drive) continue;
+      if (typeof drive.openFraction === "number" && Number.isFinite(drive.openFraction)) {
+        this.gripperTargets.set(gripper.key, clampNumber(drive.openFraction, 0, 1));
+      }
+      if (typeof drive.enabled === "boolean") {
+        this.gripperEnabled.set(gripper.key, drive.enabled);
+      }
+      if (typeof drive.torqueScale === "number" && Number.isFinite(drive.torqueScale)) {
+        this.gripperTorqueScale.set(gripper.key, clampNumber(drive.torqueScale, 0, 1.25));
+      }
+      if (typeof drive.speedScale === "number" && Number.isFinite(drive.speedScale)) {
+        this.gripperSpeedScale.set(gripper.key, clampNumber(drive.speedScale, 0, 1.25));
+      }
+    }
+  }
+
+  isGripperEnabled(gripperKey: string): boolean {
+    return this.servoPowerEnabled && (this.gripperEnabled.get(gripperKey) ?? true);
+  }
+
   setServoPower(enabled: boolean): void {
     this.assertAlive();
     this.servoPowerEnabled = Boolean(enabled);
     if (!this.servoPowerEnabled) {
       for (const joint of this.metadata.joints) {
         if (joint.actuator) this.data.ctrl[joint.actuator.actuatorIndex] = 0;
+      }
+      for (const gripper of this.metadata.grippers) {
+        this.data.ctrl[gripper.actuatorIndices[0]] = 0;
+        this.data.ctrl[gripper.actuatorIndices[1]] = 0;
       }
     }
   }
@@ -209,12 +275,19 @@ export class RobotPhysicsSession {
     this.jointTorqueScale.clear();
     this.jointSpeedScale.clear();
     this.velocityTargets.clear();
+    this.gripperTorqueScale.clear();
+    this.gripperSpeedScale.clear();
     this.runtime.mj_forward(this.model, this.data);
     if (resetTargets) {
       this.targets.clear();
       for (const joint of this.metadata.joints) {
         const home = joint.jointType === "prismatic" ? joint.homeMeters : joint.homeDeg;
         this.targets.set(joint.jointId, clampJointTargetDeg(joint, home));
+      }
+      this.gripperTargets.clear();
+      this.gripperEnabled.clear();
+      for (const gripper of this.metadata.grippers) {
+        this.gripperTargets.set(gripper.key, 1);
       }
     }
   }
@@ -237,7 +310,7 @@ export class RobotPhysicsSession {
           enabled: this.isJointEnabled(joint.jointId),
         });
       } else if (joint.jointType === "prismatic") {
-        const noLoadSpeedMPerSec = (actuator.servo.noLoadSpeedDegPerSec * Math.PI / 180) * actuator.metersPerDeg;
+        const noLoadSpeedMPerSec = actuator.servo.noLoadSpeedDegPerSec * actuator.metersPerDeg;
         this.data.ctrl[actuator.actuatorIndex] = servoControlForce({
           currentMeters: this.data.qpos[joint.qposIndex],
           velocityMPerSec: this.data.qvel[joint.dofIndex],
@@ -254,6 +327,26 @@ export class RobotPhysicsSession {
           maxTorqueNm: actuator.servo.maxTorqueNm * torqueScale,
           noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec * speedScale,
           enabled: this.isJointEnabled(joint.jointId),
+        });
+      }
+    }
+    for (const gripper of this.metadata.grippers) {
+      const targetFraction = clampNumber(this.gripperTargets.get(gripper.key) ?? 1, 0, 1);
+      const targetMeters = targetFraction * gripper.travelMeters;
+      const torqueScale = this.gripperTorqueScale.get(gripper.key) ?? 1;
+      const speedScale = this.gripperSpeedScale.get(gripper.key) ?? 1;
+      const enabled = this.isGripperEnabled(gripper.key);
+      for (let jaw = 0; jaw < 2; jaw += 1) {
+        this.data.ctrl[gripper.actuatorIndices[jaw]] = servoControlForce({
+          currentMeters: this.data.qpos[gripper.qposIndices[jaw]],
+          velocityMPerSec: this.data.qvel[gripper.dofIndices[jaw]],
+          targetMeters,
+          maxForceN: gripper.jawForceLimitN * torqueScale,
+          noLoadSpeedMPerSec: gripper.noLoadSpeedMPerSec * speedScale,
+          enabled,
+          // Linear jaw velocities are ~0.1 m/s; the rotational default (400)
+          // would over-brake and chatter against the speed limiter.
+          speedDamping: 8,
         });
       }
     }
@@ -279,6 +372,50 @@ export class RobotPhysicsSession {
       buffer[out + 4] = xquat[quaternionOffset + 1];
       buffer[out + 5] = xquat[quaternionOffset + 2];
       buffer[out + 6] = xquat[quaternionOffset + 3];
+    }
+  }
+
+  /** Fill [x,y,z,qw,qx,qy,qz] per prop in metadata.props order. */
+  writePropPoseBuffer(buffer: Float64Array): void {
+    this.assertAlive();
+    const required = this.metadata.props.length * ROBOT_STATE_FLOATS_PER_BODY;
+    if (buffer.length < required) throw new Error(`Prop pose buffer needs at least ${required} floats.`);
+    const xpos = this.data.xpos;
+    const xquat = this.data.xquat;
+    for (let index = 0; index < this.metadata.props.length; index += 1) {
+      const bodyId = this.propMuJoCoIds[index];
+      const out = index * ROBOT_STATE_FLOATS_PER_BODY;
+      const positionOffset = bodyId * 3;
+      const quaternionOffset = bodyId * 4;
+      buffer[out] = xpos[positionOffset];
+      buffer[out + 1] = xpos[positionOffset + 1];
+      buffer[out + 2] = xpos[positionOffset + 2];
+      buffer[out + 3] = xquat[quaternionOffset];
+      buffer[out + 4] = xquat[quaternionOffset + 1];
+      buffer[out + 5] = xquat[quaternionOffset + 2];
+      buffer[out + 6] = xquat[quaternionOffset + 3];
+    }
+  }
+
+  /** Fill [openFraction, targetFraction, jawForceN, enabled(0|1)] per gripper in metadata.grippers order. */
+  writeGripperStateBuffer(buffer: Float64Array): void {
+    this.assertAlive();
+    const required = this.metadata.grippers.length * ROBOT_STATE_FLOATS_PER_GRIPPER;
+    if (buffer.length < required) throw new Error(`Gripper state buffer needs at least ${required} floats.`);
+    for (let index = 0; index < this.metadata.grippers.length; index += 1) {
+      const gripper = this.metadata.grippers[index];
+      const out = index * ROBOT_STATE_FLOATS_PER_GRIPPER;
+      const travel = gripper.travelMeters;
+      const openMeters = travel > 1e-9
+        ? (this.data.qpos[gripper.qposIndices[0]] + this.data.qpos[gripper.qposIndices[1]]) / 2
+        : 0;
+      buffer[out] = travel > 1e-9 ? clampNumber(openMeters / travel, 0, 1.25) : 0;
+      buffer[out + 1] = clampNumber(this.gripperTargets.get(gripper.key) ?? 1, 0, 1);
+      buffer[out + 2] = Math.max(
+        Math.abs(this.data.ctrl[gripper.actuatorIndices[0]]),
+        Math.abs(this.data.ctrl[gripper.actuatorIndices[1]]),
+      );
+      buffer[out + 3] = this.isGripperEnabled(gripper.key) ? 1 : 0;
     }
   }
 
@@ -350,12 +487,36 @@ export class RobotPhysicsSession {
         };
       }
     }
+    const propBuffer = new Float64Array(this.metadata.props.length * ROBOT_STATE_FLOATS_PER_BODY);
+    this.writePropPoseBuffer(propBuffer);
+    const props: RobotPhysicsSnapshot["props"] = {};
+    for (let index = 0; index < this.metadata.props.length; index += 1) {
+      const out = index * ROBOT_STATE_FLOATS_PER_BODY;
+      props[this.metadata.props[index].id] = {
+        position: [propBuffer[out], propBuffer[out + 1], propBuffer[out + 2]],
+        quaternion: [propBuffer[out + 3], propBuffer[out + 4], propBuffer[out + 5], propBuffer[out + 6]],
+      };
+    }
+    const gripperBuffer = new Float64Array(this.metadata.grippers.length * ROBOT_STATE_FLOATS_PER_GRIPPER);
+    this.writeGripperStateBuffer(gripperBuffer);
+    const grippers: RobotPhysicsSnapshot["grippers"] = {};
+    for (let index = 0; index < this.metadata.grippers.length; index += 1) {
+      const out = index * ROBOT_STATE_FLOATS_PER_GRIPPER;
+      grippers[this.metadata.grippers[index].key] = {
+        openFraction: gripperBuffer[out],
+        targetFraction: gripperBuffer[out + 1],
+        jawForceN: gripperBuffer[out + 2],
+        enabled: gripperBuffer[out + 3] === 1,
+      };
+    }
     return {
       simTimeSec: this.data.time,
       contacts: this.data.ncon,
       servoPower: this.servoPowerEnabled,
       targets: Object.fromEntries(this.targets),
       bodies,
+      props,
+      grippers,
       joints,
     };
   }

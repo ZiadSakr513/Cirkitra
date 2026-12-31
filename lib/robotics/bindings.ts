@@ -16,6 +16,11 @@ import {
 } from "./schema.ts";
 
 export const SERVO_COMPONENT_TYPES = ["servo", "sg90-servo", "mg996r-servo"] as const;
+export const STEPPER_COMPONENT_TYPES = [
+  "stepper-28byj-48",
+  "bipolar-stepper-motor",
+  "nema17-stepper-17hs4401s",
+] as const;
 
 export type RobotJointBindingStatus = "active" | "unwired" | "not-attached" | "unpowered" | "unbound";
 
@@ -49,7 +54,7 @@ export interface RobotJointBinding {
   /** Motor-driven wheel joints: target angular velocity in deg/s. */
   targetVelocityDegPerSec?: number;
   /** Actuator kind backing this joint. */
-  drive?: "servo" | "dcMotor";
+  drive?: "servo" | "dcMotor" | "stepper";
   /** True only for active bindings. */
   enabled: boolean;
   servoAngleDeg: number | null;
@@ -126,6 +131,31 @@ function resolveServoSignal(
 
 export function isServoComponentType(type: string): boolean {
   return (SERVO_COMPONENT_TYPES as readonly string[]).includes(type);
+}
+
+export function isStepperComponentType(type: string): boolean {
+  return (STEPPER_COMPONENT_TYPES as readonly string[]).includes(type);
+}
+
+const DEFAULT_STEPPER_FULL_STEPS: Readonly<Record<string, number>> = {
+  "stepper-28byj-48": 2048,
+  "bipolar-stepper-motor": 200,
+  "nema17-stepper-17hs4401s": 200,
+};
+
+/** Cumulative stepper shaft angle from simulator step counts (unwrapped beyond 360°). */
+export function stepperCumulativeAngleDeg(
+  component: { type: string; properties?: Record<string, unknown> },
+  state: { readings?: Record<string, number> },
+): number | null {
+  const steps = state.readings?.steps;
+  if (typeof steps !== "number" || !Number.isFinite(steps)) return null;
+  const rawSteps = Number(component.properties?.stepsPerRevolution);
+  const stepsPerRevolution = Number.isFinite(rawSteps) && rawSteps > 0
+    ? rawSteps
+    : DEFAULT_STEPPER_FULL_STEPS[component.type] ?? 200;
+  const microstep = Math.max(1, Number(state.readings?.microstep ?? 1) || 1);
+  return (steps * 360) / (stepsPerRevolution * microstep);
 }
 
 function endpointMatchesServo(
@@ -239,6 +269,52 @@ export function resolveRobotJointDrives(
         ...(targetVelocityDegPerSec !== undefined ? { targetVelocityDegPerSec } : {}),
         enabled,
       };
+      continue;
+    }
+    if (actuator.drive === "stepper") {
+      const component = project?.components.find((candidate) => candidate.id === actuator.componentId);
+      const state = snapshot?.componentStates?.[actuator.componentId];
+      let status: RobotJointBindingStatus = "unbound";
+      let enabled = false;
+      let targetDeg = homeTarget;
+      if (project && snapshot && component && isStepperComponentType(component.type)) {
+        if (!state) {
+          status = "not-attached";
+        } else if (!state.powered) {
+          status = "unpowered";
+        } else {
+          const cumulative = stepperCumulativeAngleDeg(component, state);
+          if (cumulative === null) {
+            status = "not-attached";
+          } else {
+            status = "active";
+            if (joint.type === "prismatic") {
+              const meters = home + actuator.direction * cumulative * (actuator.metersPerDeg ?? 0.001);
+              targetDeg = clampNumber(meters, joint.limits.minMeters, joint.limits.maxMeters);
+            } else {
+              const mapped = actuator.offsetDeg + actuator.direction * cumulative;
+              targetDeg = joint.type === "continuous" ? mapped : clampNumber(mapped, joint.limits.minDeg, joint.limits.maxDeg);
+            }
+            enabled = true;
+          }
+        }
+      }
+      const binding: RobotJointBinding = {
+        jointId: joint.id,
+        jointName: joint.name,
+        componentId: actuator.componentId,
+        componentLabel: component?.label ?? null,
+        status,
+        jointType: joint.type,
+        drive: "stepper",
+        targetDeg,
+        enabled,
+        servoAngleDeg: null,
+        servoPin: null,
+      };
+      if (status === "active") activeCount += 1;
+      joints[joint.id] = binding;
+      drives[joint.id] = { targetDeg, enabled };
       continue;
     }
     const signal = resolveServoSignal(project, snapshot, actuator);

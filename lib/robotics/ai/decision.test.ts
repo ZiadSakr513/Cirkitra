@@ -4,7 +4,8 @@ import test from "node:test";
 import type { CircuitProject } from "../../circuit/types.ts";
 import { createDefaultBlinkProject } from "../../circuit/default-project.ts";
 import { createRoboticsArmDemoProject } from "../demo-project.ts";
-import { ARM_3DOF } from "../fixtures.ts";
+import { ARM_3DOF, ROVER_2WD } from "../fixtures.ts";
+import { buildRobotOutputSchema } from "./design.ts";
 import {
   decideRoboticsStage,
   explicitlyExcludesGripper,
@@ -13,6 +14,7 @@ import {
   gripperRequirementForPrompt,
   isArmLikeRobotPrompt,
   isRobotOrMechanismPrompt,
+  listCircuitMotorComponents,
   listCircuitServoComponents,
   robotBindingsCompatible,
   robotServoModelForType,
@@ -105,6 +107,42 @@ test("create decisions generate only for robot prompts with servos and warn when
   assert.equal(silentNoServos.action, "skip");
   assert.equal(silentNoServos.reason, "not-robot-request");
   assert.equal(silentNoServos.warning, undefined);
+});
+
+test("DC-motor-only rover circuits generate robots and expose dc-motor actuator IDs", () => {
+  const roverCircuit = {
+    id: "rover",
+    name: "Rover",
+    board: "arduino-uno",
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Arduino Uno", x: 0, y: 0 },
+      { id: "driver", type: "l298", label: "L298N", x: 100, y: 0 },
+      { id: "left_motor", type: "dc-motor", label: "Left motor", x: 200, y: 0 },
+      { id: "right_motor", type: "dc-motor", label: "Right motor", x: 200, y: 100 },
+    ],
+    connections: [],
+    code: "",
+  } as unknown as CircuitProject;
+  assert.deepEqual(listCircuitMotorComponents(roverCircuit).map((motor) => motor.componentId), ["left_motor", "right_motor"]);
+  assert.deepEqual(listCircuitServoComponents(roverCircuit), []);
+
+  const decision = decideRoboticsStage({ prompt: "Create a 2WD rover with two DC motors.", mode: "create", circuitProject: roverCircuit });
+  assert.equal(decision.action, "generate");
+  assert.equal(decision.reason, "new-robot");
+  assert.equal(decision.motorComponents.length, 2);
+  assert.equal(decision.servoComponents.length, 0);
+  assert.equal(robotBindingsCompatible(ROVER_2WD, roverCircuit), true);
+  assert.equal(robotBindingsCompatible(ARM_3DOF, roverCircuit), false);
+
+  const schema = buildRobotOutputSchema([], decision.motorComponents) as {
+    properties: {
+      robot: { properties: { joints: { items: { properties: { actuator: { properties: { componentId: { enum: string[] } } } } } } } };
+    };
+  };
+  assert.deepEqual(
+    schema.properties.robot.properties.joints.items.properties.actuator.properties.componentId.enum,
+    ["left_motor", "right_motor"],
+  );
 });
 
 test("unrelated edits keep the previous robot and control-only edits do not trigger regeneration", () => {

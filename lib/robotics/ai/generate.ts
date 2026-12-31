@@ -10,7 +10,9 @@ import {
 } from "./design.ts";
 import type {
   GripperRequirement,
+  RobotMotorComponent,
   RobotServoComponent,
+  RobotStepperComponent,
 } from "./decision.ts";
 import {
   validateGeneratedRobot,
@@ -40,6 +42,8 @@ export interface RobotGenerationOptions {
   reason: string;
   gripperRequirement: GripperRequirement;
   servoComponents: readonly RobotServoComponent[];
+  motorComponents?: readonly RobotMotorComponent[];
+  stepperComponents?: readonly RobotStepperComponent[];
   previousRobot?: RoboticsProject;
   provider: RobotJsonProvider;
   probe?: RobotProbe;
@@ -111,13 +115,15 @@ function parseRobotEnvelope(content: string):
 export async function generateRobotForCircuit(options: RobotGenerationOptions): Promise<RobotGenerationResult> {
   const maxRepairs = options.maxRepairAttempts ?? ROBOT_GENERATION_MAX_REPAIR_ATTEMPTS;
   const systemInstruction = robotSystemInstruction();
-  const responseSchema = buildRobotOutputSchema(options.servoComponents);
+  const responseSchema = buildRobotOutputSchema(options.servoComponents, options.motorComponents ?? [], options.stepperComponents ?? []);
   const baseContent = {
     prompt: options.prompt,
     mode: options.action === "edit" ? "edit" as const : "generate" as const,
     reason: options.reason,
     gripperRequirement: options.gripperRequirement,
     servoComponents: options.servoComponents,
+    ...(options.motorComponents ? { motorComponents: options.motorComponents } : {}),
+    ...(options.stepperComponents ? { stepperComponents: options.stepperComponents } : {}),
     ...(options.previousRobot ? { previousRobot: options.previousRobot } : {}),
   };
   let userContent = buildRobotUserContent(baseContent);

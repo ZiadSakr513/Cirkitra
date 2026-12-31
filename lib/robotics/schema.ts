@@ -1,4 +1,5 @@
 import { isMaterialId, type MaterialId } from "./materials.ts";
+import { mat3FromEulerDeg } from "./math.ts";
 import type { ServoModelId } from "./servos.ts";
 import { linkAabb } from "./parts.ts";
 
@@ -10,6 +11,8 @@ export const ROBOTICS_LIMITS = {
   maxJoints: 24,
   maxPartsPerLink: 24,
   maxTotalParts: 200,
+  maxProps: 24,
+  maxPropMassKg: 10,
   maxNameLength: 120,
   maxLinkNameLength: 80,
   maxJointNameLength: 80,
@@ -166,8 +169,8 @@ export interface RobotJointLimits {
 export interface RobotJointActuator {
   /** Circuit component id of the actuator driving this joint. */
   componentId: string;
-  /** Actuator kind: servo (default) or a DC motor component driven by an H-bridge circuit. */
-  drive?: "servo" | "dcMotor";
+  /** Actuator kind: servo (default), dcMotor (H-bridge driven), or stepper (step/dir or phase driver). */
+  drive?: "servo" | "dcMotor" | "stepper";
   direction: 1 | -1;
   /** Joint angle contribution at servo angle 0: jointDeg = offsetDeg + direction * servoDeg. */
   offsetDeg: number;
@@ -295,6 +298,40 @@ export interface RobotSensorBinding {
   jointId: string;
 }
 
+export type RobotPropShape = "box" | "cylinder" | "sphere";
+
+/**
+ * Free (or fixed) world object for grasp tests and obstacles. Props live in
+ * world coordinates and are not part of the robot link tree.
+ */
+export interface RobotProp {
+  id: string;
+  shape: RobotPropShape;
+  /** Box full extents [x, y, z] in meters. */
+  size?: Vec3;
+  /** Sphere/cylinder radius in meters. */
+  radius?: number;
+  /** Cylinder height in meters (local +Z axis). */
+  height?: number;
+  /** Center of the prop in world coordinates at reset (meters). */
+  position: Vec3;
+  /** World-frame rotation in degrees: R = Rz * Ry * Rx. */
+  rotationDeg?: Vec3;
+  /** Optional mass override in kg; otherwise derived from material density. */
+  massKg?: number;
+  /** Optional sliding friction override (default 0.6). */
+  friction?: number;
+  /** Fixed obstacles (walls, tables) are welded to the world instead of free bodies. */
+  fixed?: boolean;
+  material?: MaterialId;
+}
+
+export const PROP_DEFAULTS = {
+  material: "plastic" as MaterialId,
+  friction: 0.6,
+  densityKgM3: 1150,
+} as const;
+
 export interface RoboticsProject {
   schemaVersion: typeof ROBOTICS_SCHEMA_VERSION;
   name: string;
@@ -304,6 +341,8 @@ export interface RoboticsProject {
   sensors?: RobotSensorBinding[];
   /** Mobile robots have a free-floating root body (wheels/chassis move in world space). */
   mobile?: boolean;
+  /** Optional world props (blocks, spheres, cylinders, fixed obstacles). */
+  props?: RobotProp[];
 }
 
 export type RoboticsValidationIssueCode =
@@ -803,7 +842,7 @@ function validateActuator(
     path,
     issues,
   );
-  readOptionalEnum(value, "drive", ["servo", "dcMotor"] as const, path, issues);
+  readOptionalEnum(value, "drive", ["servo", "dcMotor", "stepper"] as const, path, issues);
   readRequiredString(value, "componentId", path, issues, {
     maxLength: ROBOTICS_LIMITS.maxComponentIdLength,
     pattern: COMPONENT_ID_PATTERN,
@@ -982,6 +1021,90 @@ function validateJoint(
   }
 }
 
+function propLowestZ(prop: RobotProp): number {
+  const rotation = mat3FromEulerDeg(prop.rotationDeg ?? [0, 0, 0]);
+  if (prop.shape === "box") {
+    const [sx, sy, sz] = prop.size ?? [0, 0, 0];
+    const extent = Math.abs(rotation[6]) * sx / 2 + Math.abs(rotation[7]) * sy / 2 + Math.abs(rotation[8]) * sz / 2;
+    return prop.position[2] - extent;
+  }
+  if (prop.shape === "cylinder") {
+    const radius = prop.radius ?? 0;
+    const height = prop.height ?? 0;
+    const zAxis = Math.abs(rotation[8]);
+    const extent = zAxis * height / 2 + Math.sqrt(Math.max(0, 1 - zAxis * zAxis)) * radius;
+    return prop.position[2] - extent;
+  }
+  return prop.position[2] - (prop.radius ?? 0);
+}
+
+function validateProp(value: unknown, path: string, issues: RoboticsValidationIssue[]): void {
+  if (!isRecord(value)) {
+    addIssue(issues, "invalid_type", path, "Expected a prop object.", value);
+    return;
+  }
+  checkAllowedKeys(
+    value,
+    ["id", "shape", "size", "radius", "height", "position", "rotationDeg", "massKg", "friction", "fixed", "material"],
+    path,
+    issues,
+  );
+  readRequiredString(value, "id", path, issues, {
+    maxLength: ROBOTICS_LIMITS.maxIdLength,
+    pattern: SLUG_PATTERN,
+    patternLabel: "Prop id must be a lowercase slug (a-z, 0-9, _).",
+  });
+  const shape = readRequiredEnum(value, "shape", ["box", "cylinder", "sphere"] as const, path, issues);
+  const dimension = {
+    exclusiveMin: true,
+    min: ROBOTICS_LIMITS.minPartDimension,
+    max: ROBOTICS_LIMITS.maxPartDimension,
+  } as const;
+  let geometryValid = false;
+  if (shape === "box") {
+    const size = readVec3(value.size, `${path}.size`, issues, { ...dimension, required: true });
+    geometryValid = Boolean(size);
+  } else if (shape === "cylinder") {
+    const radius = readRequiredFinite(value, "radius", path, issues, dimension);
+    const height = readRequiredFinite(value, "height", path, issues, dimension);
+    geometryValid = radius !== undefined && height !== undefined;
+  } else if (shape === "sphere") {
+    const radius = readRequiredFinite(value, "radius", path, issues, dimension);
+    geometryValid = radius !== undefined;
+  }
+  const positionValid = Boolean(readVec3(value.position, `${path}.position`, issues, {
+    required: true,
+    min: -ROBOTICS_LIMITS.maxCoordinateMeters,
+    max: ROBOTICS_LIMITS.maxCoordinateMeters,
+  }));
+  readVec3(value.rotationDeg, `${path}.rotationDeg`, issues, {
+    min: -ROBOTICS_LIMITS.maxPartRotationDeg,
+    max: ROBOTICS_LIMITS.maxPartRotationDeg,
+  });
+  readOptionalFinite(value, "massKg", path, issues, {
+    min: ROBOTICS_LIMITS.minMassKg,
+    max: ROBOTICS_LIMITS.maxPropMassKg,
+  });
+  readOptionalFinite(value, "friction", path, issues, { min: 0, max: ROBOTICS_LIMITS.maxFriction });
+  readOptionalBoolean(value, "fixed", path, issues);
+  if (value.material !== undefined && !isMaterialId(value.material)) {
+    addIssue(issues, "invalid_value", `${path}.material`, "Expected a known material id.", value.material);
+  }
+  if (geometryValid && positionValid && shape && !issues.some((issue) => issue.path === path || issue.path.startsWith(`${path}.`))) {
+    const lowest = propLowestZ(value as unknown as RobotProp);
+    const tolerance = ROBOTICS_LIMITS.groundToleranceMeters;
+    if (Math.abs(lowest) > tolerance) {
+      addIssue(
+        issues,
+        "invalid_value",
+        `${path}.position`,
+        `Prop "${String(value.id)}" must rest on the ground plane (z=0): lowest point is ${lowest.toFixed(4)} m, expected within ±${tolerance} m.`,
+        value.position,
+      );
+    }
+  }
+}
+
 /** Parse and strictly validate a RoboticsProject without touching the circuit. */
 export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
   const issues: RoboticsValidationIssue[] = [];
@@ -990,9 +1113,35 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
     return { success: false, issues };
   }
 
-  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors", "mobile"], "$", issues);
+  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors", "mobile", "props"], "$", issues);
   if (value.mobile !== undefined && typeof value.mobile !== "boolean") {
     addIssue(issues, "invalid_type", "$.mobile", "Expected a boolean.", value.mobile);
+  }
+  if (value.props !== undefined) {
+    if (!Array.isArray(value.props)) {
+      addIssue(issues, "invalid_type", "$.props", "Expected an array of props.", value.props);
+    } else if (value.props.length > ROBOTICS_LIMITS.maxProps) {
+      addIssue(
+        issues,
+        "invalid_value",
+        "$.props",
+        `A robot scene may contain at most ${ROBOTICS_LIMITS.maxProps} props.`,
+        value.props.length,
+      );
+    } else {
+      const seenPropIds = new Set<string>();
+      value.props.forEach((rawProp, index) => {
+        const path = `$.props[${index}]`;
+        validateProp(rawProp, path, issues);
+        if (isRecord(rawProp) && typeof rawProp.id === "string") {
+          if (seenPropIds.has(rawProp.id)) {
+            addIssue(issues, "invalid_value", `${path}.id`, `Duplicate prop id "${rawProp.id}".`, rawProp.id);
+          } else {
+            seenPropIds.add(rawProp.id);
+          }
+        }
+      });
+    }
   }
 
   if (value.schemaVersion !== ROBOTICS_SCHEMA_VERSION) {

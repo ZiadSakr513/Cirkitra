@@ -353,6 +353,9 @@ test("3D Robot tab is a lazy workspace view behind a Schematic/3D Robot switch",
   assert.match(fixturePreview, /TWIN_ARM_TURRET/);
   assert.match(fixturePreview, /ROVER_2WD/);
   assert.match(fixturePreview, /ROVER_4WD/);
+  assert.match(fixturePreview, /GRIPPER_GRASP_TEST/);
+  assert.match(fixturePreview, /MOBILE_MANIPULATOR/);
+  assert.match(fixturePreview, /playGraspDemo/);
 });
 
 test("live robot physics runs MuJoCo in a worker with typed-array telemetry and clean lifecycle", async () => {
@@ -371,7 +374,7 @@ test("live robot physics runs MuJoCo in a worker with typed-array telemetry and 
   assert.match(worker, /new RobotPhysicsSession\(runtime, message\.robot/);
   assert.match(worker, /const TICK_INTERVAL_MS = 4;/);
   assert.match(worker, /session\.metadata\.timeStepSeconds/);
-  assert.match(worker, /post\(message, \[bodyPoseBuffer\.buffer, jointStateBuffer\.buffer\]\)/);
+  assert.match(worker, /post\(message, \[bodyPoseBuffer\.buffer, jointStateBuffer\.buffer, propPoseBuffer\.buffer, gripperStateBuffer\.buffer\]\)/);
   for (const messageType of ["init", "setTargets", "setRunning", "setServoPower", "reset", "shutdown"]) {
     assert.match(worker, new RegExp(`type === "${messageType}"|case "${messageType}"`));
   }
@@ -844,7 +847,7 @@ test("Phase 8 couples servo electrical loads, supply droop, warnings, charts, an
   assert.match(simulation, /actuator\.servo\.maxTorqueNm \* torqueScale/);
   assert.match(simulation, /actuator\.servo\.noLoadSpeedDegPerSec \* speedScale/);
   assert.match(protocol, /angularVelocityRadPerSec/);
-  assert.match(worker, /post\(message, \[bodyPoseBuffer\.buffer, jointStateBuffer\.buffer\]\)/);
+  assert.match(worker, /post\(message, \[bodyPoseBuffer\.buffer, jointStateBuffer\.buffer, propPoseBuffer\.buffer, gripperStateBuffer\.buffer\]\)/);
 
   // Sensor schema, inspector binds, and live project override helpers.
   assert.match(schema, /export interface RobotSensorBinding/);

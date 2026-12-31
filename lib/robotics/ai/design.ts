@@ -1,7 +1,7 @@
 import { MATERIAL_IDS } from "../materials.ts";
 import { ROBOT_PART_KINDS } from "../schema.ts";
 import type { RoboticsProject } from "../schema.ts";
-import type { GripperRequirement, RobotServoComponent } from "./decision.ts";
+import type { GripperRequirement, RobotMotorComponent, RobotServoComponent, RobotStepperComponent } from "./decision.ts";
 
 export const ROBOT_GENERATION_MAX_OUTPUT_TOKENS = 24_576;
 export const ROBOT_GENERATION_MAX_REPAIR_ATTEMPTS = 3;
@@ -121,11 +121,19 @@ export const ROBOT_ARCHETYPES = [
   },
   {
     id: "rover-2wd",
-    title: "2WD differential-drive rover (2 DC motors + caster)",
-    links: "chassis (grounded plate + battery/motor mounts + low-friction caster/foot), left_wheel and right_wheel links (wheel parts with rotationDeg [90,0,0], axle along Y); two continuous wheel joints on the chassis at y=+/-half-track, z=wheel radius",
-    joints: "left_wheel: type continuous, axis [0,1,0], homeDeg 0, no limits, origin [0,+track/2,wheelRadius], actuator {componentId:<left dc-motor id>, drive:\"dcMotor\", direction:1, offsetDeg:0, maxTorqueNm:1.5, maxSpeedDegPerSec:360}; right_wheel: same at y=-track/2 with drive dcMotor",
-    servos: "two dc-motor components wired through H-bridge driver channels (L293D/L298/TB6612/DRV8833); mark the robotics project mobile:true so the chassis root is free; DC-motor joints are not counted as servo components",
+    title: "2WD differential-drive rover (2 DC motors + caster; standard hobby robot-car chassis)",
+    links: "chassis: ONE raised plate [0.24,0.20,0.014] with origin z=0.042 (bottom 0.035 = wheel radius, top 0.049) + front caster (fastener foot radius 0.012 length 0.008 origin [0.10,0,0.004] touching z=0 plus brass standoff radius 0.004 length 0.027 origin [0.10,0,0.0215] joining it to the plate bottom) + small top electronics plate if desired; left_wheel and right_wheel links: ONE wheel part each (radius 0.035, width 0.022, tread street, hub standard, rotationDeg [90,0,0], origin [0,0,0])",
+    joints: "left_wheel_joint: type continuous, axis [0,1,0], homeDeg 0, no limits, origin [-0.04,+0.10,0.035], actuator {componentId:<left dc-motor id>, drive:\"dcMotor\", direction:1, offsetDeg:0, maxTorqueNm:0.9, maxSpeedDegPerSec:240}; right_wheel_joint: same at [-0.04,-0.10,0.035] with the right motor id. Wheel joint z MUST equal the wheel radius 0.035 so the tyres sit on z=0; y=+/-0.10 puts the wheels on the chassis side faces (0.10 = half-width); never place wheels at chassis-plate height or under the plate.",
+    servos: "two dc-motor components wired through H-bridge driver channels (L293D/L298N/TB6612/DRV8833); mark the robotics project mobile:true so the chassis root is free; DC-motor joints are not counted as servo components",
     gripper: "none for a plain rover unless requested",
+  },
+  {
+    id: "stepper-turntable",
+    title: "Stepper-driven rotary turntable / indexing table (1 stepper motor + driver)",
+    links: "base: grounded plate [0.22,0.22,0.012] + pedestal column/bearing disc; turntable: slewing disc (disc radius 0.08-0.10, thickness 0.01, teeth true, holes boltCircle) stacked directly on the base bearing, optional fixture plate on top",
+    joints: "turntable: type continuous, axis [0,0,1], homeDeg 0, no limits, origin at the bearing top centre on the base, actuator {componentId:<stepper motor id>, drive:\"stepper\", direction:1, offsetDeg:0}; an optional Z lead-screw axis is prismatic axis [0,0,1] with drive stepper, offsetDeg 0, metersPerDeg 0.0005-0.002 and home inside limits",
+    servos: "one circuit stepper motor (stepper-28byj-48 with ULN2003 driver, or nema17-stepper-17hs4401s / bipolar-stepper-motor with A4988 or TMC2209 driver); a stepper joint does not consume servo components and must bind its exact motor componentId",
+    gripper: "none unless requested",
   },
   {
     id: "scara-4dof",
@@ -188,7 +196,9 @@ export const ROBOT_BINDING_GUIDANCE = `ACTUATOR BINDINGS
 - actuator.componentId must be one of the exact supplied servo component IDs. Never reuse an ID across joints and grippers, and never invent an ID.
 - actuator.servoModel must match the component type: sg90-servo -> "sg90", mg996r-servo -> "mg996r", servo -> "generic".
 - actuator.direction is 1 or -1. Set actuator.offsetDeg = homeDeg - direction * 90 so that a centered 90-degree servo command maps to the joint's home angle.
-- DC-motor wheels: continuous joints may set actuator.drive = "dcMotor" and a circuit dc-motor componentId (driven through an H-bridge driver) with offsetDeg 0, direction 1/-1, maxTorqueNm 1-2 and maxSpeedDegPerSec 200-400. Motor-driven joints do not consume servo components; set mobile: true on the robot so the chassis root floats freely.
+- DC-motor wheels: continuous joints may set actuator.drive = "dcMotor" and a circuit dc-motor componentId (driven through an H-bridge driver) with offsetDeg 0, direction 1/-1, maxTorqueNm 0.6-2 and maxSpeedDegPerSec 200-400. Motor-driven joints do not consume servo components; set mobile: true on the robot so the chassis root floats freely.
+- When the circuit supplies dc-motor components (with or without servos), bind each driven wheel joint to an exact dc-motor componentId with drive "dcMotor" (never bind a DC motor to a servo joint or to a gripper actuator, and never reuse one motor on two joints). Build a rover per the rover-2wd archetype: chassis root with a grounded caster/foot, left and right wheel parts (rotationDeg [90,0,0]) on continuous joints with axis [0,1,0] at y = +/- half track and z = wheel radius.
+- When the circuit supplies a stepper motor (stepper-28byj-48, bipolar-stepper-motor, nema17-stepper-17hs4401s), bind one rotating joint (turntable, lead-screw Z axis, or pan axis) to its exact componentId with drive "stepper", direction 1 or -1, offsetDeg = homeDeg (so zero steps hold the home pose; offsetDeg 0 for prismatic), and optional metersPerDeg for prismatic screw axes. Stepper joints do not consume servo components; never reuse a stepper motor across joints.
 - Joint IDs and link IDs are lowercase slugs (a-z, 0-9, underscore); component IDs keep their exact supplied case.`;
 
 export const ROBOT_GRIPPER_GUIDANCE = `DEFAULT GRIPPER RULE
@@ -199,8 +209,8 @@ export const ROBOT_GRIPPER_GUIDANCE = `DEFAULT GRIPPER RULE
 
 export const ROBOT_OUTPUT_GUIDANCE = `OUTPUT CONTRACT
 Return one JSON object: { "robot": { "schemaVersion": 1, "name": "...", "links": [...], "joints": [...] }, "explanation": "concise mechanical design summary", "warnings": [] }.
-- Provide 1-${ROBOT_MAX_LINKS} links, at most ${ROBOT_MAX_JOINTS} joints, 1-16 mechanical parts per link, and at most 80 parts total.
-- Every link has at least one part; every joint uses type "revolute".
+- Provide 1-${ROBOT_MAX_LINKS} links, at most ${ROBOT_MAX_JOINTS} joints, 1-24 mechanical parts per link, and at most 200 parts total.
+- Every link has at least one part; every joint uses type "revolute", "continuous", or "prismatic".
 - Use concise readable link/joint names; keep the full design compact and physically plausible.
 - Return only the JSON object, no Markdown fences or prose.`;
 
@@ -424,16 +434,25 @@ const LINK_OUTPUT_SCHEMA = {
   required: ["id", "name", "parts"],
 } as const;
 
-export function buildRobotOutputSchema(servoComponents: readonly RobotServoComponent[]): Record<string, unknown> {
-  const actuatorSchema = servoComponents.length
+export function buildRobotOutputSchema(
+  servoComponents: readonly RobotServoComponent[],
+  motorComponents: readonly RobotMotorComponent[] = [],
+  stepperComponents: readonly RobotStepperComponent[] = [],
+): Record<string, unknown> {
+  const actuatorIds = [
+    ...servoComponents.map((servo) => servo.componentId),
+    ...motorComponents.map((motor) => motor.componentId),
+    ...stepperComponents.map((stepper) => stepper.componentId),
+  ];
+  const actuatorSchema = actuatorIds.length
     ? {
       ...ACTUATOR_OUTPUT_SCHEMA,
       properties: {
         ...ACTUATOR_OUTPUT_SCHEMA.properties,
         componentId: {
           type: "string",
-          enum: servoComponents.map((servo) => servo.componentId),
-          description: "Exact circuit servo component ID bound to this joint.",
+          enum: actuatorIds,
+          description: "Exact circuit servo component ID (or dc-motor component ID when drive is \"dcMotor\") bound to this joint.",
         },
       },
     }
@@ -514,6 +533,8 @@ export interface RobotUserContentOptions {
   reason: string;
   gripperRequirement: GripperRequirement;
   servoComponents: readonly RobotServoComponent[];
+  motorComponents?: readonly RobotMotorComponent[];
+  stepperComponents?: readonly RobotStepperComponent[];
   previousRobot?: RoboticsProject;
   repair?: {
     attempt: number;
@@ -539,6 +560,26 @@ export function buildRobotUserContent(options: RobotUserContentOptions): string 
       type: servo.type,
       requiredServoModel: servo.servoModel,
     })),
+    ...(options.motorComponents && options.motorComponents.length > 0
+      ? {
+        motorComponents: options.motorComponents.map((motor) => ({
+          componentId: motor.componentId,
+          label: motor.label,
+          type: motor.type,
+          drive: "dcMotor",
+        })),
+      }
+      : {}),
+    ...(options.stepperComponents && options.stepperComponents.length > 0
+      ? {
+        stepperComponents: options.stepperComponents.map((stepper) => ({
+          componentId: stepper.componentId,
+          label: stepper.label,
+          type: stepper.type,
+          drive: "stepper",
+        })),
+      }
+      : {}),
     ...(options.previousRobot ? { previousRobot: options.previousRobot } : {}),
     ...(options.repair ? {
       repairAttempt: options.repair.attempt,
@@ -563,8 +604,8 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
   if (/Unknown field|Expected one of/i.test(joined)) {
     instructions.push("Part-field repair: every part may contain only the common fields kind, origin, rotationDeg, material plus fields valid for its own kind. plate: size, cornerRadius, holes(none|corners|grid|slot). disc: radius, thickness, teeth, holes(none|boltCircle|center). link: length, width, thickness, lighteningHoles. bracket: style(u|l|pan-tilt), width, height, depth, thickness. gripper: fingerLength, width, opening, optional actuator{componentId, servoModel, closedAngleDeg, openAngleDeg}. fastener: style(screw|standoff|foot), length, radius. wheel: radius, width, tread(street|offroad), hub(none|standard). rod: length, radius. rail: length, width, height. Remove every unsupported field: fasteners use length/radius, never height; plates use size, never width/height/depth; only grippers use opening; only brackets use bracket styles and height/depth; never add massKg, centerOfMass, inertiaDiagonalKgM2, friction, damping, armature, or frictionLoss overrides.");
   }
-  if (/actuator|servo|componentId|servoModel|offsetDeg|bound/i.test(joined)) {
-    instructions.push("Binding repair: give every joint exactly one actuator, bind every supplied circuit servo component ID exactly once across joint actuators and optional gripper actuators, do not invent or reuse component IDs, set servoModel to match the circuit component type (sg90-servo->sg90, mg996r-servo->mg996r, servo->generic), and set offsetDeg = homeDeg - direction * 90. A gripper actuator uses {componentId, servoModel, closedAngleDeg, openAngleDeg} and must use a spare servo not bound to any joint.");
+  if (/actuator|servo|componentId|servoModel|offsetDeg|bound|dc-motor|dcMotor|mobile/i.test(joined)) {
+    instructions.push("Binding repair: give every joint exactly one actuator, bind every supplied circuit servo component ID exactly once across joint actuators and optional gripper actuators, do not invent or reuse component IDs, set servoModel to match the circuit component type (sg90-servo->sg90, mg996r-servo->mg996r, servo->generic), and set offsetDeg = homeDeg - direction * 90. A gripper actuator uses {componentId, servoModel, closedAngleDeg, openAngleDeg} and must use a spare servo not bound to any joint. Wheel/drivetrain joints bound to a circuit dc-motor component use drive \"dcMotor\", offsetDeg 0, direction 1/-1, and must set mobile: true on the robot; never bind a DC motor to a servo joint or gripper, and never reuse one motor on two joints. Stepper-driven joints use drive \"stepper\" with an exact circuit stepper motor componentId, offsetDeg = homeDeg for rotary joints (0 for prismatic screw axes), direction 1/-1, and never reuse one stepper motor on two joints.");
   }
   if (/gripper/i.test(joined)) {
     instructions.push("Gripper repair: include exactly one gripper part on an end/leaf link for arm-like robots unless the request explicitly excludes a gripper; when excluded, include no gripper parts. If the circuit has one more servo than the robot joints, bind that spare servo on the gripper actuator; if servo count equals joint count, keep the gripper static without an actuator.");
@@ -573,7 +614,10 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
     instructions.push("Geometry repair: keep the single root link's lowest point at z=0 (for example rubber feet plus a base plate), place every joint origin on or inside the parent link geometry with no gap, and make the child link's parts start at or touch the child frame origin (0,0,0). Remember a bracket of height h is centered on its origin (spans z +/- h/2), while a link spans z=0..length; compute the actual surface before placing a joint. All parts in one link must touch or overlap (a turret disc and its shoulder bracket must share a face; no floating brackets). For a shoulder/elbow pitch joint about [0,1,0], orient the supporting U-bracket with rotationDeg [0,0,90] so its ears flank the arm across the pivot axis, and put the joint origin inside the clevis ears (about 72% up the bracket height), not on the outer top edge.");
   }
   if (/limit|homeDeg|homeMeters|axis|revolute|continuous|prismatic|tree|root|cycle|unreachable|duplicate|rail/i.test(joined)) {
-    instructions.push("Structure repair: keep exactly one grounded root link and one connected tree (branched trees allowed), use type \"revolute\" with {minDeg,maxDeg} and homeDeg, \"continuous\" with homeDeg and no limits, or \"prismatic\" with {minMeters,maxMeters} and homeMeters. Non-zero principal axes, valid limits, home inside limits. Orient rail parts along their prismatic axis: X axis rotationDeg [0,90,0], Y axis rotationDeg [90,0,0], Z axis [0,0,0]; never leave X/Y rails vertical.");
+    instructions.push("Structure repair: keep exactly one grounded root link and one connected tree (branched trees allowed), use type \"revolute\" with {minDeg,maxDeg} and homeDeg, \"continuous\" with homeDeg and no limits, or \"prismatic\" with {minMeters,maxMeters} and homeMeters. Non-zero principal axes, valid limits, home inside limits. Orient rail parts along their prismatic axis: X axis rotationDeg [0,90,0], Y axis [90,0,0], Z axis [0,0,0]; never leave X/Y rails vertical.");
+  }
+  if (/wheel|axle|tyre|tire|mobile|rover/i.test(joined)) {
+    instructions.push("Wheel repair: existing wheels must be type \"continuous\" joints with a horizontal axis ([0,1,0] for differential drive), wheel parts rotated rotationDeg [90,0,0] so the wheel cylinder axis lies along the axle, and on a mobile chassis root each wheel joint origin z must equal the wheel radius (for example z=0.035 for a 0.035 m radius wheel) with the wheel touching the outside face of a raised chassis plate (plate centre z = wheelRadius + plateThickness/2 + clearance, caster foot+standoff reaching z=0).");
   }
   if (/MuJoCo|MJCF|probe|compile|finite/i.test(joined)) {
     instructions.push("Physics repair: simplify or fix geometry/mass/inertia so the robot compiles to valid MJCF and remains numerically stable under the short headless MuJoCo probe; keep realistic dimensions and joint limits.");

@@ -14,15 +14,16 @@ import {
   type RobotElectricalSupply,
   type RobotElectricalWarning,
 } from "../lib/robotics/electrical.ts";
-import { clampNumber, radiansToDegrees } from "../lib/robotics/math.ts";
+import { clampNumber, mat3FromEulerDeg, quatFromMat3, radiansToDegrees } from "../lib/robotics/math.ts";
 import {
   ROBOT_BINDING_STATUS_LABELS,
   type RobotJointBinding,
 } from "../lib/robotics/bindings.ts";
-import { gripperActuatorKey, jointHomeValue, jointLimits, type RoboticsProject, type RobotJoint, type Vec3 } from "../lib/robotics/schema.ts";
+import { gripperActuatorKey, jointHomeValue, jointLimits, type RoboticsProject, type RobotJoint, type RobotProp, type Vec3 } from "../lib/robotics/schema.ts";
 import { RobotInspector, type RobotSensorComponentOption } from "./robot-inspector";
 import {
   ROBOT_STATE_FLOATS_PER_BODY,
+  ROBOT_STATE_FLOATS_PER_GRIPPER,
   ROBOT_STATE_FLOATS_PER_JOINT,
 } from "../lib/robotics/simulation.ts";
 import type {
@@ -115,7 +116,9 @@ interface RobotEngine {
 interface RobotViewportDebugApi {
   modelName: string;
   getLinkWorldPoses: () => Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
+  getPropWorldPoses: () => Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
   getGripperOpenFractions: () => Record<string, number>;
+  getGripperStates: () => Record<string, { openFraction: number; targetFraction: number; jawForceN: number; enabled: boolean }>;
 }
 
 interface JointTelemetry {
@@ -130,6 +133,13 @@ interface JointTelemetry {
   linearVelocityMPerSec?: number;
 }
 
+export interface GripperTelemetry {
+  openFraction: number;
+  targetFraction: number;
+  jawForceN: number;
+  enabled: boolean;
+}
+
 export interface RobotViewportTelemetry {
   simTimeSec: number;
   contacts: number;
@@ -138,6 +148,7 @@ export interface RobotViewportTelemetry {
   running: boolean;
   servoPower: boolean;
   joints: Record<string, JointTelemetry>;
+  grippers: Record<string, GripperTelemetry>;
 }
 
 interface ChartPoint {
@@ -157,6 +168,37 @@ function publishRobotViewportDebug(api: RobotViewportDebugApi): void {
 function clearRobotViewportDebug(api: RobotViewportDebugApi): void {
   const target = window as unknown as { __cirkitraRobotViewport?: RobotViewportDebugApi };
   if (target.__cirkitraRobotViewport === api) delete target.__cirkitraRobotViewport;
+}
+
+const PROP_COLORS = {
+  box: 0xc98a4b,
+  cylinder: 0x3f8f9a,
+  sphere: 0xd97706,
+  fixed: 0x64748b,
+} as const;
+
+function createPropGroup(prop: RobotProp): { group: THREE.Group; geometry: THREE.BufferGeometry; material: THREE.Material } {
+  const geometry = prop.shape === "box"
+    ? new THREE.BoxGeometry(prop.size![0], prop.size![1], prop.size![2])
+    : prop.shape === "cylinder"
+      ? new THREE.CylinderGeometry(prop.radius!, prop.radius!, prop.height!, 36).rotateX(Math.PI / 2)
+      : new THREE.SphereGeometry(prop.radius!, 32, 20);
+  const material = new THREE.MeshStandardMaterial({
+    color: prop.fixed ? PROP_COLORS.fixed : PROP_COLORS[prop.shape],
+    roughness: prop.fixed ? 0.85 : 0.62,
+    metalness: 0.04,
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  const group = new THREE.Group();
+  group.name = `prop-${prop.id}`;
+  group.add(mesh);
+  const rotationDeg = prop.rotationDeg ?? [0, 0, 0];
+  const quaternion = quatFromMat3(mat3FromEulerDeg(rotationDeg));
+  group.position.set(prop.position[0], prop.position[1], prop.position[2]);
+  group.quaternion.set(quaternion[1], quaternion[2], quaternion[3], quaternion[0]);
+  return { group, geometry, material };
 }
 
 function normalizeAxis(axis: Vec3): THREE.Vector3 {
@@ -253,6 +295,7 @@ export function RobotViewport({
     running?: boolean;
     playbackSpeed?: number;
     drives?: string;
+    grippers?: string;
     resetToken?: number;
   }>({});
 
@@ -293,6 +336,15 @@ export function RobotViewport({
       .map((jointId) => {
         const drive = drives[jointId];
         return `${jointId}:${drive.enabled ? 1 : 0}:${drive.targetDeg.toFixed(3)}:${(drive.targetVelocityDegPerSec ?? 0).toFixed(3)}:${(drive.torqueScale ?? 1).toFixed(3)}:${(drive.speedScale ?? 1).toFixed(3)}`;
+      })
+      .join("|")
+    : "";
+  const gripperDrivesSignature = grippers
+    ? Object.keys(grippers)
+      .sort()
+      .map((key) => {
+        const drive = grippers[key];
+        return `${key}:${drive.enabled === false ? 0 : 1}:${drive.openFraction.toFixed(4)}`;
       })
       .join("|")
     : "";
@@ -410,6 +462,11 @@ export function RobotViewport({
       worker.postMessage(command);
       sync.drives = drivesSignature;
     }
+    if (grippers && sync.grippers !== gripperDrivesSignature) {
+      const command: RobotPhysicsClientMessage = { type: "setGripperDrives", gripperDrives: grippers };
+      worker.postMessage(command);
+      sync.grippers = gripperDrivesSignature;
+    }
     if (sync.resetToken !== lifecycle.resetToken) {
       const reset: RobotPhysicsClientMessage = { type: "reset" };
       worker.postMessage(reset);
@@ -421,8 +478,13 @@ export function RobotViewport({
         worker.postMessage(command);
         sync.drives = drivesSignature;
       }
+      if (grippers) {
+        const command: RobotPhysicsClientMessage = { type: "setGripperDrives", gripperDrives: grippers };
+        worker.postMessage(command);
+        sync.grippers = gripperDrivesSignature;
+      }
     }
-  }, [lifecycle, drives, drivesSignature, status]);
+  }, [lifecycle, drives, drivesSignature, grippers, gripperDrivesSignature, status]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -499,13 +561,26 @@ export function RobotViewport({
     controls.target.set(0, 0, 0.15);
     controls.update();
 
+    const disposables: Array<{ dispose: () => void }> = [];
     const robotRoot = new THREE.Group();
     robotRoot.name = "robot-root";
     robotRoot.visible = false;
     scene.add(robotRoot);
 
+    const propRoot = new THREE.Group();
+    propRoot.name = "props-root";
+    scene.add(propRoot);
+    const propVisuals: Array<{ id: string; group: THREE.Group }> = [];
+    for (const prop of model.props ?? []) {
+      const visual = createPropGroup(prop);
+      propRoot.add(visual.group);
+      propVisuals.push({ id: prop.id, group: visual.group });
+      disposables.push(visual.geometry, visual.material);
+    }
+
     // Flat link groups are driven directly by MuJoCo world body poses.
     const linkGroups = new Map<string, THREE.Group>();
+    const physicalGripperFractions = new Map<string, number>();
     const gripperVisuals: Array<{
       key: string;
       left: THREE.Object3D;
@@ -539,16 +614,25 @@ export function RobotViewport({
       robotRoot.add(group);
       linkGroups.set(link.id, group);
     }
-    const applyGripperVisuals = () => {
+    const setGripperVisualFraction = (key: string, rawFraction: number) => {
+      const fraction = clampNumber(rawFraction, 0, 1.25);
       for (const visual of gripperVisuals) {
-        const drive = grippersRef.current?.[visual.key];
-        // Standalone previews without circuit drives keep the jaws open.
-        const fraction = clampNumber(drive?.openFraction ?? 1, 0, 1);
+        if (visual.key !== key) continue;
         if (fraction === visual.lastFraction) continue;
         visual.lastFraction = fraction;
         const centerY = visual.closedCenterY + (visual.openCenterY - visual.closedCenterY) * fraction;
         visual.left.position.y = -centerY;
         visual.right.position.y = centerY;
+      }
+    };
+    const applyGripperVisuals = () => {
+      for (const visual of gripperVisuals) {
+        // Physical jaw state from the physics worker wins once available;
+        // circuit drives are only a pre-physics fallback.
+        if (physicalGripperFractions.has(visual.key)) continue;
+        const drive = grippersRef.current?.[visual.key];
+        // Standalone previews without circuit drives keep the jaws open.
+        setGripperVisualFraction(visual.key, drive?.openFraction ?? 1);
       }
     };
     applyGripperVisualsRef.current = applyGripperVisuals;
@@ -568,7 +652,6 @@ export function RobotViewport({
       parentGroup.add(hardware);
     }
 
-    const disposables: Array<{ dispose: () => void }> = [];
     let stageBuilt = false;
     let frameCamera = () => {};
 
@@ -578,7 +661,8 @@ export function RobotViewport({
       sphere.radius = Math.max(sphere.radius, 0.08);
       const center = sphere.center;
       const floorZ = 0;
-      const deckRadius = Math.max(sphere.radius * 1.85, 0.34);
+      const mobileModel = model.mobile === true;
+      const deckRadius = mobileModel ? Math.max(sphere.radius * 4.5, 0.9) : Math.max(sphere.radius * 1.85, 0.34);
 
       const deckGeometry = new THREE.CircleGeometry(deckRadius, 96);
       const deckMaterial = new THREE.MeshStandardMaterial({ color: 0x0c1620, roughness: 0.92, metalness: 0.08 });
@@ -595,7 +679,7 @@ export function RobotViewport({
       scene.add(rim);
       disposables.push(rimGeometry, rimMaterial);
 
-      const grid = new THREE.GridHelper(deckRadius * 2, 20, 0x2b4057, 0x192a3a);
+      const grid = new THREE.GridHelper(deckRadius * 2, mobileModel ? 44 : 20, 0x2b4057, 0x192a3a);
       grid.rotation.x = Math.PI / 2;
       grid.position.set(center.x, center.y, floorZ + 0.0008);
       const gridMaterial = grid.material as THREE.Material;
@@ -691,6 +775,17 @@ export function RobotViewport({
           };
         }
       }
+      const grippers: Record<string, GripperTelemetry> = {};
+      for (let index = 0; index < metadata.grippers.length; index += 1) {
+        const gripper = metadata.grippers[index];
+        const offset = index * ROBOT_STATE_FLOATS_PER_GRIPPER;
+        grippers[gripper.key] = {
+          openFraction: message.gripperStateBuffer[offset],
+          targetFraction: message.gripperStateBuffer[offset + 1],
+          jawForceN: message.gripperStateBuffer[offset + 2],
+          enabled: message.gripperStateBuffer[offset + 3] === 1,
+        };
+      }
       return {
         simTimeSec: message.simTimeSec,
         contacts: message.contacts,
@@ -699,7 +794,21 @@ export function RobotViewport({
         running: message.running,
         servoPower: message.servoPower,
         joints,
+        grippers,
       };
+    };
+
+    const applyPhysicalGripperState = (
+      message: RobotPhysicsStateMessage,
+      metadata: RobotCompilationMetadata,
+    ) => {
+      for (let index = 0; index < metadata.grippers.length; index += 1) {
+        const gripper = metadata.grippers[index];
+        const offset = index * ROBOT_STATE_FLOATS_PER_GRIPPER;
+        const openFraction = message.gripperStateBuffer[offset];
+        physicalGripperFractions.set(gripper.key, openFraction);
+        setGripperVisualFraction(gripper.key, openFraction);
+      }
     };
 
     const applyBodyPoses = (
@@ -715,6 +824,14 @@ export function RobotViewport({
         group.position.set(buffer[offset], buffer[offset + 1], buffer[offset + 2]);
         group.quaternion.set(buffer[offset + 4], buffer[offset + 5], buffer[offset + 6], buffer[offset + 3]);
       }
+      const propBuffer = message.propPoseBuffer;
+      for (let index = 0; index < propVisuals.length && index < metadata.props.length; index += 1) {
+        const group = propVisuals[index].group;
+        const offset = index * ROBOT_STATE_FLOATS_PER_BODY;
+        group.position.set(propBuffer[offset], propBuffer[offset + 1], propBuffer[offset + 2]);
+        group.quaternion.set(propBuffer[offset + 4], propBuffer[offset + 5], propBuffer[offset + 6], propBuffer[offset + 3]);
+      }
+      applyPhysicalGripperState(message, metadata);
       applyGripperVisuals();
     };
 
@@ -745,6 +862,7 @@ export function RobotViewport({
         robotRoot.visible = true;
         robotRoot.updateMatrixWorld(true);
         const bounds = new THREE.Box3().setFromObject(robotRoot);
+        for (const visual of propVisuals) bounds.expandByObject(visual.group);
         buildStage(bounds);
         stageBuilt = true;
         report("ready");
@@ -792,6 +910,7 @@ export function RobotViewport({
       playbackSpeed: lifecycleInit ? lifecycleInit.playbackSpeed : 1,
       targets: lifecycleInit ? {} : effectiveTargets,
       drives: lifecycleInit ? drivesRef.current : undefined,
+      gripperDrives: grippersRef.current,
     };
     worker.postMessage(initMessage);
 
@@ -817,9 +936,41 @@ export function RobotViewport({
         getGripperOpenFractions: () => Object.fromEntries(
           gripperVisuals.map((visual) => [
             visual.key,
-            Number.isFinite(visual.lastFraction) ? visual.lastFraction : 1,
+            physicalGripperFractions.get(visual.key)
+              ?? (Number.isFinite(visual.lastFraction) ? visual.lastFraction : 1),
           ]),
         ),
+        getGripperStates: () => {
+          const metadata = metadataRef.current;
+          const state = latestStateRef.current;
+          if (!metadata || !state) return {};
+          const result: Record<string, { openFraction: number; targetFraction: number; jawForceN: number; enabled: boolean }> = {};
+          for (let index = 0; index < metadata.grippers.length; index += 1) {
+            const offset = index * ROBOT_STATE_FLOATS_PER_GRIPPER;
+            result[metadata.grippers[index].key] = {
+              openFraction: state.gripperStateBuffer[offset],
+              targetFraction: state.gripperStateBuffer[offset + 1],
+              jawForceN: state.gripperStateBuffer[offset + 2],
+              enabled: state.gripperStateBuffer[offset + 3] === 1,
+            };
+          }
+          return result;
+        },
+        getPropWorldPoses: () => {
+          propRoot.updateMatrixWorld(true);
+          const poses: Record<string, { position: Vec3; quaternion: [number, number, number, number] }> = {};
+          for (const visual of propVisuals) {
+            const position = new THREE.Vector3();
+            const quaternion = new THREE.Quaternion();
+            visual.group.getWorldPosition(position);
+            visual.group.getWorldQuaternion(quaternion);
+            poses[visual.id] = {
+              position: [position.x, position.y, position.z],
+              quaternion: [quaternion.w, quaternion.x, quaternion.y, quaternion.z],
+            };
+          }
+          return poses;
+        },
         getLinkWorldPoses: () => {
           robotRoot.updateMatrixWorld(true);
           const poses: Record<string, { position: Vec3; quaternion: [number, number, number, number] }> = {};
@@ -839,8 +990,27 @@ export function RobotViewport({
       publishRobotViewportDebug(debugApi);
     }
 
+    const childLinkIds = new Set(model.joints.map((joint) => joint.childLinkId));
+    const mobileRootLinkId = model.links.find((link) => !childLinkIds.has(link.id))?.id ?? null;
+    const followPoint = new THREE.Vector3();
     let animationFrame = 0;
     const render = () => {
+      // Mobile robots drive in world space; softly track the root body so the
+      // rover stays framed while the user drives it.
+      if (model.mobile === true && mobileRootLinkId) {
+        const rootGroup = linkGroups.get(mobileRootLinkId);
+        if (rootGroup) {
+          rootGroup.getWorldPosition(followPoint);
+          const dx = (followPoint.x - controls.target.x) * 0.08;
+          const dy = (followPoint.y - controls.target.y) * 0.08;
+          if (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6) {
+            controls.target.x += dx;
+            controls.target.y += dy;
+            camera.position.x += dx;
+            camera.position.y += dy;
+          }
+        }
+      }
       controls.update();
       renderer.render(scene, camera);
       animationFrame = requestAnimationFrame(render);

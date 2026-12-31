@@ -4,6 +4,7 @@ import loadMujoco from "@mujoco/mujoco";
 
 import { resolveRobotJointDrives } from "./bindings.ts";
 import { compileRobotToMjcf } from "./compiler.ts";
+import { createRobotElectricalTrackerState, evaluateRobotElectrical } from "./electrical.ts";
 import { ROVER_2WD, ROVER_4WD } from "./fixtures.ts";
 import { safeParseRoboticsProject, type RoboticsProject } from "./schema.ts";
 import { RobotPhysicsSession, type MujocoRuntime } from "./simulation.ts";
@@ -173,6 +174,129 @@ function circuitFromServoOnly(): CircuitProject {
     code: "",
   } as unknown as CircuitProject;
 }
+
+test("2WD rover stalls against a fixed wall prop without penetrating it", () => {
+  const guarded = structuredClone(ROVER_2WD) as RoboticsProject;
+  guarded.props = [
+    { id: "wall", shape: "box", size: [0.02, 0.30, 0.12], position: [0.30, 0, 0.06], fixed: true },
+  ];
+  const parsed = safeParseRoboticsProject(guarded);
+  assert.equal(parsed.success, true, parsed.success ? "" : parsed.issues.map((issue) => `${issue.path}: ${issue.message}`).join("; "));
+
+  const project = roverCircuit(["left_motor", "right_motor"]);
+  const bindings = resolveRobotJointDrives(
+    guarded,
+    project,
+    motorSnapshot({
+      left_motor: { powered: true, direction: "forward", speed: 1 },
+      right_motor: { powered: true, direction: "forward", speed: 1 },
+    }),
+  );
+  const session = new RobotPhysicsSession(runtime, guarded, { drives: bindings.drives });
+  try {
+    for (let step = 0; step < 1600; step += 1) session.step();
+    const arrived = session.getSnapshot().bodies.chassis!.position[0];
+    assert.ok(arrived > 0.10, `rover reaches the wall (x=${arrived.toFixed(3)})`);
+    assert.ok(arrived < 0.20, `rover is stopped by the wall (x=${arrived.toFixed(3)})`);
+    assert.ok(arrived + 0.12 <= 0.29 + 0.005, "chassis does not penetrate the wall");
+    // Keep driving under power: the rover stays pinned against the wall
+    // instead of pushing through it (fixed props cannot be shoved away).
+    for (let step = 0; step < 800; step += 1) session.step();
+    const settled = session.getSnapshot();
+    const pinned = settled.bodies.chassis!.position[0];
+    assert.ok(Math.abs(pinned - arrived) < 0.01, `rover stalls at the wall (moved ${(pinned - arrived).toFixed(4)} m under power)`);
+    assert.ok(pinned < 0.20);
+    assert.ok(Math.abs(settled.props.wall!.position[0] - 0.30) < 1e-6, "fixed wall never moves");
+  } finally {
+    session.dispose();
+  }
+});
+
+test("generated-style sunk wheels are shifted to seat on the floor and misoriented wheels are rejected", async () => {
+  const project = roverCircuit(["left_motor", "right_motor"]);
+  const prompt = "Create a 2WD DC motor rover";
+  const sunk = structuredClone(ROVER_2WD) as RoboticsProject;
+  sunk.joints[0]!.origin = [-0.04, 0.085, 0.0075];
+  sunk.joints[1]!.origin = [-0.04, -0.085, 0.0075];
+  const repaired = await validateGeneratedRobot(sunk, { circuitProject: project, prompt });
+  assert.equal(repaired.ok, true, repaired.ok ? "" : JSON.stringify(repaired.issues));
+  if (repaired.ok) {
+    assert.ok(repaired.warnings.some((warning) => /Shifted wheel joint "left_wheel_joint" vertically/.test(warning)), JSON.stringify(repaired.warnings));
+    const left = repaired.robot.joints.find((joint) => joint.id === "left_wheel_joint")!;
+    const right = repaired.robot.joints.find((joint) => joint.id === "right_wheel_joint")!;
+    assert.ok(Math.abs(left.origin[2] - 0.035) < 1e-6, "left wheel seated at radius height");
+    assert.ok(Math.abs(right.origin[2] - 0.035) < 1e-6, "right wheel seated at radius height");
+    assert.ok(Math.abs(left.origin[1] - 0.085) < 1e-6, "outboard wheel y is not snapped into the chassis");
+  }
+
+  const misoriented = structuredClone(ROVER_2WD) as RoboticsProject;
+  for (const link of misoriented.links) {
+    for (const part of link.parts) {
+      if (part.kind === "wheel") part.rotationDeg = [0, 0, 0];
+    }
+  }
+  const rejected = await validateGeneratedRobot(misoriented, { circuitProject: project, prompt, skipPhysicsProbe: true });
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.ok(rejected.issues.some((issue) => /misoriented.*cylinder axis.*rotationDeg \[90,0,0\]/.test(issue)), JSON.stringify(rejected.issues));
+  }
+
+  const floating = structuredClone(ROVER_2WD) as RoboticsProject;
+  floating.joints[0]!.origin = [-0.04, 0.10, 0.2];
+  const floatingResult = await validateGeneratedRobot(floating, { circuitProject: project, prompt, skipPhysicsProbe: true });
+  assert.equal(floatingResult.ok, false);
+  if (!floatingResult.ok) {
+    assert.ok(floatingResult.issues.some((issue) => /does not seat its 0\.035 m radius wheel/.test(issue)), JSON.stringify(floatingResult.issues));
+  }
+});
+
+test("battery droop derates rover wheel drives and brownout removes torque", () => {
+  const project = roverCircuit(["left_motor", "right_motor"]);
+  const bindings = resolveRobotJointDrives(
+    ROVER_2WD,
+    project,
+    motorSnapshot({
+      left_motor: { powered: true, direction: "forward", speed: 1 },
+      right_motor: { powered: true, direction: "forward", speed: 1 },
+    }),
+  );
+  const telemetry = {
+    simTimeSec: 0.5,
+    joints: {
+      left_wheel_joint: { angleDeg: 0, targetDeg: 0, torqueNm: 0.2, angularVelocityRadPerSec: 0, enabled: true },
+      right_wheel_joint: { angleDeg: 0, targetDeg: 0, torqueNm: 0.2, angularVelocityRadPerSec: 0, enabled: true },
+    },
+  };
+  const weak = evaluateRobotElectrical({
+    robot: ROVER_2WD,
+    drives: bindings.drives,
+    supplies: {
+      left_wheel_joint: { available: true, voltageV: 4.2 },
+      right_wheel_joint: { available: true, voltageV: 4.2 },
+    },
+    telemetry,
+    tracker: createRobotElectricalTrackerState(),
+  });
+  const weakReading = weak.readings.left_wheel_joint!;
+  assert.ok(weakReading.torqueScale > 0 && weakReading.torqueScale < 0.8, `weak supply scales torque (got ${weakReading.torqueScale.toFixed(3)})`);
+  assert.equal(weakReading.speedScale, weakReading.torqueScale);
+  assert.ok(weak.warnings.some((warning) => warning.code === "ROBOT_WEAK_SUPPLY"));
+
+  const dead = evaluateRobotElectrical({
+    robot: ROVER_2WD,
+    drives: bindings.drives,
+    supplies: {
+      left_wheel_joint: { available: true, voltageV: 3.4 },
+      right_wheel_joint: { available: true, voltageV: 3.4 },
+    },
+    telemetry,
+    tracker: createRobotElectricalTrackerState(),
+  });
+  assert.equal(dead.readings.left_wheel_joint!.torqueScale, 0, "brownout removes drive torque");
+  assert.ok(dead.warnings.some((warning) => warning.code === "ROBOT_SERVO_BROWNOUT"));
+  assert.equal(dead.loads.length, 2);
+  assert.deepEqual(dead.loads.map((load) => load.componentId).sort(), ["left_motor", "right_motor"]);
+});
 
 test("4WD rover drives straight with four DC motors", () => {
   const project = roverCircuit(["front_left_motor", "front_right_motor", "rear_left_motor", "rear_right_motor"]);

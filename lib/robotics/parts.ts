@@ -82,7 +82,12 @@ export type GripperDimensions = {
   palmLength: number;
   jawLength: number;
   palmX: number;
+  /** Jaw center offset when fully open (also the collision-bounds position). */
   jawCenterY: number;
+  /** Jaw center offset when fully closed (jaws nearly touching). */
+  closedCenterY: number;
+  /** Maximum per-jaw sliding travel from closed to fully open (meters). */
+  jawTravel: number;
 };
 
 export function resolveGripperDimensions(part: Extract<RobotPart, { kind: "gripper" }>): GripperDimensions {
@@ -95,6 +100,8 @@ export function resolveGripperDimensions(part: Extract<RobotPart, { kind: "gripp
   const opening = Math.min(Math.max(0, requestedOpening), maxOpening);
   const palmLength = fingerLength * 0.35;
   const jawLength = fingerLength * 0.65;
+  const closedCenterY = jawThickness / 2 + 0.0008;
+  const jawTravel = opening / 2;
   return {
     fingerLength,
     width,
@@ -104,8 +111,71 @@ export function resolveGripperDimensions(part: Extract<RobotPart, { kind: "gripp
     palmLength,
     jawLength,
     palmX: 0.036,
-    jawCenterY: opening / 2 + jawThickness / 2,
+    jawCenterY: closedCenterY + jawTravel,
+    closedCenterY,
+    jawTravel,
   };
+}
+
+/** Nominal gripper jaw force per jaw for a servo torque (rack-and-pinion lever arm). */
+export const GRIPPER_JAW_LEVER_ARM_M = 0.012;
+export const GRIPPER_JAW_FRICTION = 1.1;
+
+export interface GripperJawSpec {
+  sign: 1 | -1;
+  /** Jaw body origin in the link frame when the jaws are fully closed. */
+  closedOrigin: Vec3;
+  /** Jaw body orientation in the link frame (equals the part rotation). */
+  quaternion: Quat;
+  /** Unit slide axis in the jaw body frame pointing outward from the gripper centre. */
+  axis: Vec3;
+  /** Collision/jaw box size in the jaw body frame. */
+  size: Vec3;
+  /** Maximum slide travel from closed to fully open (meters). */
+  travel: number;
+  /** Mass of the jaw derived from jaw material density. */
+  massKg: number;
+  friction: number;
+}
+
+/** Palm-only collision shape of a gripper part in the link frame. */
+export function gripperPalmShape(part: Extract<RobotPart, { kind: "gripper" }>): CollisionShape {
+  const dims = resolveGripperDimensions(part);
+  const translation = part.origin ?? [0, 0, 0];
+  const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
+  return {
+    type: "box",
+    size: [dims.palmX, dims.width, dims.palmLength],
+    origin: vecAdd(translation, mat3Vec(rotation, [0, 0, dims.palmLength / 2])),
+    quaternion: quatFromMat3(rotation),
+  };
+}
+
+/**
+ * Physical jaw bodies for an actuated gripper. Each jaw slides along the
+ * part-local +/-Y axis; sign=+1 is the +Y jaw ("right"), sign=-1 the -Y jaw.
+ */
+export function gripperJawSpecs(part: Extract<RobotPart, { kind: "gripper" }>): GripperJawSpec[] {
+  const dims = resolveGripperDimensions(part);
+  const translation = part.origin ?? [0, 0, 0];
+  const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
+  const quaternion = quatFromMat3(rotation);
+  const jawMaterial = MATERIALS.aluminum;
+  const jawZ = dims.palmLength + dims.jawLength / 2;
+  const size: Vec3 = [dims.jawWidthX, dims.jawThickness, dims.jawLength];
+  const massKg = jawMaterial.densityKgM3 * size[0] * size[1] * size[2];
+  return ([-1, 1] as const).map((sign) => ({
+    sign,
+    closedOrigin: vecAdd(translation, mat3Vec(rotation, [0, sign * dims.closedCenterY, jawZ])),
+    quaternion,
+    // The jaw body shares the part rotation, so the outward part-local +/-Y
+    // direction is simply [0, sign, 0] in both part and jaw body coordinates.
+    axis: [0, sign, 0] as Vec3,
+    size,
+    travel: dims.jawTravel,
+    massKg,
+    friction: GRIPPER_JAW_FRICTION,
+  }));
 }
 
 export function defaultPartMaterial(part: RobotPart): MaterialId {

@@ -1,19 +1,29 @@
-import { vecScale } from "./math.ts";
+import { MATERIALS, type MaterialId } from "./materials.ts";
+import { mat3FromEulerDeg, quatFromMat3, vecScale, type Quat } from "./math.ts";
 import {
   computeLinkPhysical,
+  GRIPPER_JAW_LEVER_ARM_M,
+  gripperJawSpecs,
+  gripperPalmShape,
   partCollisionShapes,
+  resolveGripperDimensions,
+  type CollisionShape,
   type InertiaTensor,
   type LinkPhysical,
   type RobotPhysicalSummary,
 } from "./parts.ts";
 import {
+  PROP_DEFAULTS,
   ROBOTICS_SCHEMA_VERSION,
   RoboticsValidationError,
+  gripperActuatorKey,
   prismaticActuatorMapping,
   safeParseRoboticsProject,
   type RoboticsProject,
   type RobotJoint,
   type RobotJointType,
+  type RobotPart,
+  type RobotPropShape,
   type Vec3,
 } from "./schema.ts";
 import { resolveServoSpec, type EffectiveServoSpec, type ServoModelId } from "./servos.ts";
@@ -108,6 +118,50 @@ export interface CompiledRobotJoint {
   actuator: CompiledRobotActuator | null;
 }
 
+/** Physical jaws compiled for an actuated gripper part. */
+export interface CompiledRobotGripper {
+  /** Stable key matching gripperActuatorKey(linkId, partIndex). */
+  key: string;
+  linkId: string;
+  partIndex: number;
+  /** Jaw body names ordered [negative-Y jaw, positive-Y jaw]. */
+  bodyNames: [string, string];
+  jointNames: [string, string];
+  qposIndices: [number, number];
+  dofIndices: [number, number];
+  motorNames: [string, string];
+  actuatorIndices: [number, number];
+  travelMeters: number;
+  closedCenterY: number;
+  openCenterY: number;
+  /** Maximum closing force per jaw at rated servo torque. */
+  jawForceLimitN: number;
+  /** No-load jaw linear speed per jaw at rated servo speed (m/s). */
+  noLoadSpeedMPerSec: number;
+  componentId: string;
+  requestedServoModel: ServoModelId;
+  servo: EffectiveServoSpec;
+}
+
+export interface CompiledRobotProp {
+  id: string;
+  bodyName: string;
+  geomName: string;
+  shape: RobotPropShape;
+  size?: Vec3;
+  radius?: number;
+  height?: number;
+  position: Vec3;
+  quaternion: Quat;
+  rotationDeg: Vec3;
+  massKg: number;
+  friction: number;
+  fixed: boolean;
+  material: MaterialId;
+  /** Start of this free prop's 7-value qpos block; null for fixed props. */
+  qposIndex: number | null;
+}
+
 export interface RobotCompilationMetadata {
   schemaVersion: number;
   modelName: string;
@@ -117,8 +171,12 @@ export interface RobotCompilationMetadata {
   mobile: boolean;
   bodies: CompiledRobotBody[];
   joints: CompiledRobotJoint[];
+  /** Actuated gripper jaw bodies/motors, in actuator order. */
+  grippers: CompiledRobotGripper[];
+  /** Free or fixed world props. */
+  props: CompiledRobotProp[];
   keyframeName: string | null;
-  /** Home joint angles in radians indexed by qposIndex. */
+  /** Home qpos values indexed by qposIndex (joint values, free-root pose, jaw travels, prop poses). */
   homeQposRad: number[];
   totalMassKg: number;
   physical: RobotPhysicalSummary;
@@ -238,6 +296,41 @@ export function compileRobotToMjcf(
   let qposCursor = mobile ? 7 : 0;
   let dofCursor = mobile ? 6 : 0;
   let actuatorCursor = 0;
+  const grippers: CompiledRobotGripper[] = [];
+  const props: CompiledRobotProp[] = [];
+  const motorLines: string[] = [];
+  const jawHomeValues: Array<{ index: number; value: number }> = [];
+
+  const registerMotor = (motorName: string, jointName: string, limit: number): number => {
+    const index = actuatorCursor;
+    actuatorCursor += 1;
+    motorLines.push(
+      `<motor name="${motorName}" joint="${jointName}" gear="1" ctrllimited="true" ctrlrange="${formatNumber(-limit)} ${formatNumber(limit)}"/>`,
+    );
+    return index;
+  };
+
+  const emitGeom = (
+    indent: string,
+    geomName: string,
+    shape: CollisionShape,
+    friction: number,
+    contype: number,
+    conaffinity: number,
+    massKg?: number,
+  ) => {
+    const frictionText = `${formatNumber(friction)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionHz)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionRoll)}`;
+    const massAttr = massKg !== undefined ? ` mass="${formatNumber(massKg)}"` : "";
+    if (shape.type === "box") {
+      worldLines.push(
+        `${indent}<geom name="${geomName}" type="box" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${vecText(vecScale(shape.size, 0.5) as Vec3)}"${massAttr} contype="${contype}" conaffinity="${conaffinity}" friction="${frictionText}"/>`,
+      );
+    } else {
+      worldLines.push(
+        `${indent}<geom name="${geomName}" type="cylinder" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${formatNumber(shape.radius)} ${formatNumber(shape.height / 2)}"${massAttr} contype="${contype}" conaffinity="${conaffinity}" friction="${frictionText}"/>`,
+      );
+    }
+  };
 
   const renderLink = (linkId: string, incomingJoint: RobotJoint | null, depth: number) => {
     const link = linkById.get(linkId);
@@ -279,9 +372,10 @@ export function compileRobotToMjcf(
           maxSpeedDegPerSec: binding.maxSpeedDegPerSec,
         });
         const linearMapping = isPrismatic ? prismaticActuatorMapping(binding, homeMeters) : { metersPerDeg: 0, offsetMeters: 0 };
+        const motorName = `motor_${incomingJoint.id}`;
         compiledActuator = {
-          actuatorIndex: actuatorCursor,
-          motorName: `motor_${incomingJoint.id}`,
+          actuatorIndex: registerMotor(motorName, jointNameForBody, servo.maxTorqueNm),
+          motorName,
           componentId: binding.componentId,
           direction: binding.direction,
           offsetDeg: binding.offsetDeg,
@@ -291,7 +385,6 @@ export function compileRobotToMjcf(
           servo,
           controlRangeNm: [-servo.maxTorqueNm, servo.maxTorqueNm],
         };
-        actuatorCursor += 1;
       }
 
       const limitsDeg = incomingJoint.type === "continuous"
@@ -353,23 +446,92 @@ export function compileRobotToMjcf(
     const geomConaffinity = isRootLink
       ? ROBOTICS_COMPILE_DEFAULTS.baseConaffinity
       : ROBOTICS_COMPILE_DEFAULTS.robotConaffinity;
+    const actuatedGripperParts: Array<{ part: Extract<RobotPart, { kind: "gripper" }>; partIndex: number }> = [];
     for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
-      const shapes = partCollisionShapes(parts[partIndex]);
+      const part = parts[partIndex];
+      if (part.kind === "gripper" && part.actuator) {
+        // Actuated grippers compile their jaws as separate sliding bodies; the
+        // parent link keeps only the palm so the jaws can pinch objects.
+        actuatedGripperParts.push({ part, partIndex });
+        const geomName = `geom_${link.id}_${partIndex}_0`;
+        geomNames.push(geomName);
+        emitGeom(childIndent, geomName, gripperPalmShape(part), physicalLink.friction, geomContype, geomConaffinity);
+        continue;
+      }
+      const shapes = partCollisionShapes(part);
       for (let shapeIndex = 0; shapeIndex < shapes.length; shapeIndex += 1) {
-        const shape = shapes[shapeIndex];
         const geomName = `geom_${link.id}_${partIndex}_${shapeIndex}`;
         geomNames.push(geomName);
-        const friction = `${formatNumber(physicalLink.friction)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionHz)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionRoll)}`;
-        if (shape.type === "box") {
-          worldLines.push(
-            `${childIndent}<geom name="${geomName}" type="box" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${vecText(vecScale(shape.size, 0.5) as Vec3)}" contype="${geomContype}" conaffinity="${geomConaffinity}" friction="${friction}"/>`,
-          );
-        } else {
-          worldLines.push(
-            `${childIndent}<geom name="${geomName}" type="cylinder" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${formatNumber(shape.radius)} ${formatNumber(shape.height / 2)}" contype="${geomContype}" conaffinity="${geomConaffinity}" friction="${friction}"/>`,
-          );
-        }
+        emitGeom(childIndent, geomName, shapes[shapeIndex], physicalLink.friction, geomContype, geomConaffinity);
       }
+    }
+
+    for (const { part, partIndex } of actuatedGripperParts) {
+      const actuator = part.actuator!;
+      const dims = resolveGripperDimensions(part);
+      const requestedServoModel = actuator.servoModel ?? DEFAULT_SERVO_MODEL;
+      const servo = resolveServoSpec(requestedServoModel, {});
+      const jawForceLimitN = servo.maxTorqueNm / GRIPPER_JAW_LEVER_ARM_M;
+      const noLoadSpeedMPerSec = (servo.noLoadSpeedDegPerSec * Math.PI / 180) * GRIPPER_JAW_LEVER_ARM_M;
+      const jawSpecs = gripperJawSpecs(part); // [-Y jaw, +Y jaw]
+      const key = gripperActuatorKey(link.id, partIndex);
+      const baseName = `gripper_${link.id}_${partIndex}`;
+      const bodyNames: string[] = [];
+      const jointNames: string[] = [];
+      const qposIndices: number[] = [];
+      const dofIndices: number[] = [];
+      const motorNames: string[] = [];
+      const actuatorIndices: number[] = [];
+      for (const jaw of jawSpecs) {
+        const signName = jaw.sign > 0 ? "pos" : "neg";
+        const jawBodyName = `${baseName}_jaw_${signName}`;
+        const jawJointName = `joint_${jawBodyName}`;
+        const jawMotorName = `motor_${jawBodyName}`;
+        const jawIndent = `${childIndent}  `;
+        const jawQpos = qposCursor;
+        const jawDof = dofCursor;
+        qposCursor += 1;
+        dofCursor += 1;
+        const motorIndex = registerMotor(jawMotorName, jawJointName, jawForceLimitN);
+        jawHomeValues.push({ index: jawQpos, value: jaw.travel });
+        const [jx, jy, jz] = jaw.size;
+        const massKg = jaw.massKg;
+        const ixx = (massKg * (jy * jy + jz * jz)) / 12;
+        const iyy = (massKg * (jx * jx + jz * jz)) / 12;
+        const izz = (massKg * (jx * jx + jy * jy)) / 12;
+        worldLines.push(
+          `${childIndent}<body name="${jawBodyName}" pos="${vecText(jaw.closedOrigin)}" quat="${quatText(jaw.quaternion)}">`,
+          `${jawIndent}<joint name="${jawJointName}" type="slide" axis="${vecText(jaw.axis)}" limited="true" range="0 ${formatNumber(jaw.travel)}" damping="0.05" armature="0.002" frictionloss="0.002"/>`,
+          `${jawIndent}<inertial pos="0 0 0" mass="${formatNumber(massKg)}" diaginertia="${formatNumber(ixx)} ${formatNumber(iyy)} ${formatNumber(izz)}"/>`,
+          `${jawIndent}<geom name="geom_${jawBodyName}" type="box" pos="0 0 0" size="${vecText(vecScale(jaw.size, 0.5) as Vec3)}" contype="${ROBOTICS_COMPILE_DEFAULTS.robotContype}" conaffinity="${ROBOTICS_COMPILE_DEFAULTS.robotConaffinity}" friction="${formatNumber(jaw.friction)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionHz)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionRoll)}"/>`,
+          `${childIndent}</body>`,
+        );
+        bodyNames.push(jawBodyName);
+        jointNames.push(jawJointName);
+        qposIndices.push(jawQpos);
+        dofIndices.push(jawDof);
+        motorNames.push(jawMotorName);
+        actuatorIndices.push(motorIndex);
+      }
+      grippers.push({
+        key,
+        linkId: link.id,
+        partIndex,
+        bodyNames: [bodyNames[0], bodyNames[1]],
+        jointNames: [jointNames[0], jointNames[1]],
+        qposIndices: [qposIndices[0], qposIndices[1]],
+        dofIndices: [dofIndices[0], dofIndices[1]],
+        motorNames: [motorNames[0], motorNames[1]],
+        actuatorIndices: [actuatorIndices[0], actuatorIndices[1]],
+        travelMeters: dims.jawTravel,
+        closedCenterY: dims.closedCenterY,
+        openCenterY: dims.jawCenterY,
+        jawForceLimitN,
+        noLoadSpeedMPerSec,
+        componentId: actuator.componentId,
+        requestedServoModel,
+        servo,
+      });
     }
 
     bodies.push({
@@ -393,19 +555,98 @@ export function compileRobotToMjcf(
 
   renderLink(rootLink.id, null, 2);
 
-  const actuatorLines: string[] = [];
-  for (const joint of joints) {
-    if (!joint.actuator) continue;
-    const limit = joint.actuator.servo.maxTorqueNm;
-    actuatorLines.push(
-      `    <motor name="${joint.actuator.motorName}" joint="${joint.jointName}" gear="1" ctrllimited="true" ctrlrange="${formatNumber(-limit)} ${formatNumber(limit)}"/>`,
+  // World props are emitted after the robot tree so their free-joint qpos
+  // blocks (7 values each) follow all robot joints.
+  for (const prop of project.props ?? []) {
+    const rotationDeg: Vec3 = prop.rotationDeg ? [...prop.rotationDeg] as Vec3 : [0, 0, 0];
+    const quaternion = quatFromMat3(mat3FromEulerDeg(rotationDeg));
+    const material = prop.material ?? PROP_DEFAULTS.material;
+    const friction = prop.friction ?? PROP_DEFAULTS.friction;
+    const density = MATERIALS[material].densityKgM3;
+    const bodyName = `prop_${prop.id}`;
+    const geomName = `geom_prop_${prop.id}`;
+    const fixed = prop.fixed === true;
+    let volume = 0;
+    let sizeAttr: string;
+    let typeAttr: string;
+    let unitInertia: Vec3;
+    if (prop.shape === "box") {
+      const size = prop.size!;
+      volume = size[0] * size[1] * size[2];
+      typeAttr = "box";
+      sizeAttr = vecText(vecScale(size, 0.5) as Vec3);
+      unitInertia = [
+        (size[1] * size[1] + size[2] * size[2]) / 12,
+        (size[0] * size[0] + size[2] * size[2]) / 12,
+        (size[0] * size[0] + size[1] * size[1]) / 12,
+      ];
+    } else if (prop.shape === "cylinder") {
+      const radius = prop.radius!;
+      const height = prop.height!;
+      volume = Math.PI * radius * radius * height;
+      typeAttr = "cylinder";
+      sizeAttr = `${formatNumber(radius)} ${formatNumber(height / 2)}`;
+      const side = (3 * radius * radius + height * height) / 12;
+      unitInertia = [side, side, (radius * radius) / 2];
+    } else {
+      const radius = prop.radius!;
+      volume = (4 / 3) * Math.PI * radius * radius * radius;
+      typeAttr = "sphere";
+      sizeAttr = formatNumber(radius);
+      const sphereUnit = (2 / 5) * radius * radius;
+      unitInertia = [sphereUnit, sphereUnit, sphereUnit];
+    }
+    const massKg = prop.massKg ?? volume * density;
+    const propInertia = vecScale(unitInertia, massKg);
+    const propLines: string[] = [
+      `  <body name="${bodyName}" pos="${vecText(prop.position)}" quat="${quatText(quaternion)}">`,
+    ];
+    let qposIndex: number | null = null;
+    if (!fixed) {
+      qposIndex = qposCursor;
+      qposCursor += 7;
+      propLines.push(`    <freejoint name="free_${bodyName}"/>`);
+    }
+    propLines.push(
+      `    <inertial pos="0 0 0" mass="${formatNumber(massKg)}" diaginertia="${vecText(propInertia)}"/>`,
+      `    <geom name="${geomName}" type="${typeAttr}" pos="0 0 0" size="${sizeAttr}" contype="2" conaffinity="3" friction="${formatNumber(friction)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionHz)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionRoll)}"/>`,
+      `  </body>`,
     );
+    worldLines.push(...propLines);
+    props.push({
+      id: prop.id,
+      bodyName,
+      geomName,
+      shape: prop.shape,
+      ...(prop.size ? { size: [...prop.size] as Vec3 } : {}),
+      ...(prop.radius !== undefined ? { radius: prop.radius } : {}),
+      ...(prop.height !== undefined ? { height: prop.height } : {}),
+      position: [...prop.position] as Vec3,
+      quaternion,
+      rotationDeg,
+      massKg,
+      friction,
+      fixed,
+      material,
+      qposIndex,
+    });
   }
 
   const homeQposRad: number[] = new Array(qposCursor).fill(0);
   if (mobile) homeQposRad[3] = 1;
   for (const joint of joints) homeQposRad[joint.qposIndex] = joint.homeValue;
-  const keyframeName = joints.length > 0 || mobile ? "home" : null;
+  for (const jaw of jawHomeValues) homeQposRad[jaw.index] = jaw.value;
+  for (const prop of props) {
+    if (prop.qposIndex === null) continue;
+    homeQposRad[prop.qposIndex] = prop.position[0];
+    homeQposRad[prop.qposIndex + 1] = prop.position[1];
+    homeQposRad[prop.qposIndex + 2] = prop.position[2];
+    homeQposRad[prop.qposIndex + 3] = prop.quaternion[0];
+    homeQposRad[prop.qposIndex + 4] = prop.quaternion[1];
+    homeQposRad[prop.qposIndex + 5] = prop.quaternion[2];
+    homeQposRad[prop.qposIndex + 6] = prop.quaternion[3];
+  }
+  const keyframeName = joints.length > 0 || mobile || props.some((prop) => prop.qposIndex !== null) ? "home" : null;
 
   const lines: string[] = [
     `<mujoco model="${escapeXmlAttribute(project.name)}">`,
@@ -436,8 +677,8 @@ export function compileRobotToMjcf(
     lines.push(`  </contact>`);
   }
 
-  if (actuatorLines.length > 0) {
-    lines.push(`  <actuator>`, ...actuatorLines, `  </actuator>`);
+  if (motorLines.length > 0) {
+    lines.push(`  <actuator>`, ...motorLines.map((line) => `    ${line}`), `  </actuator>`);
   }
   if (keyframeName) {
     lines.push(
@@ -457,6 +698,8 @@ export function compileRobotToMjcf(
     mobile,
     bodies,
     joints,
+    grippers,
+    props,
     keyframeName,
     homeQposRad,
     totalMassKg,

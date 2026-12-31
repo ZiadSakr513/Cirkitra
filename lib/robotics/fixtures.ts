@@ -748,6 +748,198 @@ const ROVER_4WD: RoboticsProject = {
   ],
 };
 
+/**
+ * Phase 9B proof: prismatic lift carriage with a downward-facing physical
+ * gripper (servo-driven sliding jaws) and a free wooden block prop. Closing
+ * the jaws pinches the block, lifting the carriage picks it up, and opening
+ * the jaws releases it.
+ */
+const GRIPPER_GRASP_TEST: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "Gripper Grasp Test",
+  links: [
+    {
+      id: "base",
+      name: "Press frame",
+      parts: [
+        { kind: "plate", size: [0.20, 0.16, 0.014], cornerRadius: 0.008, holes: "grid", material: "aluminum", origin: [0, 0, 0.007] },
+        { kind: "plate", size: [0.04, 0.04, 0.10], cornerRadius: 0.004, holes: "none", material: "aluminum", origin: [-0.075, 0, 0.064] },
+        { kind: "plate", size: [0.16, 0.045, 0.016], cornerRadius: 0.004, holes: "none", material: "aluminum", origin: [0, 0, 0.122] },
+        { kind: "rail", length: 0.11, width: 0.024, height: 0.012, material: "steel", rotationDeg: [0, 90, 0], origin: [0.005, 0, 0.136] },
+      ],
+    },
+    {
+      id: "lift_carriage",
+      name: "Lift carriage and gripper",
+      parts: [
+        { kind: "plate", size: [0.09, 0.06, 0.016], cornerRadius: 0.004, holes: "corners", material: "aluminum", origin: [0.035, 0, 0.008] },
+        { kind: "plate", size: [0.016, 0.012, 0.092], cornerRadius: 0.002, holes: "none", material: "steel", origin: [0.07, 0, -0.028] },
+        {
+          kind: "gripper",
+          fingerLength: 0.065,
+          width: 0.06,
+          opening: 0.03,
+          material: "plastic",
+          origin: [0.07, 0, -0.074],
+          rotationDeg: [180, 0, 0],
+          actuator: { componentId: "servo_jaws", servoModel: "sg90", closedAngleDeg: 0, openAngleDeg: 180 },
+        },
+      ],
+    },
+  ],
+  joints: [
+    {
+      id: "lift",
+      name: "Lift axis",
+      type: "prismatic",
+      parentLinkId: "base",
+      childLinkId: "lift_carriage",
+      origin: [0.06, 0, 0.142],
+      axis: [0, 0, 1],
+      limits: { minMeters: 0, maxMeters: 0.10 },
+      homeMeters: 0,
+      damping: 0.05,
+      armature: 0.02,
+      frictionLoss: 0.01,
+      actuator: {
+        componentId: "servo_lift",
+        direction: 1,
+        offsetDeg: 0,
+        metersPerDeg: 0.001,
+        offsetMeters: -0.09,
+        servoModel: "generic",
+        maxTorqueNm: 30,
+      },
+    },
+  ],
+  props: [
+    {
+      id: "block",
+      shape: "box",
+      size: [0.026, 0.022, 0.03],
+      position: [0.13, 0, 0.015],
+      massKg: 0.04,
+      friction: 0.7,
+      material: "plastic",
+    },
+  ],
+};
+
+/**
+ * Phase 9B proof: 2WD differential rover chassis carrying a 3-DOF arm with an
+ * actuated gripper (two DC motor wheels + waist/shoulder/elbow + gripper servo).
+ */
+const MOBILE_MANIPULATOR: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "Mobile Manipulator",
+  mobile: true,
+  links: [
+    {
+      id: "chassis",
+      name: "Rover chassis",
+      parts: [
+        { kind: "plate", size: [0.26, 0.20, 0.014], cornerRadius: 0.01, holes: "grid", material: "plastic", origin: [0, 0, 0.042] },
+        { kind: "fastener", style: "foot", radius: 0.012, length: 0.008, material: "rubber", origin: [0.10, 0, 0.004] },
+        { kind: "fastener", style: "standoff", radius: 0.004, length: 0.027, material: "brass", origin: [0.10, 0, 0.0215] },
+        { kind: "plate", size: [0.14, 0.14, 0.008], cornerRadius: 0.006, holes: "corners", material: "aluminum", origin: [0, 0, 0.053] },
+        { kind: "disc", radius: 0.042, thickness: 0.008, holes: "boltCircle", material: "aluminum", origin: [0, 0, 0.061] },
+      ],
+    },
+    driveWheelLink("left_wheel", "Left drive wheel"),
+    driveWheelLink("right_wheel", "Right drive wheel"),
+    {
+      id: "turret",
+      name: "Turret and shoulder tower",
+      parts: [
+        { kind: "disc", radius: 0.036, thickness: 0.01, teeth: true, holes: "boltCircle", material: "aluminum", origin: [0, 0, 0.005] },
+        {
+          kind: "bracket",
+          style: "u",
+          width: 0.08,
+          height: 0.055,
+          depth: 0.055,
+          thickness: 0.005,
+          material: "aluminum",
+          rotationDeg: [0, 0, 90],
+          origin: [0, 0, 0.0375],
+        },
+      ],
+    },
+    {
+      id: "upper_arm",
+      name: "Upper arm",
+      parts: [
+        { kind: "link", length: 0.13, width: 0.044, thickness: 0.018, lighteningHoles: true, material: "aluminum" },
+      ],
+    },
+    {
+      id: "forearm",
+      name: "Forearm and gripper",
+      parts: [
+        { kind: "link", length: 0.10, width: 0.036, thickness: 0.016, lighteningHoles: true, material: "aluminum" },
+        {
+          kind: "gripper",
+          fingerLength: 0.05,
+          width: 0.052,
+          opening: 0.028,
+          material: "plastic",
+          origin: [0, 0, 0.10],
+          actuator: { componentId: "servo_gripper", servoModel: "sg90", closedAngleDeg: 0, openAngleDeg: 180 },
+        },
+      ],
+    },
+  ],
+  joints: [
+    driveWheelJoint("left_wheel_joint", "Left wheel", "chassis", "left_wheel", [-0.05, 0.105, 0.035], "left_motor"),
+    driveWheelJoint("right_wheel_joint", "Right wheel", "chassis", "right_wheel", [-0.05, -0.105, 0.035], "right_motor"),
+    {
+      id: "waist",
+      name: "Waist",
+      type: "revolute",
+      parentLinkId: "chassis",
+      childLinkId: "turret",
+      origin: [0, 0, 0.065],
+      axis: [0, 0, 1],
+      limits: { minDeg: -90, maxDeg: 90 },
+      homeDeg: 0,
+      damping: 0.03,
+      armature: 0.005,
+      frictionLoss: 0.004,
+      actuator: { componentId: "servo_waist", direction: 1, offsetDeg: -90, servoModel: "mg996r" },
+    },
+    {
+      id: "shoulder",
+      name: "Shoulder",
+      type: "revolute",
+      parentLinkId: "turret",
+      childLinkId: "upper_arm",
+      origin: [0, 0, 0.048],
+      axis: [0, 1, 0],
+      limits: { minDeg: -100, maxDeg: 100 },
+      homeDeg: 0,
+      damping: 0.025,
+      armature: 0.006,
+      frictionLoss: 0.006,
+      actuator: { componentId: "servo_shoulder", direction: 1, offsetDeg: -90, servoModel: "mg996r" },
+    },
+    {
+      id: "elbow",
+      name: "Elbow",
+      type: "revolute",
+      parentLinkId: "upper_arm",
+      childLinkId: "forearm",
+      origin: [0, 0, 0.13],
+      axis: [0, 1, 0],
+      limits: { minDeg: -10, maxDeg: 130 },
+      homeDeg: 70,
+      damping: 0.02,
+      armature: 0.005,
+      frictionLoss: 0.005,
+      actuator: { componentId: "servo_elbow", direction: 1, offsetDeg: -20, servoModel: "mg996r" },
+    },
+  ],
+};
+
 export const PHASE9_FIXTURES: readonly RoboticsProject[] = [
   CARTESIAN_3DOF,
   SCARA_4DOF,
@@ -757,6 +949,8 @@ export const PHASE9_FIXTURES: readonly RoboticsProject[] = [
 export const PHASE9B_FIXTURES: readonly RoboticsProject[] = [
   ROVER_2WD,
   ROVER_4WD,
+  GRIPPER_GRASP_TEST,
+  MOBILE_MANIPULATOR,
 ];
 
 export const VALID_ROBOT_FIXTURES: readonly RoboticsProject[] = [
@@ -769,4 +963,15 @@ export function cloneRobotFixture(fixture: RoboticsProject): RoboticsProject {
   return structuredClone(fixture);
 }
 
-export { PAN_TILT_2DOF, ARM_3DOF, ARM_4DOF_GRIPPER, CARTESIAN_3DOF, SCARA_4DOF, TWIN_ARM_TURRET, ROVER_2WD, ROVER_4WD };
+export {
+  PAN_TILT_2DOF,
+  ARM_3DOF,
+  ARM_4DOF_GRIPPER,
+  CARTESIAN_3DOF,
+  SCARA_4DOF,
+  TWIN_ARM_TURRET,
+  ROVER_2WD,
+  ROVER_4WD,
+  GRIPPER_GRASP_TEST,
+  MOBILE_MANIPULATOR,
+};

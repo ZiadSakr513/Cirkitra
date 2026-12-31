@@ -1,5 +1,6 @@
 import type { MjData, MjModel } from "@mujoco/mujoco";
 
+import { isServoComponentType, isStepperComponentType } from "../bindings.ts";
 import { compileRobotToMjcf } from "../compiler.ts";
 import { mat3FromEulerDeg, mat3Vec } from "../math.ts";
 import { linkAabb, partAabb, type Aabb } from "../parts.ts";
@@ -119,7 +120,7 @@ export async function probeRobotPhysics(robot: RoboticsProject): Promise<RobotPh
         const actuator = joint.actuator;
         if (!actuator) continue;
         if (joint.jointType === "prismatic") {
-          const noLoadSpeedMPerSec = (actuator.servo.noLoadSpeedDegPerSec * Math.PI / 180) * actuator.metersPerDeg;
+          const noLoadSpeedMPerSec = actuator.servo.noLoadSpeedDegPerSec * actuator.metersPerDeg;
           data.ctrl[actuator.actuatorIndex] = servoControlForce({
             currentMeters: data.qpos[joint.qposIndex],
             velocityMPerSec: data.qvel[joint.dofIndex],
@@ -213,10 +214,35 @@ function electronicPartIssues(rawRobot: unknown): string[] {
   return issues;
 }
 
+/**
+ * Generated robots sometimes bind a stepper or DC motor component through a
+ * default (servo) actuator because drive was omitted. Infer the actuator kind
+ * from the bound circuit component instead of failing the whole design.
+ */
+function inferNonServoActuatorDrives(robot: RoboticsProject, circuitProject: CircuitProject, warnings: string[]): void {
+  const byId = new Map(circuitProject.components.map((component) => [component.id, component]));
+  for (const joint of robot.joints) {
+    const actuator = joint.actuator;
+    if (!actuator || (actuator.drive ?? "servo") !== "servo") continue;
+    const component = byId.get(actuator.componentId);
+    if (!component || isServoComponentType(component.type)) continue;
+    if (isStepperComponentType(component.type)) {
+      actuator.drive = "stepper";
+      if (joint.type !== "prismatic" && Math.abs(actuator.offsetDeg - joint.homeDeg) > 1e-6) {
+        actuator.offsetDeg = joint.homeDeg;
+      }
+      warnings.push(`Set joint "${joint.id}" actuator.drive to "stepper" because "${component.id}" is a ${component.type}, not a servo.`);
+    } else if (component.type === "dc-motor") {
+      actuator.drive = "dcMotor";
+      warnings.push(`Set joint "${joint.id}" actuator.drive to "dcMotor" because "${component.id}" is a dc-motor, not a servo.`);
+    }
+  }
+}
+
 function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): string[] {
   const issues: string[] = [];
   const servos = listCircuitServoComponents(circuitProject);
-  const hasServoBoundJoint = robot.joints.some((joint) => (joint.actuator?.drive ?? "servo") !== "dcMotor");
+  const hasServoBoundJoint = robot.joints.some((joint) => (joint.actuator?.drive ?? "servo") === "servo");
   if (servos.length === 0 && hasServoBoundJoint) return ["The circuit has no servo components to bind to robot joints."];
   const byId = new Map(servos.map((servo) => [servo.componentId, servo]));
   const actuatedGrippers = robot.links.flatMap((link) =>
@@ -224,12 +250,12 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
       .map((part, partIndex) => ({ link, part, partIndex }))
       .filter((entry) => entry.part.kind === "gripper" && entry.part.actuator !== undefined),
   );
-  // DC-motor joints are driven from motor components and do not consume servos.
-  const servoJointCount = robot.joints.filter((joint) => (joint.actuator?.drive ?? "servo") !== "dcMotor").length;
+  // DC-motor and stepper joints are driven from their own circuit components and do not consume servos.
+  const servoJointCount = robot.joints.filter((joint) => (joint.actuator?.drive ?? "servo") === "servo").length;
   const drivenCount = servoJointCount + actuatedGrippers.length;
   if (drivenCount !== servos.length) {
     if (actuatedGrippers.length === 0) {
-      issues.push(`Robot must have exactly ${servos.length} joint${servos.length === 1 ? "" : "s"}, one for each supplied servo component, but it has ${robot.joints.length}.`);
+      issues.push(`Robot must have exactly ${servos.length} joint${servos.length === 1 ? "" : "s"}, one for each supplied servo component, but it has ${servoJointCount}.`);
     } else {
       issues.push(`Robot must have exactly ${servos.length} driven actuator${servos.length === 1 ? "" : "s"} (${robot.joints.length} joint${robot.joints.length === 1 ? "" : "s"} + ${actuatedGrippers.length} gripper actuator${actuatedGrippers.length === 1 ? "" : "s"}), one for each supplied servo component, but it has ${drivenCount}.`);
     }
@@ -253,6 +279,23 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
         } else {
           used.set(`motor:${actuator.componentId}`, `joint "${joint.id}"`);
         }
+      }
+      return;
+    }
+    if (actuator.drive === "stepper") {
+      const stepper = circuitProject.components.find((component) => component.id === actuator.componentId && isStepperComponentType(component.type));
+      if (!stepper) {
+        issues.push(`$.joints[${index}].actuator.componentId "${actuator.componentId}" is not a stepper motor component in the supplied circuit; stepper joints must bind a circuit stepper motor driven by a step/dir or phase driver (stepper-28byj-48, bipolar-stepper-motor, nema17-stepper-17hs4401s).`);
+      } else {
+        const previousStepper = used.get(`stepper:${actuator.componentId}`);
+        if (previousStepper) {
+          issues.push(`$.joints[${index}].actuator.componentId "${actuator.componentId}" is already bound to ${previousStepper}; each stepper motor may drive only one joint.`);
+        } else {
+          used.set(`stepper:${actuator.componentId}`, `joint "${joint.id}"`);
+        }
+      }
+      if (joint.type !== "prismatic" && Math.abs(actuator.offsetDeg - joint.homeDeg) > 1e-6) {
+        issues.push(`$.joints[${index}].actuator.offsetDeg is ${actuator.offsetDeg} but must be ${joint.homeDeg} (= homeDeg) for a stepper joint so zero steps hold the home angle.`);
       }
       return;
     }
@@ -422,6 +465,10 @@ function snapSmallJointGaps(robot: RoboticsProject, warnings: string[]): void {
     const parent = linksById.get(joint.parentLinkId);
     const child = linksById.get(joint.childLinkId);
     if (!parent || !child) continue;
+    // Wheel links mount on an axle at the wheel centre; their anchor is
+    // intentionally outboard of the chassis, so gap snapping would pull the
+    // wheel into the body. Wheel seating is repaired separately below.
+    if (child.parts.some((part) => part.kind === "wheel")) continue;
     try {
       const parentBox = linkAabb(parent);
       const parentDistance = distanceToAabb(joint.origin, parentBox);
@@ -451,6 +498,43 @@ function snapSmallJointGaps(robot: RoboticsProject, warnings: string[]): void {
     } catch {
       // geometryIssues reports bounds that cannot be computed below.
     }
+  }
+}
+
+function rootLinkOf(robot: RoboticsProject) {
+  const childIds = new Set(robot.joints.map((joint) => joint.childLinkId));
+  return robot.links.find((link) => !childIds.has(link.id));
+}
+
+/**
+ * Mobile rovers must carry their wheels on the floor at the home pose. When a
+ * wheel joint on the mobile root link sits a small distance off the wheel
+ * radius (a frequent generated-robot mistake), shift the wheel axle
+ * vertically so the tyre touches z=0 instead of sinking into or floating
+ * above the ground.
+ */
+function repairMobileWheelHeights(robot: RoboticsProject, warnings: string[]): void {
+  if (robot.mobile !== true) return;
+  const root = rootLinkOf(robot);
+  if (!root) return;
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  const wheelRepairLimitM = 0.08;
+  for (const joint of robot.joints) {
+    if (joint.parentLinkId !== root.id) continue;
+    const child = linksById.get(joint.childLinkId);
+    const wheel = child?.parts.find((part) => part.kind === "wheel");
+    if (!child || !wheel || wheel.kind !== "wheel") continue;
+    const axisLength = Math.hypot(joint.axis[0], joint.axis[1], joint.axis[2]);
+    if (!(axisLength > 0) || Math.abs(joint.axis[2] / axisLength) > 0.5) continue;
+    const wheelCenterZ = joint.origin[2] + (wheel.origin?.[2] ?? 0);
+    const error = wheel.radius - wheelCenterZ;
+    if (Math.abs(error) <= SCHEMA_GROUND_TOLERANCE_M || Math.abs(error) > wheelRepairLimitM) continue;
+    const previousZ = joint.origin[2];
+    const nextZ = Number((previousZ + error).toFixed(6));
+    joint.origin = [joint.origin[0], joint.origin[1], nextZ];
+    warnings.push(
+      `Shifted wheel joint "${joint.id}" vertically (z ${formatSnapNumber(previousZ)} -> ${formatSnapNumber(nextZ)}) so its ${formatSnapNumber(wheel.radius)} m radius wheel rests on the floor (z=0).`,
+    );
   }
 }
 
@@ -572,6 +656,52 @@ function railOrientationIssues(robot: RoboticsProject): string[] {
   return issues;
 }
 
+/**
+ * Semantic wheel layout checks: wheel parts must spin around the joint axis
+ * (cylinder axis aligned with the axle) and wheel axles on the mobile root
+ * must seat the wheel on the floor plane at the home pose.
+ */
+function wheelLayoutIssues(robot: RoboticsProject): string[] {
+  const issues: string[] = [];
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  const root = rootLinkOf(robot);
+  robot.joints.forEach((joint, index) => {
+    const child = linksById.get(joint.childLinkId);
+    const wheels = child?.parts.filter((part) => part.kind === "wheel") ?? [];
+    if (!child || wheels.length === 0) return;
+    const axisLength = Math.hypot(joint.axis[0], joint.axis[1], joint.axis[2]);
+    if (!(axisLength > 0)) return;
+    const axis: Vec3 = [joint.axis[0] / axisLength, joint.axis[1] / axisLength, joint.axis[2] / axisLength];
+    if (joint.type !== "continuous") {
+      issues.push(`$.joints[${index}] drives wheel link "${child.id}" but is type "${joint.type}"; wheel joints must be type "continuous" so wheels can spin without end limits.`);
+    }
+    if (Math.abs(axis[2]) > 0.5) {
+      issues.push(`$.joints[${index}] wheel joint axis [${joint.axis.join(", ")}] is not horizontal; wheels must spin about a horizontal axle (for differential-drive wheels use axis [0,1,0]).`);
+    }
+    for (const wheel of wheels) {
+      if (wheel.kind !== "wheel") continue;
+      const rotation = mat3FromEulerDeg(wheel.rotationDeg ?? [0, 0, 0]);
+      const cylinderAxis = mat3Vec(rotation, [0, 0, 1] as Vec3);
+      const alignment = Math.abs(cylinderAxis[0] * axis[0] + cylinderAxis[1] * axis[1] + cylinderAxis[2] * axis[2]);
+      if (alignment < 0.95) {
+        issues.push(
+          `$.joints[${index}] wheel part on link "${child.id}" is misoriented: its cylinder axis points ${formatSnapVec(cylinderAxis)} instead of along the wheel joint axis [${joint.axis.join(", ")}]. Rotate wheel parts rotationDeg [90,0,0] for Y-axle wheels so the wheel rolls with the axle.`,
+        );
+      }
+      if (robot.mobile === true && root && joint.parentLinkId === root.id && Math.abs(axis[2]) <= 0.5) {
+        const centerZ = joint.origin[2] + (wheel.origin?.[2] ?? 0);
+        const bottomZ = centerZ - wheel.radius;
+        if (Math.abs(bottomZ) > SCHEMA_GROUND_TOLERANCE_M) {
+          issues.push(
+            `$.joints[${index}] wheel joint "${joint.id}" does not seat its ${formatSnapNumber(wheel.radius)} m radius wheel on the ground: wheel bottom is at z=${formatSnapNumber(bottomZ)} m, expected 0. Set joint origin z so the wheel centre is at z=${formatSnapNumber(wheel.radius)} - wheel part origin z (and mount the axle on the chassis side).`,
+          );
+        }
+      }
+    }
+  });
+  return issues;
+}
+
 function geometryIssues(robot: RoboticsProject): string[] {
   const issues: string[] = [];
   const linksById = new Map(robot.links.map((link) => [link.id, link]));
@@ -580,9 +710,24 @@ function geometryIssues(robot: RoboticsProject): string[] {
     const child = linksById.get(joint.childLinkId);
     if (!parent || !child) return;
     try {
-      const parentDistance = distanceToAabb(joint.origin, linkAabb(parent));
-      if (parentDistance > JOINT_GEOMETRY_TOLERANCE_M) {
-        issues.push(`$.joints[${index}].origin ${formatSnapVec(joint.origin)} is ${parentDistance.toFixed(3)} m from the geometry of parent link "${parent.id}"; place the joint anchor on the parent link (within ${JOINT_GEOMETRY_TOLERANCE_M} m of its parts).`);
+      if (child.parts.some((part) => part.kind === "wheel")) {
+        // Wheel links attach at the axle centre, which may sit outboard of the
+        // chassis; require the wheel geometry itself to touch/overlap the parent.
+        const childBox = linkAabb(child);
+        const parentBox = linkAabb(parent);
+        const placed = {
+          min: [childBox.min[0] + joint.origin[0], childBox.min[1] + joint.origin[1], childBox.min[2] + joint.origin[2]] as Vec3,
+          max: [childBox.max[0] + joint.origin[0], childBox.max[1] + joint.origin[1], childBox.max[2] + joint.origin[2]] as Vec3,
+        };
+        const gap = aabbGap(placed, parentBox);
+        if (gap > JOINT_GEOMETRY_TOLERANCE_M) {
+          issues.push(`$.joints[${index}] wheel link "${child.id}" is ${gap.toFixed(3)} m from parent link "${parent.id}" geometry; mount the wheel so it touches or overlaps the chassis (outside face of the chassis, centred at wheel radius height).`);
+        }
+      } else {
+        const parentDistance = distanceToAabb(joint.origin, linkAabb(parent));
+        if (parentDistance > JOINT_GEOMETRY_TOLERANCE_M) {
+          issues.push(`$.joints[${index}].origin ${formatSnapVec(joint.origin)} is ${parentDistance.toFixed(3)} m from the geometry of parent link "${parent.id}"; place the joint anchor on the parent link (within ${JOINT_GEOMETRY_TOLERANCE_M} m of its parts).`);
+        }
       }
       const childDistance = distanceToAabb([0, 0, 0], linkAabb(child));
       if (childDistance > JOINT_GEOMETRY_TOLERANCE_M) {
@@ -633,11 +778,14 @@ export async function validateGeneratedRobot(
   const robot = structuredClone(parsed.data);
   alignClevisBrackets(robot, warnings);
   snapSmallJointGaps(robot, warnings);
+  repairMobileWheelHeights(robot, warnings);
+  inferNonServoActuatorDrives(robot, options.circuitProject, warnings);
 
   issues.push(...bindingIssues(robot, options.circuitProject));
   issues.push(...gripperIssues(robot, options.prompt));
   issues.push(...linkConnectivityIssues(robot));
   issues.push(...railOrientationIssues(robot));
+  issues.push(...wheelLayoutIssues(robot));
   issues.push(...geometryIssues(robot));
   if (issues.length) return { ok: false, issues: [...new Set(issues)].slice(0, 30) };
 

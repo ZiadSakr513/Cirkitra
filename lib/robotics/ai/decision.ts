@@ -1,5 +1,5 @@
 import type { CircuitProject } from "../../circuit/types.ts";
-import { isServoComponentType } from "../bindings.ts";
+import { isServoComponentType, isStepperComponentType } from "../bindings.ts";
 import {
   safeParseRoboticsProject,
   type RoboticsProject,
@@ -13,6 +13,18 @@ export interface RobotServoComponent {
   label: string;
   type: string;
   servoModel: ServoModelId;
+}
+
+export interface RobotMotorComponent {
+  componentId: string;
+  label: string;
+  type: string;
+}
+
+export interface RobotStepperComponent {
+  componentId: string;
+  label: string;
+  type: string;
 }
 
 export interface RoboticsStageDecisionInput {
@@ -41,6 +53,10 @@ export interface RoboticsStageDecision {
   previousRobot?: RoboticsProject;
   gripperRequirement: GripperRequirement;
   servoComponents: RobotServoComponent[];
+  /** Circuit DC motor components available for wheel/drivetrain joint bindings. */
+  motorComponents: RobotMotorComponent[];
+  /** Circuit stepper motors available for step-driven joint bindings. */
+  stepperComponents: RobotStepperComponent[];
 }
 
 const ARM_LIKE_PATTERN = /\b(?:robot(?:ic)?\s+arm|manipulator|servo\s+arm|arm\s+robot|\d+\s*[- ]?(?:dof|axis)\s+arm)\b/i;
@@ -62,6 +78,28 @@ export function listCircuitServoComponents(project: CircuitProject | null | unde
       label: component.label,
       type: component.type,
       servoModel: robotServoModelForType(component.type),
+    }));
+}
+
+export function listCircuitMotorComponents(project: CircuitProject | null | undefined): RobotMotorComponent[] {
+  if (!project || !Array.isArray(project.components)) return [];
+  return project.components
+    .filter((component) => component.type === "dc-motor")
+    .map((component) => ({
+      componentId: component.id,
+      label: component.label,
+      type: component.type,
+    }));
+}
+
+export function listCircuitStepperComponents(project: CircuitProject | null | undefined): RobotStepperComponent[] {
+  if (!project || !Array.isArray(project.components)) return [];
+  return project.components
+    .filter((component) => isStepperComponentType(component.type))
+    .map((component) => ({
+      componentId: component.id,
+      label: component.label,
+      type: component.type,
     }));
 }
 
@@ -117,21 +155,48 @@ export function explicitlyRequestsRobotEdit(prompt: string): boolean {
     || new RegExp(`\\b(?:${EDIT_VERB})\\b[^.]{0,55}\\b(?:${ROBOT_STRUCTURE})\\b`, "i").test(prompt);
 }
 
-/** True when an existing robot's actuators still match the circuit's servo components. */
+/** True when an existing robot's actuators still match the circuit's servo and DC motor components. */
 export function robotBindingsCompatible(robot: RoboticsProject, project: CircuitProject): boolean {
   const servos = listCircuitServoComponents(project);
-  if (servos.length === 0 || robot.joints.length !== servos.length) return false;
+  const motors = listCircuitMotorComponents(project);
+  const steppers = listCircuitStepperComponents(project);
+  if (servos.length === 0 && motors.length === 0 && steppers.length === 0) return false;
   const servoById = new Map(servos.map((servo) => [servo.componentId, servo]));
-  const bound = new Set<string>();
+  const motorById = new Map(motors.map((motor) => [motor.componentId, motor]));
+  const stepperById = new Map(steppers.map((stepper) => [stepper.componentId, stepper]));
+  const boundServos = new Set<string>();
+  const boundMotors = new Set<string>();
+  const boundSteppers = new Set<string>();
   for (const joint of robot.joints) {
     const actuator = joint.actuator;
     if (!actuator) return false;
+    if ((actuator.drive ?? "servo") === "dcMotor") {
+      if (!motorById.has(actuator.componentId) || boundMotors.has(actuator.componentId)) return false;
+      boundMotors.add(actuator.componentId);
+      continue;
+    }
+    if (actuator.drive === "stepper") {
+      if (!stepperById.has(actuator.componentId) || boundSteppers.has(actuator.componentId)) return false;
+      boundSteppers.add(actuator.componentId);
+      continue;
+    }
     const servo = servoById.get(actuator.componentId);
-    if (!servo || bound.has(actuator.componentId)) return false;
+    if (!servo || boundServos.has(actuator.componentId)) return false;
     if ((actuator.servoModel ?? "generic") !== servo.servoModel) return false;
-    bound.add(actuator.componentId);
+    boundServos.add(actuator.componentId);
   }
-  return bound.size === servos.length;
+  for (const link of robot.links) {
+    for (const part of link.parts) {
+      if (part.kind !== "gripper" || !part.actuator) continue;
+      const servo = servoById.get(part.actuator.componentId);
+      if (!servo || boundServos.has(part.actuator.componentId)) return false;
+      if ((part.actuator.servoModel ?? "generic") !== servo.servoModel) return false;
+      boundServos.add(part.actuator.componentId);
+    }
+  }
+  // Every supplied servo must be bound; extra DC motors may exist on the circuit
+  // (for example a pump or fan) without invalidating the robot drivetrain.
+  return boundServos.size === servos.length;
 }
 
 function existingRobotics(currentProject: unknown): unknown {
@@ -145,21 +210,23 @@ function existingRobotics(currentProject: unknown): unknown {
  */
 export function decideRoboticsStage(input: RoboticsStageDecisionInput): RoboticsStageDecision {
   const servoComponents = listCircuitServoComponents(input.circuitProject);
+  const motorComponents = listCircuitMotorComponents(input.circuitProject);
+  const stepperComponents = listCircuitStepperComponents(input.circuitProject);
   const gripperRequirement = gripperRequirementForPrompt(input.prompt);
   const robotPrompt = isRobotOrMechanismPrompt(input.prompt);
   const rawPrevious = input.mode === "edit" ? existingRobotics(input.currentProject) : undefined;
   const parsedPrevious = rawPrevious === undefined ? null : safeParseRoboticsProject(rawPrevious);
   const previousRobot = parsedPrevious?.success ? parsedPrevious.data : undefined;
   const hadPreviousRobot = rawPrevious !== undefined && rawPrevious !== null;
+  const base = { gripperRequirement, servoComponents, motorComponents, stepperComponents };
 
-  if (servoComponents.length === 0) {
+  if (servoComponents.length === 0 && motorComponents.length === 0 && stepperComponents.length === 0) {
     if (hadPreviousRobot) {
       return {
         action: "remove",
         reason: "no-servos",
         warning: "No servo components remain in the edited circuit, so the 3D robot model was removed.",
-        gripperRequirement,
-        servoComponents,
+        ...base,
       };
     }
     if (robotPrompt) {
@@ -167,18 +234,17 @@ export function decideRoboticsStage(input: RoboticsStageDecisionInput): Robotics
         action: "skip",
         reason: "no-servos",
         warning: "No servo components are in the generated circuit, so no 3D robot model was generated. Add at least one servo component to generate a robot.",
-        gripperRequirement,
-        servoComponents,
+        ...base,
       };
     }
-    return { action: "skip", reason: "not-robot-request", gripperRequirement, servoComponents };
+    return { action: "skip", reason: "not-robot-request", ...base };
   }
 
   if (input.mode === "create") {
     if (!robotPrompt) {
-      return { action: "skip", reason: "not-robot-request", gripperRequirement, servoComponents };
+      return { action: "skip", reason: "not-robot-request", ...base };
     }
-    return { action: "generate", reason: "new-robot", gripperRequirement, servoComponents };
+    return { action: "generate", reason: "new-robot", ...base };
   }
 
   // Edit mode.
@@ -188,14 +254,12 @@ export function decideRoboticsStage(input: RoboticsStageDecisionInput): Robotics
         action: "edit",
         reason: "explicit-robot-edit",
         previousRobot,
-        gripperRequirement,
-        servoComponents,
+        ...base,
       }
       : {
         action: "generate",
         reason: "explicit-robot-edit-no-previous",
-        gripperRequirement,
-        servoComponents,
+        ...base,
       };
   }
   if (hadPreviousRobot) {
@@ -203,8 +267,7 @@ export function decideRoboticsStage(input: RoboticsStageDecisionInput): Robotics
       return {
         action: "generate",
         reason: "invalid-previous-robot",
-        gripperRequirement,
-        servoComponents,
+        ...base,
       };
     }
     if (!robotBindingsCompatible(previousRobot, input.circuitProject)) {
@@ -212,20 +275,18 @@ export function decideRoboticsStage(input: RoboticsStageDecisionInput): Robotics
         action: "edit",
         reason: "binding-changed",
         previousRobot,
-        gripperRequirement,
-        servoComponents,
+        ...base,
       };
     }
     return {
       action: "keep",
       reason: "unrelated-edit",
       previousRobot,
-      gripperRequirement,
-      servoComponents,
+      ...base,
     };
   }
   if (robotPrompt) {
-    return { action: "generate", reason: "robot-request-on-edit", gripperRequirement, servoComponents };
+    return { action: "generate", reason: "robot-request-on-edit", ...base };
   }
-  return { action: "skip", reason: "not-robot-request", gripperRequirement, servoComponents };
+  return { action: "skip", reason: "not-robot-request", ...base };
 }

@@ -2,11 +2,13 @@ import loadMujoco from "@mujoco/mujoco";
 
 import {
   ROBOT_STATE_FLOATS_PER_BODY,
+  ROBOT_STATE_FLOATS_PER_GRIPPER,
   ROBOT_STATE_FLOATS_PER_JOINT,
   RobotPhysicsSession,
   type MujocoRuntime,
 } from "../lib/robotics/simulation.ts";
 import type {
+  RobotGripperDriveCommand,
   RobotPhysicsClientMessage,
   RobotPhysicsStateMessage,
   RobotPhysicsWorkerMessage,
@@ -36,6 +38,7 @@ let previousReportAt = 0;
 let accumulator = 0;
 let stepsSinceReport = 0;
 let stepWorkMsSinceReport = 0;
+let lastGripperDrives: Record<string, RobotGripperDriveCommand> | undefined;
 
 function validPlaybackSpeed(value: unknown): number {
   const number = Number(value);
@@ -63,8 +66,12 @@ function publishState(now = performance.now(), forceUpdate = false) {
   const metadata = session.metadata;
   const bodyPoseBuffer = new Float64Array(metadata.bodies.length * ROBOT_STATE_FLOATS_PER_BODY);
   const jointStateBuffer = new Float64Array(metadata.joints.length * ROBOT_STATE_FLOATS_PER_JOINT);
+  const propPoseBuffer = new Float64Array(metadata.props.length * ROBOT_STATE_FLOATS_PER_BODY);
+  const gripperStateBuffer = new Float64Array(metadata.grippers.length * ROBOT_STATE_FLOATS_PER_GRIPPER);
   session.writeBodyPoseBuffer(bodyPoseBuffer);
   session.writeJointStateBuffer(jointStateBuffer);
+  session.writePropPoseBuffer(propPoseBuffer);
+  session.writeGripperStateBuffer(gripperStateBuffer);
   const elapsedSeconds = Math.max(0, now - previousReportAt) / 1000;
   const stepsPerSecond = running && elapsedSeconds > 0 ? stepsSinceReport / elapsedSeconds : 0;
   const avgStepMs = stepsSinceReport > 0 ? stepWorkMsSinceReport / stepsSinceReport : 0;
@@ -83,8 +90,10 @@ function publishState(now = performance.now(), forceUpdate = false) {
     forceUpdate,
     bodyPoseBuffer,
     jointStateBuffer,
+    propPoseBuffer,
+    gripperStateBuffer,
   };
-  post(message, [bodyPoseBuffer.buffer, jointStateBuffer.buffer]);
+  post(message, [bodyPoseBuffer.buffer, jointStateBuffer.buffer, propPoseBuffer.buffer, gripperStateBuffer.buffer]);
 }
 
 function scheduleTick() {
@@ -143,7 +152,9 @@ async function initialize(message: Extract<RobotPhysicsClientMessage, { type: "i
       servoPower: message.servoPower,
       targets: message.targets,
       drives: message.drives,
+      gripperDrives: message.gripperDrives,
     });
+    lastGripperDrives = message.gripperDrives;
     playbackSpeed = validPlaybackSpeed(message.playbackSpeed);
     running = Boolean(message.running);
     accumulator = 0;
@@ -183,6 +194,11 @@ scope.onmessage = (event) => {
         session.setJointDrives(message.drives);
         publishState(undefined, true);
         break;
+      case "setGripperDrives":
+        lastGripperDrives = message.gripperDrives;
+        session.setGripperDrives(message.gripperDrives);
+        publishState(undefined, true);
+        break;
       case "setPlaybackSpeed": {
         playbackSpeed = validPlaybackSpeed(message.speed);
         accumulator = 0;
@@ -214,6 +230,7 @@ scope.onmessage = (event) => {
         break;
       case "reset":
         session.reset(true);
+        if (lastGripperDrives) session.setGripperDrives(lastGripperDrives);
         accumulator = 0;
         stepsSinceReport = 0;
         stepWorkMsSinceReport = 0;

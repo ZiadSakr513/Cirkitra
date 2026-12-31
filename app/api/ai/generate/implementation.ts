@@ -5336,6 +5336,8 @@ export async function runRoboticsGenerationStage(options: {
       reason: decision.reason,
       gripperRequirement: decision.gripperRequirement,
       servoComponents: decision.servoComponents,
+      motorComponents: decision.motorComponents,
+      stepperComponents: decision.stepperComponents,
       ...(previousRobot ? { previousRobot } : {}),
       ...(options.maxRepairAttempts !== undefined ? { maxRepairAttempts: options.maxRepairAttempts } : {}),
       provider: async (request): Promise<RobotJsonProviderResult> => {

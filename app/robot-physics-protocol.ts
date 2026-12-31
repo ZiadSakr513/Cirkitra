@@ -9,6 +9,13 @@ export interface RobotJointDriveCommand {
   speedScale?: number;
 }
 
+export interface RobotGripperDriveCommand {
+  openFraction: number;
+  enabled?: boolean;
+  torqueScale?: number;
+  speedScale?: number;
+}
+
 export type RobotPhysicsClientMessage =
   | {
       type: "init";
@@ -18,9 +25,11 @@ export type RobotPhysicsClientMessage =
       playbackSpeed: number;
       targets: Record<string, number>;
       drives?: Record<string, RobotJointDriveCommand>;
+      gripperDrives?: Record<string, RobotGripperDriveCommand>;
     }
   | { type: "setTargets"; targets: Record<string, number> }
   | { type: "setJointDrives"; drives: Record<string, RobotJointDriveCommand> }
+  | { type: "setGripperDrives"; gripperDrives: Record<string, RobotGripperDriveCommand> }
   | { type: "setRunning"; running: boolean }
   | { type: "setServoPower"; enabled: boolean }
   | { type: "setPlaybackSpeed"; speed: number }
@@ -42,6 +51,10 @@ export interface RobotPhysicsStateMessage {
   bodyPoseBuffer: Float64Array;
   /** [angleRad,targetRad,torqueNm,enabled(0|1),angularVelocityRadPerSec] per joint in metadata.joints order. */
   jointStateBuffer: Float64Array;
+  /** [x,y,z,qw,qx,qy,qz] per prop in metadata.props order. */
+  propPoseBuffer: Float64Array;
+  /** [openFraction,targetFraction,jawForceN,enabled(0|1)] per gripper in metadata.grippers order. */
+  gripperStateBuffer: Float64Array;
 }
 
 export type RobotPhysicsWorkerMessage =

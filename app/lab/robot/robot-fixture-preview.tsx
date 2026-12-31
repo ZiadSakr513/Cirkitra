@@ -1,9 +1,20 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { ARM_3DOF, ARM_4DOF_GRIPPER, CARTESIAN_3DOF, PAN_TILT_2DOF, ROVER_2WD, ROVER_4WD, SCARA_4DOF, TWIN_ARM_TURRET } from "../../../lib/robotics/fixtures.ts";
+import {
+  ARM_3DOF,
+  ARM_4DOF_GRIPPER,
+  CARTESIAN_3DOF,
+  GRIPPER_GRASP_TEST,
+  MOBILE_MANIPULATOR,
+  PAN_TILT_2DOF,
+  ROVER_2WD,
+  ROVER_4WD,
+  SCARA_4DOF,
+  TWIN_ARM_TURRET,
+} from "../../../lib/robotics/fixtures.ts";
 import type { RoboticsProject } from "../../../lib/robotics/schema.ts";
 import type { RobotViewportStatus } from "../../robot-viewport";
 
@@ -21,14 +32,105 @@ const FIXTURES: ReadonlyArray<{ id: string; label: string; model: RoboticsProjec
   { id: "twin-arm", label: "Twin-Arm Turret", model: TWIN_ARM_TURRET },
   { id: "rover-2wd", label: "2WD Rover", model: ROVER_2WD },
   { id: "rover-4wd", label: "4WD Rover", model: ROVER_4WD },
+  { id: "grasp-test", label: "Grasp Test", model: GRIPPER_GRASP_TEST },
+  { id: "mobile-manipulator", label: "Mobile Manipulator", model: MOBILE_MANIPULATOR },
 ];
+
+interface PreviewDrive {
+  targetDeg: number;
+  targetVelocityDegPerSec?: number;
+  enabled: boolean;
+  torqueScale?: number;
+  speedScale?: number;
+}
+
+interface PreviewGripperDrive {
+  openFraction: number;
+  enabled?: boolean;
+}
+
+const GRASP_GRIPPER_KEY = "gripper_lift_carriage_2";
 
 export default function RobotFixturePreview() {
   const [fixtureId, setFixtureId] = useState(FIXTURES[1].id);
   const [status, setStatus] = useState<RobotViewportStatus>("loading");
   const [editedModels, setEditedModels] = useState<Record<string, RoboticsProject>>({});
+  const [running, setRunning] = useState(true);
+  const [resetToken, setResetToken] = useState(0);
+  const [graspPlaying, setGraspPlaying] = useState(false);
+  const [graspDrives, setGraspDrives] = useState<Record<string, PreviewDrive> | undefined>();
+  const [graspGrippers, setGraspGrippers] = useState<Record<string, PreviewGripperDrive> | undefined>();
+  const [driveMode, setDriveMode] = useState<"stop" | "forward" | "reverse" | "spin">("stop");
+  const timersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
   const active = FIXTURES.find((fixture) => fixture.id === fixtureId) ?? FIXTURES[0];
   const activeModel = editedModels[active.id] ?? active.model;
+
+  const clearGraspDemo = useCallback(() => {
+    for (const timer of timersRef.current) clearTimeout(timer);
+    timersRef.current = [];
+    setGraspPlaying(false);
+  }, []);
+
+  useEffect(() => clearGraspDemo, [clearGraspDemo]);
+
+  const selectFixture = (nextId: string) => {
+    clearGraspDemo();
+    setGraspDrives(undefined);
+    setGraspGrippers(undefined);
+    setDriveMode("stop");
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    setFixtureId(nextId);
+  };
+
+  const playGraspDemo = () => {
+    clearGraspDemo();
+    setGraspPlaying(true);
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    const at = (ms: number, action: () => void) => {
+      timersRef.current.push(setTimeout(action, ms));
+    };
+    setGraspGrippers({ [GRASP_GRIPPER_KEY]: { openFraction: 1, enabled: true } });
+    setGraspDrives({ lift: { targetDeg: 0, enabled: true } });
+    // 1) Close jaws on the block, 2) lift and hold, 3) open to release, 4) lower.
+    at(900, () => setGraspGrippers({ [GRASP_GRIPPER_KEY]: { openFraction: 0, enabled: true } }));
+    at(1800, () => setGraspDrives({ lift: { targetDeg: 0.06, enabled: true } }));
+    at(4400, () => setGraspGrippers({ [GRASP_GRIPPER_KEY]: { openFraction: 1, enabled: true } }));
+    at(5800, () => setGraspDrives({ lift: { targetDeg: 0, enabled: true } }));
+    at(6800, () => setGraspPlaying(false));
+  };
+
+  const lifecycle = useMemo(
+    () => ({
+      running,
+      playbackSpeed: 1,
+      resetToken,
+      onToggleRunning: () => setRunning((value) => !value),
+      onResetPose: () => {
+        clearGraspDemo();
+        setGraspDrives(undefined);
+        setGraspGrippers(undefined);
+        setResetToken((token) => token + 1);
+      },
+    }),
+    [running, resetToken, clearGraspDemo],
+  );
+
+  const isGraspFixture = active.id === "grasp-test";
+  const isRover = activeModel.joints.some((joint) => (joint.actuator?.drive ?? "servo") === "dcMotor");
+  const roverDrives = useMemo(() => {
+    if (!isRover || driveMode === "stop") return undefined;
+    const next: Record<string, PreviewDrive> = {};
+    for (const joint of activeModel.joints) {
+      if ((joint.actuator?.drive ?? "servo") !== "dcMotor") continue;
+      const isLeft = /left/i.test(joint.id);
+      const direction = driveMode === "forward" ? 1 : driveMode === "reverse" ? -1 : isLeft ? -1 : 1;
+      next[joint.id] = { targetDeg: 0, targetVelocityDegPerSec: direction * 220, enabled: true };
+    }
+    return next;
+  }, [activeModel, driveMode, isRover]);
+  const viewportDrives = driveMode !== "stop" ? roverDrives : isGraspFixture ? graspDrives : undefined;
 
   return (
     <main
@@ -64,7 +166,7 @@ export default function RobotFixturePreview() {
             <button
               key={fixture.id}
               type="button"
-              onClick={() => setFixtureId(fixture.id)}
+              onClick={() => selectFixture(fixture.id)}
               aria-pressed={fixture.id === fixtureId}
               style={{
                 padding: "7px 10px",
@@ -80,6 +182,62 @@ export default function RobotFixturePreview() {
               {fixture.label}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={() => setRunning((value) => !value)}
+            style={{
+              padding: "7px 10px",
+              border: "1px solid #2a3f52",
+              borderRadius: "7px",
+              background: "#101a25",
+              color: "#cbd8e4",
+              fontSize: "11px",
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            {running ? "Pause" : "Run"}
+          </button>
+          {isGraspFixture && (
+            <button
+              type="button"
+              onClick={playGraspDemo}
+              disabled={graspPlaying}
+              data-grasp-demo={graspPlaying ? "playing" : "idle"}
+              style={{
+                padding: "7px 10px",
+                border: "1px solid #7c5c1d",
+                borderRadius: "7px",
+                background: graspPlaying ? "#3a2a0e" : "#241a08",
+                color: "#f6c177",
+                fontSize: "11px",
+                fontWeight: 700,
+                cursor: graspPlaying ? "default" : "pointer",
+              }}
+            >
+              {graspPlaying ? "Grasp demo running…" : "Play grasp demo"}
+            </button>
+          )}
+          {isRover && (["forward", "reverse", "spin"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setDriveMode((current) => (current === mode ? "stop" : mode))}
+              aria-pressed={driveMode === mode}
+              style={{
+                padding: "7px 10px",
+                border: `1px solid ${driveMode === mode ? "#2e6a62" : "#243646"}`,
+                borderRadius: "7px",
+                background: driveMode === mode ? "#16302d" : "#101a25",
+                color: driveMode === mode ? "#7fe3cf" : "#a5b4c2",
+                fontSize: "11px",
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              {mode === "forward" ? "Drive forward" : mode === "reverse" ? "Drive reverse" : "Spin turn"}
+            </button>
+          ))}
           <span style={{ fontSize: "10px", color: status === "ready" ? "#7fe3cf" : "#f6c177" }} data-preview-status={status}>
             {status}
           </span>
@@ -89,6 +247,9 @@ export default function RobotFixturePreview() {
         <RobotViewport
           key={active.id}
           model={activeModel}
+          lifecycle={lifecycle}
+          drives={viewportDrives}
+          grippers={isGraspFixture ? graspGrippers : undefined}
           onViewportStatus={setStatus}
           onModelCommit={(next) => setEditedModels((current) => ({ ...current, [active.id]: next }))}
         />
