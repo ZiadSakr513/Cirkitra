@@ -2,7 +2,7 @@
 
 ## Current status
 
-Phases 0–5 are complete: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, and circuit/firmware-coupled robot control with live potentiometers. AI robot generation is next (Phase 6).
+Phases 0–6 are complete: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, circuit/firmware-coupled robot control with live potentiometers, and AI robot generation with deterministic validation + headless MuJoCo probing. Phase 6B (live prompt QA and hardening) is next after Gate 6 approval.
 
 - Working branch: `feat/mujoco-robotics` (created from GitHub `main` at `d17105b`)
 - Baseline date: 2026-12-31
@@ -430,6 +430,89 @@ Screenshots saved under `work/robotics-verification/phase5-circuit-physics/` (gi
 - Studio dev harness still shows ~15 fps from the pre-existing circuit render loop; production measured ~143 fps in this browser session while the physics worker ran ~1000 steps/s.
 - Next.js security upgrade recommendation remains pending user decision.
 
+## Phase 6 — AI robot generation
+
+### Files
+
+- `lib/robotics/ai/decision.ts` + `.test.ts` — pure robot-stage decision rules: robot/mechanism intent, gripper requirement, servo component listing/models, binding compatibility, and generate/edit/keep/remove/skip decisions.
+- `lib/robotics/ai/design.ts` + `.test.ts` — mechanical-only catalog + part field contract, reference archetypes, structure/binding/gripper/output prompt guidance, per-kind robot output JSON schema, structured user payload/repair prompt builder, and repair instructions.
+- `lib/robotics/ai/validate.ts` + `.test.ts` — deterministic validator (schema, distinct real servo bindings + centered offset, grounded/connected tree via schema, joint-origin geometry, gripper rule, electronics rejection) and a short headless MuJoCo probe.
+- `lib/robotics/ai/generate.ts` + `.test.ts` — provider-agnostic robot generation with bounded repair loop (max 3 repairs), progress events, fenced JSON handling, and value-returned failures.
+- `app/api/ai/generate/implementation.ts` + `route.test.ts` — attaches the robot stage after the validated final circuit, adapts `generateJsonContent` (structured JSON, deadline, transient retries, usage accounting), maps robot progress to the `"robot"` stage, merges warnings, and guarantees robot failure never fails the circuit.
+- `next.config.ts` — `serverExternalPackages: ["@mujoco/mujoco"]` keeps the server-side validation probe's Wasm loader external so it resolves its sibling `mujoco.wasm` from `node_modules` at runtime (browser worker aliasing unchanged).
+- `lib/robotics/bindings.ts` + `bindings.test.ts` — generic-`servo` power fallback accepts ground-symbol returns (matching the circuit solver's SG90/MG996R `powered` semantics).
+- `app/globals.css` — narrow-canvas container query (`@container schematic (max-width: 440px)`) hides zoom controls so the Schematic/3D Robot switch remains clickable.
+- `package.json`, `tests/studio-components.test.mjs` — new tests registered and Phase 6 source regression test added.
+
+### Decision rules
+
+- Robot stage runs only when the circuit contains at least one servo component and the request is robot/mechanism-like (or an edit has a previous robot to keep/repair).
+- Create: robot prompt + servos → `generate`; robot prompt without servos → `skip` + clear warning; unrelated prompt → `skip` silently.
+- Edit with previous robot: explicit robot edits (`remove the gripper`, `make the arm longer`, DOF/geometry/redesign verbs) → `edit` with previous robot context; broken/changed servo bindings (removed/renamed/retyped or count mismatch) → `edit`/repair with previous robot; unrelated circuit/control edits → `keep` with the exact existing robot and no provider call; removing all servos → `remove` + warning; invalid previous robot → regenerate.
+- Control-only edits such as `Add a potentiometer for the shoulder` are recognized as circuit edits and keep the robot.
+- Gripper rule: arm-like robots require exactly one end-link gripper unless explicitly excluded (`no/without/remove/do not include … gripper/claw/end effector`); explicit exclusion becomes `forbidden`; pan-tilt/unknown prompts default to `optional`.
+
+### Provider stage and failure isolation
+
+- `runRoboticsGenerationStage` runs after the final circuit envelope (including common-ground repair) and uses `generateJsonContent` with the robot system instruction, JSON request payload, robot JSON schema, `maxOutputTokens: 24_576`, the shared request deadline, transient provider retries, abort signal, and the same `collectUsage` callback so robot tokens are included in the single billing finalization.
+- Robot design uses structured JSON output (`responseMimeType: application/json` + `responseJsonSchema`). Provider errors, timeouts, truncation, invalid JSON, validation failures, or unexpected exceptions all become warnings; the validated circuit is still returned. If an explicit robot edit fails while the previous robot still has compatible bindings, the previous robot is kept with a warning; otherwise no robot is attached.
+- Robot warnings are merged into the top-level `warnings` returned by the route, which Studio appends to the assistant message metadata. Robot progress streams on the `"robot"` stage with details such as `Designing the 3D robot mechanics and servo bindings.` and `Repairing the 3D robot design (1/3).`
+
+### Deterministic validation
+
+Order: electronics/mechanical-only rejection → `safeParseRoboticsProject` (strict unknown fields, limits, grounded root, single connected tree, masses/inertia) → bindings (one distinct real servo per joint, joint count equals servo count, `servoModel` matches component type, `offsetDeg = homeDeg − direction × 90`) → gripper rule (count/leaf-link) → geometry (joint origin ≤ 0.03 m from parent link AABB; child link AABB ≤ 0.035 m from local origin) → MJCF compile → headless MuJoCo probe.
+
+- Probe: compile MJCF, then 250 fixed steps powered hold at home with the rated servo controller, followed by 150 limp steps with zero torque. Checks finite state, joint limits (0.08 rad powered / 0.12 rad limp tolerance), and joint speed stability (≤ 200 rad/s); deletes `MjData` and `MjModel` in `finally`.
+- Repair loop: initial attempt + up to 3 repairs (`ROBOT_GENERATION_MAX_REPAIR_ATTEMPTS = 3`), feeding the rejected response, validation issues, and issue-targeted repair instructions back to the model; provider failures/truncation stop immediately.
+
+### Live candidate verification (real Gemini `gemini-3.5-flash-lite`, three core prompts)
+
+Run through the route with real provider calls, mocked billing adapters, and the real headless probe; artifacts in `work/robotics-verification/phase6-ai-robots/` (gitignored):
+
+| Prompt | HTTP | Robot links/joints | Gripper | Validation | Headless probe | Duration |
+|---|---|---|---|---|---|---|
+| Create a new 3-DOF robot arm with 3 servos, with one potentiometer controlling each servo. | 200 | 4 links / 3 joints (`waist`, `shoulder`, `elbow` → `servo1..3`, generic) | 1 | Pass | Pass, 400 steps | ~10 s |
+| Build a 2-DOF pan-tilt mount with two servos and two potentiometers. | 200 | 3 links / 2 joints (`yaw`, `tilt` → `servo1..2`, generic) | 0 | Pass | Pass, 400 steps | ~9 s |
+| Create a 4-DOF robot arm with 4 servos and a gripper. | 200 | 5 links / 4 joints (`waist`, `shoulder`, `elbow`, `wrist_joint` → `servo1..4`, generic) | 1 | Pass | Pass, 400 steps | ~8 s |
+
+All three passed on their first robot attempt after the schema fixes below; circuits validated through the route, sketches compiled/simulated, and generated circuit warnings (e.g. external servo supply guidance) were preserved alongside robot warnings.
+
+### Phase 6 browser verification (2026-12-31, Chromium 826×622)
+
+- Loaded the live-generated 3-DOF candidate into the dev Studio lab via the local project cache, confirmed `3D Robot` tab appears, opens the lazy viewport, and `__cirkitraRobot.getViewportState()` reports `status: "ready"`, `view: "robot"`, 4 links / 3 joints.
+- After the responsive CSS fix, the `3D Robot` tab receives pointer hits (`elementFromPoint` = the tab button; zoom controls hidden at narrow canvas width).
+- Run starts the shared circuit + physics lifecycle: all three bindings become `Active` (generic servo ground-symbol fix), physics panel shows `Running`, joints hold home (`Waist 0.0°`, `Shoulder 0.2°`, `Elbow 90.2°`).
+- Focused 3D Inputs slider for Potentiometer 1 and pressed PageUp three times (50% → 80%, three Undo-worthy values in the input); after 1.8 s the joint panel showed `Waist Joint 8.8° · Active · 1.50 N·m` with the 3D arm rotated; screenshot saved.
+- Console: only expected dev-lab 401 auth noise (`/api/ai/usage`, Supabase projects); no robotics/worker/CSS errors. Temporary probe endpoint used to verify production server can load MuJoCo (`ok: true`, 400 steps) was removed.
+
+### Bugs found and fixed during Phase 6 verification
+
+1. **Gemini rejected the robot JSON schema (HTTP 400 INVALID_ARGUMENT, too many states)** — nested `minItems`/`maxItems` bounds on links/joints/parts arrays exploded constrained-decoding states. Removed bounds from nested container arrays (kept vec3 length and warnings bound); deterministic schema still enforces the limits. Regression: design schema test asserts no nested bounds.
+2. **Flat part schema caused cross-kind fields** (`fingerLength`/`opening` on every part, then `height` on fasteners) — switched to per-kind `anyOf` branches with only each kind's fields and required `kind`/`origin`/`material`, added explicit `PART FIELD CONTRACT` to the prompt, fixed the footer recipe wording (`height/2` → radius/length), and added a field-specific repair instruction. Regression: branch field tests + prompt/repair assertions.
+3. **Narrow canvas toolbar overlap** — zoom controls covered the 3D Robot tab at canvas widths ≤440 px; added container-query layout that hides zoom controls and uses `tools title` columns. Regression: CSS source assertion.
+4. **Generic servo marked Unpowered with ground symbols** — `resolveServoPowered` ignored `ground` endpoints even though the circuit solver treats ground symbols as common ground for SG90/MG996R. Now accepts ground-symbol returns. Regression: bindings test with active generic servo + VCC/GND wire removal cases.
+5. **Gripper removal prompt treated as required** — expanded explicit exclusion verbs (`remove/delete/drop/detach/does not/doesn't`) so `Remove the gripper from the robot arm` yields `forbidden` and still triggers an explicit robot edit. Regression: decision tests.
+6. **Earlier live schema failure** — original robot schema had a flat union and no maxItems fix; covered by items 1–2 above.
+
+### Phase 6 verification
+
+| Check | Result |
+|---|---|
+| `npx tsc --noEmit` | Pass |
+| `npm run lint` | Pass |
+| `npm run build` | Pass (after Next.js upgrade reminder retry) |
+| `npm test` | Pass — **817 tests, 0 failures** |
+| Real live candidates | Pass — 3/3 core prompts; deterministic validation + headless MuJoCo probe (400 steps) |
+| Production Node MuJoCo load | Pass — temporary production route returned `{ ok: true, steps: 400 }`; route removed and rebuilt |
+| Browser Studio integration | Pass — generated candidate opens 3D tab, active bindings, home hold, pot movement, clean console |
+| Known advisory | Next.js 16.4.0 security upgrade still pending user decision |
+
+### Phase 6 notes
+
+- Full live app/API prompt QA across all Phase 6B core and edge prompts (including live browser edits/failures) is intentionally deferred to Phase 6B; the three live candidates above were executed through the route with mocked billing adapters and injected into the dev lab for the browser physics check.
+- Generated circuits commonly use generic `servo` components and board 5V power with ground symbols; generic servo power resolution now matches SG90/MG996R behavior for ground-symbol returns, while external-supply voltage checks for generic servos remain the legacy board-rail fallback.
+- Gates 0–5 were approved; Gate 6 awaits review before Phase 6B.
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
@@ -438,3 +521,4 @@ Screenshots saved under `work/robotics-verification/phase5-circuit-physics/` (gi
 - **Phase 3 — 2026-12-31:** static 3D Robot tab, procedural mechanical visuals, joint hardware, Studio view switch, dev fixture gallery, and browser/home-pose verification complete; 750 tests pass. Ready for Gate 3 review.
 - **Phase 4 — 2026-12-31:** live MuJoCo physics worker, pure servo controller, flat world-pose rendering, physics/joint controls, mass/torque editing with recompile+reset, lifecycle cleanup, production CSP WebAssembly support, and headless/browser/production-performance verification complete; 762 tests pass. Ready for Gate 4 review.
 - **Phase 5 — 2026-12-31:** binding resolver, demo 3-servo/3-pot project, shared circuit+physics lifecycle and playback speed, per-joint torque gating, silent live pot updates, schematic pot dial + 3D Inputs overlay fast paths, single-Undo/cancel behavior, layout and regression verification complete; 775 tests pass. Ready for Gate 5 review.
+- **Phase 6 — 2026-12-31:** AI robot decision rules, mechanical-only prompt + per-kind schema, deterministic validator + headless MuJoCo probe, 3-attempt repair loop, route integration with usage/retry/isolation, live 3-prompt candidate verification, Studio browser smoke, responsive/bindings fixes, and regression tests complete; 817 tests pass. Ready for Gate 6 review.

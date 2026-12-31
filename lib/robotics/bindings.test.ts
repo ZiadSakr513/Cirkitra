@@ -163,6 +163,54 @@ test("unbound, unwired, and not-attached statuses disable torque with clear prec
   assert.ok(Object.values(unbound.joints).every((binding) => binding.status === "unbound" && !binding.enabled));
 });
 
+test("generic servo bindings use the board rail and ground-symbol power fallback", () => {
+  const project: CircuitProject = {
+    schemaVersion: 1,
+    id: "generic-servo",
+    name: "Generic servo",
+    description: "",
+    board: "arduino-uno",
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Arduino Uno", x: 0, y: 0 },
+      { id: "arm", type: "servo", label: "Arm servo", x: 200, y: 0 },
+      { id: "gnd", type: "ground", label: "Ground", x: 100, y: 100 },
+    ],
+    connections: [
+      { id: "vcc", from: { componentId: "arm", pin: "VCC" }, to: { componentId: "uno", pin: "5V" } },
+      { id: "gnd", from: { componentId: "arm", pin: "GND" }, to: { componentId: "gnd", pin: "GND" } },
+      { id: "sig", from: { componentId: "arm", pin: "SIG" }, to: { componentId: "uno", pin: "D9" } },
+    ],
+    code: `#include <Servo.h>
+Servo armServo;
+void setup() {
+  armServo.attach(9);
+}
+void loop() {
+  armServo.write(90);
+  delay(20);
+}
+`,
+  };
+  const robot = cloneRobotFixture(ARM_3DOF);
+  robot.joints[0]!.actuator = { componentId: "arm", direction: 1, offsetDeg: -90, servoModel: "generic" };
+  delete robot.joints[1]!.actuator;
+  delete robot.joints[2]!.actuator;
+
+  const active = resolveRobotJointDrives(robot, project, simulate(project));
+  assert.equal(active.joints.waist?.status, "active");
+  assert.equal(active.joints.waist?.enabled, true);
+  assert.equal(active.joints.waist?.servoAngleDeg, 90);
+  assert.equal(active.joints.waist?.servoPin, 9);
+  assert.equal(active.drives.waist?.enabled, true);
+
+  for (const [label, wireId] of [["VCC", "vcc"], ["GND", "gnd"]] as const) {
+    const broken: CircuitProject = { ...project, connections: project.connections.filter((wire) => wire.id !== wireId) };
+    const resolved = resolveRobotJointDrives(robot, broken, simulate(broken));
+    assert.equal(resolved.joints.waist?.status, "unpowered", `${label} removal must disable torque`);
+    assert.equal(resolved.joints.waist?.enabled, false);
+  }
+});
+
 test("passive joints are left out of actuator binding resolution", () => {
   const project = createRoboticsArmDemoProject();
   const robot = cloneRobotFixture(ARM_3DOF);

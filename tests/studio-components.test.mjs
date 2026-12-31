@@ -541,3 +541,109 @@ test("Phase 5 couples the circuit simulator, shared lifecycle, and robot drives 
   assert.match(testScript, /lib\/robotics\/bindings\.test\.ts/);
   assert.match(testScript, /lib\/simulator\/live-project\.test\.ts/);
 });
+
+test("Phase 6 generates validated robots, isolates robot failures, and keeps the 3D tab clickable", async () => {
+  const [
+    implementation,
+    decision,
+    design,
+    validate,
+    generate,
+    bindings,
+    nextConfig,
+    styles,
+    packageJson,
+  ] = await Promise.all([
+    readFile(new URL("../app/api/ai/generate/implementation.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/ai/decision.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/ai/design.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/ai/validate.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/ai/generate.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/bindings.ts", import.meta.url), "utf8"),
+    readFile(new URL("../next.config.ts", import.meta.url), "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  // Route integration: robot stage runs after circuit success and merges warnings.
+  assert.match(implementation, /decideRoboticsStage\(\{/);
+  assert.match(implementation, /generateRobotForCircuit\(\{/);
+  assert.match(implementation, /action: RoboticsStageDecision\["action"\]/);
+  assert.match(implementation, /runRoboticsGenerationStage\(/);
+  assert.match(implementation, /robotStage\.robotics/);
+  assert.match(implementation, /\.\.\.finalEnvelope\.warnings, \.\.\.robotStage\.warnings/);
+  assert.match(implementation, /type GenerationProgressStage = [^;]*"robot"/);
+  assert.match(implementation, /options\.onProgress\?\.\("robot"/);
+  assert.match(implementation, /stageLabel: request\.stageLabel/);
+  assert.match(implementation, /repairAttempt: request\.repairAttempt/);
+  assert.match(implementation, /onProviderUsage: options\.onProviderUsage/);
+  assert.match(implementation, /keepPrevious[\s\S]*?previous 3D robot model was kept/);
+  assert.match(implementation, /3D robot not generated:/);
+
+  // Decision rules: robot prompts + servos, no-servo warning, edits keep/repair/remove.
+  assert.match(decision, /action: "generate", reason: "new-robot"/);
+  assert.match(decision, /action: "skip",\s*reason: "no-servos"/);
+  assert.match(decision, /No servo components are in the generated circuit/);
+  assert.match(decision, /action: "keep",\s*reason: "unrelated-edit"/);
+  assert.match(decision, /action: "edit",\s*reason: "binding-changed"/);
+  assert.match(decision, /action: "edit",\s*reason: "explicit-robot-edit"/);
+  assert.match(decision, /action: "remove",\s*reason: "no-servos"/);
+  assert.match(decision, /action: "generate",\s*reason: "invalid-previous-robot"/);
+  assert.match(decision, /const EDIT_VERB =/);
+  assert.match(decision, /const circuitControlEdit =/);
+  assert.match(decision, /remove\|delete\|drop\|detach/);
+
+  // Prompt + schema: mechanical catalog, per-kind schema branches, gripper rule, repair guidance.
+  assert.match(design, /ROBOT_MECHANICAL_CATALOG/);
+  assert.match(design, /ROBOT_ARCHETYPES/);
+  assert.match(design, /ROBOT_PART_FIELD_CONTRACT/);
+  assert.match(design, /const PART_OUTPUT_BRANCHES = \[/);
+  assert.match(design, /const PART_OUTPUT_SCHEMA = \{\s*anyOf: PART_OUTPUT_BRANCHES,?\s*\}/);
+  assert.doesNotMatch(design, /maxItems: ROBOT_MAX_LINKS/);
+  assert.doesNotMatch(design, /maxItems: ROBOT_MAX_JOINTS/);
+  assert.doesNotMatch(design, /minItems: 1,\s*maxItems: 16/);
+  assert.match(design, /const ROBOT_GENERATION_MAX_REPAIR_ATTEMPTS = 3/);
+  assert.match(design, /ROBOT_GENERATION_MAX_OUTPUT_TOKENS = 24_576/);
+  assert.match(design, /fasteners use length\/radius, never height/);
+  assert.match(design, /DEFAULT GRIPPER RULE/);
+  assert.match(design, /PURELY MECHANICAL 3D ROBOT/);
+  assert.match(design, /Never include servos, motors, PCBs, boards, LEDs/);
+
+  // Deterministic validation: bindings, gripper, geometry, electronics, MJCF + MuJoCo probe.
+  assert.match(validate, /compileRobotToMjcf\(robot\)/);
+  assert.match(validate, /import\("@mujoco\/mujoco"\)/);
+  assert.match(validate, /mj_step\(model, data\)/);
+  assert.match(validate, /data\?\.delete\(\)/);
+  assert.match(validate, /model\?\.delete\(\)/);
+  assert.match(validate, /must be \$\{expectedOffset\} \(= homeDeg - direction \* 90\)/);
+  assert.match(validate, /is electronic: 3D robot parts must be mechanical only/);
+  assert.match(validate, /must include exactly one gripper part/);
+  assert.match(validate, /at most one gripper part/);
+  assert.match(validate, /is not an end link/);
+  assert.match(validate, /within 0\.03 m of its parts/);
+  assert.match(validate, /child link parts must start at or touch \(0,0,0\)/);
+  assert.match(generate, /for \(let attempt = 0; attempt <= maxRepairs; attempt \+= 1\)/);
+  assert.match(generate, /robotRepairInstructions\(lastIssues\)/);
+  assert.match(generate, /rejectedResponse = response\.content\.slice\(0, 24_000\)/);
+  assert.match(generate, /rejectedResponse,/);
+  assert.match(generate, /kind: "truncated"/);
+  assert.match(generate, /reason: "provider"/);
+
+  // Server runtime: keep MuJoCo external so its sibling wasm resolves on Node.
+  assert.match(nextConfig, /serverExternalPackages: \["@mujoco\/mujoco"\]/);
+
+  // Generic servo fallback accepts ground-symbol returns like the simulator does.
+  assert.match(bindings, /endpoint\.boardId === "ground"\s*\|\|\s*getBoardProfile\(endpoint\.boardId\)\?\.groundPins\.includes\(endpoint\.pin\)/);
+
+  // Responsive fix: at narrow canvas widths hide zoom controls instead of overlapping the view switch.
+  const narrowToolbar = styles.match(/@container schematic \(max-width: 440px\) \{([\s\S]*?)\n\}/)?.[1];
+  assert.ok(narrowToolbar, "narrow-canvas toolbar container rule should exist");
+  assert.match(narrowToolbar, /grid-template-areas:\s*"tools title"/);
+  assert.match(narrowToolbar, /\.zoom-controls \{ display: none; \}/);
+
+  const testScript = JSON.parse(packageJson).scripts.test;
+  assert.match(testScript, /lib\/robotics\/ai\/decision\.test\.ts/);
+  assert.match(testScript, /lib\/robotics\/ai\/design\.test\.ts/);
+  assert.match(testScript, /lib\/robotics\/ai\/validate\.test\.ts/);
+  assert.match(testScript, /lib\/robotics\/ai\/generate\.test\.ts/);
+});

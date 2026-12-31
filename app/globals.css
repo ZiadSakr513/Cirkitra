@@ -1702,3 +1702,15 @@ body.resizing-row * {
   .robot-inputs-panel { width: min(160px, 44%); }
   .robot-inputs-panel.is-collapsed { width: auto; max-width: min(170px, 52%); }
 }
+
+/* When side panels leave a narrow canvas, keep the Schematic/3D Robot switch
+   clickable instead of letting the zoom controls overlap it. */
+@container schematic (max-width: 440px) {
+  .canvas-toolbar {
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas:
+      "tools title"
+      "panels panels";
+  }
+  .zoom-controls { display: none; }
+}

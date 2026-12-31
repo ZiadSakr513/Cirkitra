@@ -72,7 +72,10 @@ function resolveServoPowered(
 
   // Generic "servo" parts have no simulator state entry yet; fall back to
   // checking that VCC reaches a suitable board rail and GND reaches a board
-  // ground through the same electrical graph.
+  // ground pin or a ground symbol through the same electrical graph. Ground
+  // symbols are treated as common ground by the circuit solver (matching the
+  // SG90/MG996R `powered` state), so generated circuits that terminate servo
+  // returns in ground symbols must not be misreported as unpowered.
   const supply = getComponentDefinition(component.type)?.metadata?.supplies?.[0];
   const minVolts = supply?.minVolts ?? 4.5;
   const maxVolts = supply?.maxVolts ?? 6.5;
@@ -84,8 +87,9 @@ function resolveServoPowered(
     });
   if (!vccOk) return false;
   return resolveComponentBoardPinEndpoints(project, component.id, "GND")
-    .filter((endpoint) => endpoint.boardId !== "ground")
-    .some((endpoint) => getBoardProfile(endpoint.boardId)?.groundPins.includes(endpoint.pin));
+    .some((endpoint) =>
+      endpoint.boardId === "ground"
+      || getBoardProfile(endpoint.boardId)?.groundPins.includes(endpoint.pin));
 }
 
 /**
