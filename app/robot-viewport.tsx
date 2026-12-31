@@ -5,7 +5,6 @@ import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 
-import { computeLinkPhysical } from "../lib/robotics/parts.ts";
 import type { RobotCompilationMetadata } from "../lib/robotics/compiler.ts";
 import { clampNumber, radiansToDegrees } from "../lib/robotics/math.ts";
 import {
@@ -13,7 +12,7 @@ import {
   type RobotJointBinding,
 } from "../lib/robotics/bindings.ts";
 import type { RoboticsProject, RobotJoint, Vec3 } from "../lib/robotics/schema.ts";
-import { resolveServoSpec } from "../lib/robotics/servos.ts";
+import { RobotInspector } from "./robot-inspector";
 import {
   ROBOT_STATE_FLOATS_PER_BODY,
   ROBOT_STATE_FLOATS_PER_JOINT,
@@ -145,65 +144,6 @@ function persistCollapse(key: string, collapsed: boolean): void {
   }
 }
 
-function currentMassKg(link: RoboticsProject["links"][number]): number {
-  return link.massKg ?? computeLinkPhysical(link).massKg;
-}
-
-function currentMaxTorqueNm(joint: RobotJoint): number | null {
-  const actuator = joint.actuator;
-  if (!actuator) return null;
-  return resolveServoSpec(actuator.servoModel ?? "generic", {
-    maxTorqueNm: actuator.maxTorqueNm,
-    maxSpeedDegPerSec: actuator.maxSpeedDegPerSec,
-  }).maxTorqueNm;
-}
-
-function formatInputNumber(value: number): string {
-  const rounded = Number(value.toPrecision(6));
-  return String(rounded);
-}
-
-function sameDisplayedNumber(a: number, b: number): boolean {
-  return formatInputNumber(a) === formatInputNumber(b);
-}
-
-function commitLinkMass(
-  model: RoboticsProject,
-  linkId: string,
-  massKg: number,
-  onModelCommit?: (next: RoboticsProject) => void,
-): boolean {
-  if (!onModelCommit || !Number.isFinite(massKg) || massKg < 0.0001 || massKg > 50) return false;
-  const link = model.links.find((candidate) => candidate.id === linkId);
-  if (!link) return false;
-  if (sameDisplayedNumber(massKg, currentMassKg(link))) return true;
-  const next = structuredClone(model);
-  const nextLink = next.links.find((candidate) => candidate.id === linkId);
-  if (!nextLink) return false;
-  nextLink.massKg = massKg;
-  onModelCommit(next);
-  return true;
-}
-
-function commitJointTorque(
-  model: RoboticsProject,
-  jointId: string,
-  maxTorqueNm: number,
-  onModelCommit?: (next: RoboticsProject) => void,
-): boolean {
-  if (!onModelCommit || !Number.isFinite(maxTorqueNm) || maxTorqueNm < 0.0001 || maxTorqueNm > 100) return false;
-  const joint = model.joints.find((candidate) => candidate.id === jointId);
-  const currentTorque = joint ? currentMaxTorqueNm(joint) : null;
-  if (currentTorque === null) return false;
-  if (sameDisplayedNumber(maxTorqueNm, currentTorque)) return true;
-  const next = structuredClone(model);
-  const nextJoint = next.joints.find((candidate) => candidate.id === jointId);
-  if (!nextJoint?.actuator) return false;
-  nextJoint.actuator.maxTorqueNm = maxTorqueNm;
-  onModelCommit(next);
-  return true;
-}
-
 export function RobotViewport({
   model,
   onViewportStatus,
@@ -249,6 +189,7 @@ export function RobotViewport({
       : true,
   );
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [inspectorNotice, setInspectorNotice] = useState<string | null>(null);
   const [running, setRunning] = useState(true);
   const [servoPower, setServoPower] = useState(true);
   const [targets, setTargets] = useState<Record<string, number>>(() => buildHomeTargets(model));
@@ -885,70 +826,15 @@ export function RobotViewport({
                   onClick={() => setSettingsOpen((open) => !open)}
                   aria-expanded={settingsOpen}
                 >
-                  {settingsOpen ? "Hide model settings" : "Model settings"}
+                  {settingsOpen ? "Hide robot inspector" : "Robot inspector"}
                 </button>
                 {settingsOpen && (
-                  <div className="robot-settings">
-                    <p className="robot-settings-heading">Link mass (kg)</p>
-                    {model.links.map((link) => {
-                      const mass = currentMassKg(link);
-                      return (
-                        <label key={link.id} className="robot-setting-row">
-                          <span>{link.name}</span>
-                          <input
-                            key={`${link.id}-${mass}`}
-                            type="number"
-                            min={0.0001}
-                            max={50}
-                            step="any"
-                            defaultValue={formatInputNumber(mass)}
-                            disabled={!onModelCommit}
-                            aria-label={`${link.name} mass in kilograms`}
-                            onBlur={(event) => {
-                              const value = Number(event.currentTarget.value);
-                              if (!commitLinkMass(model, link.id, value, onModelCommit)) {
-                                event.currentTarget.value = formatInputNumber(mass);
-                              }
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter") event.currentTarget.blur();
-                            }}
-                          />
-                        </label>
-                      );
-                    })}
-                    <p className="robot-settings-heading">Servo max torque (N·m)</p>
-                    {actuatedJoints.map((joint) => {
-                      const maxTorque = currentMaxTorqueNm(joint) ?? 0;
-                      return (
-                        <label key={joint.id} className="robot-setting-row">
-                          <span>{joint.name}</span>
-                          <input
-                            key={`${joint.id}-${maxTorque}`}
-                            type="number"
-                            min={0.0001}
-                            max={100}
-                            step="any"
-                            defaultValue={formatInputNumber(maxTorque)}
-                            disabled={!onModelCommit}
-                            aria-label={`${joint.name} max torque in newton meters`}
-                            onBlur={(event) => {
-                              const value = Number(event.currentTarget.value);
-                              if (!commitJointTorque(model, joint.id, value, onModelCommit)) {
-                                event.currentTarget.value = formatInputNumber(maxTorque);
-                              }
-                            }}
-                            onKeyDown={(event) => {
-                              if (event.key === "Enter") event.currentTarget.blur();
-                            }}
-                          />
-                        </label>
-                      );
-                    })}
-                    <p className="robot-settings-note">
-                      Changes save as one Undo step, recompile the model, and reset the pose.
-                    </p>
-                  </div>
+                  <RobotInspector
+                    model={model}
+                    onModelCommit={onModelCommit}
+                    notice={inspectorNotice}
+                    onNotice={setInspectorNotice}
+                  />
                 )}
               </div>
             )}

@@ -383,7 +383,7 @@ test("live robot physics runs MuJoCo in a worker with typed-array telemetry and 
   assert.match(controller, /if \(input\.enabled === false\) return 0;/);
   assert.match(controller, /clampNumber\(raw, -limit, limit\)/);
 
-  // Viewport: explicit lifecycle, controls, live joint readouts and model settings.
+  // Viewport: explicit lifecycle, controls, live joint readouts and robot inspector.
   assert.match(viewport, /document\.addEventListener\("visibilitychange"/);
   assert.match(viewport, /const desiredRunning = lifecycleRef\.current[\s\S]*?type: "setRunning", running: desiredRunning/);
   assert.match(viewport, /type: "setRunning", running: false/);
@@ -393,7 +393,7 @@ test("live robot physics runs MuJoCo in a worker with typed-array telemetry and 
   assert.match(viewport, /\{effectiveRunning \? "Pause" : "Play"\}/);
   assert.match(viewport, /Reset pose/);
   assert.match(viewport, /aria-label=\{`\$\{joint\.name\} target angle`\}/);
-  assert.match(viewport, /Model settings/);
+  assert.match(viewport, /Robot inspector/);
   assert.match(viewport, /data-physics-running=/);
   assert.match(viewport, /data-sim-time=/);
   assert.match(viewport, /data-steps-per-second=/);
@@ -646,4 +646,91 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
   assert.match(testScript, /lib\/robotics\/ai\/design\.test\.ts/);
   assert.match(testScript, /lib\/robotics\/ai\/validate\.test\.ts/);
   assert.match(testScript, /lib\/robotics\/ai\/generate\.test\.ts/);
+});
+
+test("Phase 7 adds the robot inspector, engineering exports, URDF import, and deterministic headless runner", async () => {
+  const [
+    viewport,
+    inspectorComponent,
+    inspectorLib,
+    urdfLib,
+    importLib,
+    headlessLib,
+    headlessCli,
+    styles,
+    packageJson,
+  ] = await Promise.all([
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-inspector.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/inspector.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/urdf.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/urdf-import.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/headless.ts", import.meta.url), "utf8"),
+    readFile(new URL("../scripts/robot-simulate.ts", import.meta.url), "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  // Inspector edits: material/mass/friction, limits/home/damping, servo model/torque/speed.
+  assert.match(viewport, /<RobotInspector[\s\S]*?model=\{model\}[\s\S]*?onModelCommit=\{onModelCommit\}[\s\S]*?notice=\{inspectorNotice\}[\s\S]*?onNotice=\{setInspectorNotice\}/);
+  assert.match(inspectorComponent, /commitLinkMaterial\(model, link\.id/);
+  assert.match(inspectorComponent, /commitLinkMass\(model, link\.id/);
+  assert.match(inspectorComponent, /commitLinkFriction\(model, link\.id/);
+  assert.match(inspectorComponent, /commitJointLimits\(model, joint\.id/);
+  assert.match(inspectorComponent, /commitJointHome\(model, joint\.id/);
+  assert.match(inspectorComponent, /commitJointDamping\(model, joint\.id/);
+  assert.match(inspectorComponent, /commitServoModel\(model, joint\.id/);
+  assert.match(inspectorComponent, /commitServoMaxTorque\(model, joint\.id/);
+  assert.match(inspectorComponent, /commitServoMaxSpeed\(model, joint\.id/);
+  assert.match(inspectorComponent, /mass in kilograms/);
+  assert.match(inspectorComponent, /minimum limit in degrees/);
+  assert.match(inspectorComponent, /servo model/);
+  assert.match(inspectorComponent, /max speed in degrees per second/);
+  assert.match(inspectorLib, /export function commitLinkMaterial/);
+  assert.match(inspectorLib, /safeParseRoboticsProject\(candidate\)/);
+  assert.match(inspectorLib, /delete actuator\.maxTorqueNm/);
+
+  // Export/import controls and pure exporters.
+  assert.match(inspectorComponent, /Download MJCF/);
+  assert.match(inspectorComponent, /Download URDF \(\.zip\)/);
+  assert.match(inspectorComponent, /Download ROS 2 package \(\.zip\)/);
+  assert.match(inspectorComponent, /Import URDF \(\.zip\)/);
+  assert.match(inspectorComponent, /compileRobotToMjcf\(model\)/);
+  assert.match(inspectorComponent, /exportRobotUrdfZip\(model\)/);
+  assert.match(inspectorComponent, /exportRos2Package\(model\)/);
+  assert.match(inspectorComponent, /await importUrdfZip\(bytes\)/);
+  assert.match(inspectorComponent, /onModelCommit\(imported\.robot\)/);
+  assert.match(urdfLib, /export function exportRobotUrdfBundle/);
+  assert.match(urdfLib, /export function exportRos2Package/);
+  assert.match(urdfLib, /<ros2_control name=/);
+  assert.match(urdfLib, /mock_components\/GenericSystem/);
+  assert.match(urdfLib, /package\.xml/);
+  assert.match(urdfLib, /CMakeLists\.txt/);
+  assert.match(urdfLib, /display\.launch\.py/);
+  assert.match(urdfLib, /view_robot\.rviz/);
+  assert.match(urdfLib, /ros2_controllers\.yaml/);
+  assert.match(urdfLib, /cirkitra-robot-metadata/);
+  assert.match(importLib, /export async function importUrdfZip/);
+  assert.match(importLib, /Unsupported URDF joint type/);
+  assert.match(importLib, /Unsupported geometry <sphere>/);
+  assert.match(importLib, /mesh-only geometry/);
+  assert.match(importLib, /MAX_URDF_ZIP_BYTES/);
+  assert.match(importLib, /groundImportedRobot/);
+  assert.match(headlessLib, /export async function runHeadlessSimulation/);
+  assert.match(headlessLib, /new RobotPhysicsSession\(runtime, robot/);
+  assert.match(headlessLib, /HEADLESS_OUTPUT_SCHEMA_VERSION/);
+  assert.match(headlessCli, /extractRobot/);
+  assert.match(headlessCli, /process\.exitCode = 1/);
+
+  // Compact scrollable inspector CSS in the existing physics panel.
+  assert.match(styles, /\.robot-inspector-card \{/);
+  assert.match(styles, /\.robot-inspector-grid \{/);
+  assert.match(styles, /\.robot-inspector-error \{/);
+  assert.match(styles, /\.robot-import-input \{/);
+
+  const parsedPackage = JSON.parse(packageJson);
+  for (const name of ["inspector", "zip", "urdf", "headless"]) {
+    assert.ok(parsedPackage.scripts.test.includes(`lib/robotics/${name}.test.ts`), `${name} tests registered`);
+  }
+  assert.match(parsedPackage.scripts["robot:simulate"], /scripts\/robot-simulate\.ts/);
 });
