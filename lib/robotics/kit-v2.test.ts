@@ -203,6 +203,38 @@ test("Phase 9A fixtures validate through the AI generator contract with matching
   }
 });
 
+test("vertical rails on horizontal prismatic axes are rejected with a rail-orientation repair issue", async () => {
+  const bad = structuredClone(CARTESIAN_3DOF);
+  const frame = bad.links.find((link) => link.id === "frame")!;
+  for (const part of frame.parts) {
+    if (part.kind === "rail") delete part.rotationDeg;
+  }
+  const xCarriage = bad.links.find((link) => link.id === "x_carriage")!;
+  for (const part of xCarriage.parts) {
+    if (part.kind === "rail") delete part.rotationDeg;
+  }
+  const circuit = circuitFrom([["servo_x", "servo"], ["servo_y", "servo"], ["servo_z", "servo"]]);
+  const result = await validateGeneratedRobot(bad, {
+    circuitProject: circuit,
+    prompt: "Create a 3-axis Cartesian gantry",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.ok(
+      result.issues.some((issue) => /prismatic axis \[1, 0, 0\].*rail part.*instead of along the joint axis/.test(issue)),
+      JSON.stringify(result.issues),
+    );
+    assert.ok(result.issues.some((issue) => /prismatic axis \[0, 1, 0\].*rail part/.test(issue)), JSON.stringify(result.issues));
+  }
+  const valid = await validateGeneratedRobot(CARTESIAN_3DOF, {
+    circuitProject: circuit,
+    prompt: "Create a 3-axis Cartesian gantry",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(valid.ok, true, valid.ok ? "" : JSON.stringify(valid.issues));
+});
+
 test("wheel, rod and rail parts derive valid physical properties", () => {
   const link = {
     id: "parts",

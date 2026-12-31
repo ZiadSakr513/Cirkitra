@@ -1,6 +1,7 @@
 import type { MjData, MjModel } from "@mujoco/mujoco";
 
 import { compileRobotToMjcf } from "../compiler.ts";
+import { mat3FromEulerDeg, mat3Vec } from "../math.ts";
 import { linkAabb, partAabb, type Aabb } from "../parts.ts";
 import {
   ROBOT_PART_KINDS,
@@ -524,6 +525,36 @@ function linkConnectivityIssues(robot: RoboticsProject): string[] {
   return issues;
 }
 
+/**
+ * Semantic layout check: a rail part extends along local +Z. For a prismatic
+ * axis it must be rotated to line up with that axis (X: [0,90,0], Y:
+ * [90,0,0], Z: [0,0,0]) so a horizontal gantry does not render vertical posts.
+ */
+function railOrientationIssues(robot: RoboticsProject): string[] {
+  const issues: string[] = [];
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  robot.joints.forEach((joint, index) => {
+    if (joint.type !== "prismatic") return;
+    const parent = linksById.get(joint.parentLinkId);
+    if (!parent) return;
+    const axisLength = Math.hypot(joint.axis[0], joint.axis[1], joint.axis[2]);
+    if (!(axisLength > 0)) return;
+    const axis: Vec3 = [joint.axis[0] / axisLength, joint.axis[1] / axisLength, joint.axis[2] / axisLength];
+    for (const part of parent.parts) {
+      if (part.kind !== "rail") continue;
+      const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
+      const railAxis = mat3Vec(rotation, [0, 0, 1] as Vec3);
+      const alignment = Math.abs(railAxis[0] * axis[0] + railAxis[1] * axis[1] + railAxis[2] * axis[2]);
+      if (alignment < 0.95) {
+        issues.push(
+          `$.joints[${index}] prismatic axis [${joint.axis.join(", ")}] has rail part at ${formatSnapVec(part.origin ?? [0, 0, 0])} on parent link "${parent.id}" oriented ${formatSnapVec(railAxis)} instead of along the joint axis; rotate X rails rotationDeg [0,90,0], Y rails [90,0,0], Z rails [0,0,0] so rails lie along the axis.`,
+        );
+      }
+    }
+  });
+  return issues;
+}
+
 function geometryIssues(robot: RoboticsProject): string[] {
   const issues: string[] = [];
   const linksById = new Map(robot.links.map((link) => [link.id, link]));
@@ -589,6 +620,7 @@ export async function validateGeneratedRobot(
   issues.push(...bindingIssues(robot, options.circuitProject));
   issues.push(...gripperIssues(robot, options.prompt));
   issues.push(...linkConnectivityIssues(robot));
+  issues.push(...railOrientationIssues(robot));
   issues.push(...geometryIssues(robot));
   if (issues.length) return { ok: false, issues: [...new Set(issues)].slice(0, 30) };
 

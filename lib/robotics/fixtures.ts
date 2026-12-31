@@ -510,6 +510,8 @@ const CARTESIAN_3DOF: RoboticsProject = {
       name: "X carriage",
       parts: [
         { kind: "plate", size: [0.14, 0.18, 0.016], cornerRadius: 0.006, holes: "corners", material: "aluminum", origin: [0, 0, 0.008] },
+        { kind: "rail", length: 0.2, width: 0.018, height: 0.012, material: "steel", rotationDeg: [90, 0, 0], origin: [-0.055, 0.1, 0.018] },
+        { kind: "rail", length: 0.2, width: 0.018, height: 0.012, material: "steel", rotationDeg: [90, 0, 0], origin: [0.055, 0.1, 0.018] },
       ],
     },
     {
@@ -537,7 +539,7 @@ const CARTESIAN_3DOF: RoboticsProject = {
     },
     {
       id: "y_axis", name: "Y axis", type: "prismatic", parentLinkId: "x_carriage", childLinkId: "y_carriage",
-      origin: [0, 0, 0.016], axis: [0, 1, 0], limits: { minMeters: -0.055, maxMeters: 0.055 }, homeMeters: 0,
+      origin: [0, 0, 0.024], axis: [0, 1, 0], limits: { minMeters: -0.055, maxMeters: 0.055 }, homeMeters: 0,
       damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_y", { metersPerDeg: 0.0006 }),
     },
     {
