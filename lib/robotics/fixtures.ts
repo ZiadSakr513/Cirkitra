@@ -481,6 +481,191 @@ const ARM_4DOF_GRIPPER: RoboticsProject = {
   ],
 };
 
+function servoActuator(componentId: string, options: { direction?: 1 | -1; offsetDeg?: number; servoModel?: "sg90" | "mg996r" | "generic"; metersPerDeg?: number } = {}) {
+  return {
+    componentId,
+    direction: options.direction ?? 1,
+    offsetDeg: options.offsetDeg ?? -90,
+    servoModel: options.servoModel ?? "generic",
+    ...(options.metersPerDeg !== undefined ? { metersPerDeg: options.metersPerDeg } : {}),
+  };
+}
+
+/** Phase 9A proof: Cartesian pick-and-place stage (3 prismatic axes). */
+const CARTESIAN_3DOF: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "Cartesian 3-DOF Gantry",
+  links: [
+    {
+      id: "frame",
+      name: "Gantry frame and X rails",
+      parts: [
+        { kind: "plate", size: [0.32, 0.24, 0.012], cornerRadius: 0.008, holes: "corners", material: "aluminum", origin: [0, 0, 0.006] },
+        { kind: "rail", length: 0.28, width: 0.02, height: 0.014, material: "steel", rotationDeg: [0, 90, 0], origin: [-0.14, -0.07, 0.018] },
+        { kind: "rail", length: 0.28, width: 0.02, height: 0.014, material: "steel", rotationDeg: [0, 90, 0], origin: [-0.14, 0.07, 0.018] },
+      ],
+    },
+    {
+      id: "x_carriage",
+      name: "X carriage",
+      parts: [
+        { kind: "plate", size: [0.14, 0.18, 0.016], cornerRadius: 0.006, holes: "corners", material: "aluminum", origin: [0, 0, 0.008] },
+      ],
+    },
+    {
+      id: "y_carriage",
+      name: "Y carriage",
+      parts: [
+        { kind: "plate", size: [0.11, 0.12, 0.014], cornerRadius: 0.005, holes: "corners", material: "aluminum", origin: [0, 0, 0.007] },
+      ],
+    },
+    {
+      id: "z_tool",
+      name: "Z tool carriage",
+      parts: [
+        { kind: "plate", size: [0.07, 0.07, 0.01], cornerRadius: 0.004, holes: "corners", material: "plastic", origin: [0, 0, 0.005] },
+        { kind: "disc", radius: 0.022, thickness: 0.006, holes: "center", material: "plastic", origin: [0, 0, 0.013] },
+        { kind: "gripper", fingerLength: 0.045, width: 0.042, opening: 0.026, material: "plastic", origin: [0, 0, 0.016] },
+      ],
+    },
+  ],
+  joints: [
+    {
+      id: "x_axis", name: "X axis", type: "prismatic", parentLinkId: "frame", childLinkId: "x_carriage",
+      origin: [0, 0, 0.03], axis: [1, 0, 0], limits: { minMeters: -0.08, maxMeters: 0.08 }, homeMeters: 0,
+      damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_x", { metersPerDeg: 0.0008 }),
+    },
+    {
+      id: "y_axis", name: "Y axis", type: "prismatic", parentLinkId: "x_carriage", childLinkId: "y_carriage",
+      origin: [0, 0, 0.016], axis: [0, 1, 0], limits: { minMeters: -0.055, maxMeters: 0.055 }, homeMeters: 0,
+      damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_y", { metersPerDeg: 0.0006 }),
+    },
+    {
+      id: "z_axis", name: "Z lift", type: "prismatic", parentLinkId: "y_carriage", childLinkId: "z_tool",
+      origin: [0, 0, 0.014], axis: [0, 0, 1], limits: { minMeters: 0, maxMeters: 0.09 }, homeMeters: 0.02,
+      damping: 0.08, armature: 0.02, frictionLoss: 0.02, actuator: servoActuator("servo_z", { metersPerDeg: 0.0005 }),
+    },
+  ],
+};
+
+/** Phase 9A proof: SCARA pick-and-place arm (2 revolute + prismatic Z + wrist roll). */
+const SCARA_4DOF: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "SCARA 4-DOF Desktop Arm",
+  links: [
+    {
+      id: "base", name: "SCARA base", parts: [
+        { kind: "plate", size: [0.24, 0.24, 0.012], cornerRadius: 0.008, holes: "grid", material: "plastic", origin: [0, 0, 0.006] },
+        { kind: "disc", radius: 0.055, thickness: 0.012, teeth: true, holes: "boltCircle", material: "aluminum", origin: [0, 0, 0.018] },
+        { kind: "rod", length: 0.03, radius: 0.03, material: "aluminum", origin: [0, 0, 0.012] },
+      ],
+    },
+    {
+      id: "turret", name: "Turret and first arm", parts: [
+        { kind: "disc", radius: 0.045, thickness: 0.01, holes: "center", material: "aluminum", origin: [0, 0, 0.005] },
+        { kind: "rod", length: 0.035, radius: 0.012, material: "aluminum", origin: [0, 0, 0.01] },
+        { kind: "link", length: 0.11, width: 0.044, thickness: 0.02, lighteningHoles: true, material: "aluminum", rotationDeg: [0, 90, 0], origin: [0, 0, 0.05] },
+      ],
+    },
+    {
+      id: "forearm", name: "Second arm", parts: [
+        { kind: "disc", radius: 0.032, thickness: 0.012, holes: "center", material: "aluminum", origin: [0, 0, 0] },
+        { kind: "link", length: 0.09, width: 0.036, thickness: 0.018, lighteningHoles: true, material: "aluminum", rotationDeg: [0, 90, 0], origin: [0, 0, 0.014] },
+      ],
+    },
+    {
+      id: "z_carriage", name: "Z quill and wrist flange", parts: [
+        { kind: "rod", length: 0.07, radius: 0.007, material: "steel", origin: [0, 0, -0.05] },
+        { kind: "disc", radius: 0.02, thickness: 0.006, holes: "center", material: "aluminum", origin: [0, 0, -0.053] },
+      ],
+    },
+    {
+      id: "tool", name: "Wrist roll tool", parts: [
+        { kind: "gripper", fingerLength: 0.045, width: 0.04, opening: 0.024, material: "plastic", rotationDeg: [180, 0, 0] },
+      ],
+    },
+  ],
+  joints: [
+    {
+      id: "waist", name: "Base rotation", type: "revolute", parentLinkId: "base", childLinkId: "turret",
+      origin: [0, 0, 0.024], axis: [0, 0, 1], limits: { minDeg: -135, maxDeg: 135 }, homeDeg: 0,
+      damping: 0.05, armature: 0.02, frictionLoss: 0.01, actuator: servoActuator("servo_waist"),
+    },
+    {
+      id: "shoulder", name: "Shoulder", type: "revolute", parentLinkId: "turret", childLinkId: "forearm",
+      origin: [0.11, 0, 0.05], axis: [0, 0, 1], limits: { minDeg: -110, maxDeg: 110 }, homeDeg: 0,
+      damping: 0.05, armature: 0.02, frictionLoss: 0.01, actuator: servoActuator("servo_shoulder"),
+    },
+    {
+      id: "z_axis", name: "Z lift", type: "prismatic", parentLinkId: "forearm", childLinkId: "z_carriage",
+      origin: [0.09, 0, 0.014], axis: [0, 0, 1], limits: { minMeters: 0, maxMeters: 0.08 }, homeMeters: 0.03,
+      damping: 0.06, armature: 0.01, frictionLoss: 0.01, actuator: servoActuator("servo_z", { direction: 1, offsetDeg: 0, metersPerDeg: 0.0005 }),
+    },
+    {
+      id: "wrist", name: "Wrist roll", type: "revolute", parentLinkId: "z_carriage", childLinkId: "tool",
+      origin: [0, 0, -0.056], axis: [0, 0, 1], limits: { minDeg: -180, maxDeg: 180 }, homeDeg: 0,
+      damping: 0.02, armature: 0.005, frictionLoss: 0.004, actuator: servoActuator("servo_wrist"),
+    },
+  ],
+};
+
+/** Phase 9A proof: branched tree with two independent arms on one waist. */
+const TWIN_ARM_TURRET: RoboticsProject = {
+  schemaVersion: ROBOTICS_SCHEMA_VERSION,
+  name: "Twin-Arm Turret",
+  links: [
+    {
+      id: "base", name: "Base", parts: [
+        { kind: "plate", size: [0.24, 0.2, 0.012], cornerRadius: 0.008, holes: "corners", material: "plastic", origin: [0, 0, 0.006] },
+        { kind: "disc", radius: 0.05, thickness: 0.012, teeth: true, holes: "boltCircle", material: "aluminum", origin: [0, 0, 0.018] },
+      ],
+    },
+    {
+      id: "turret", name: "Turret crossbar", parts: [
+        { kind: "disc", radius: 0.04, thickness: 0.008, holes: "center", material: "aluminum", origin: [0, 0, 0.004] },
+        { kind: "plate", size: [0.2, 0.06, 0.024], cornerRadius: 0.006, holes: "corners", material: "aluminum", origin: [0, 0, 0.02] },
+      ],
+    },
+    {
+      id: "left_arm", name: "Left arm", parts: [
+        { kind: "link", length: 0.13, width: 0.038, thickness: 0.018, lighteningHoles: true, material: "aluminum" },
+        { kind: "disc", radius: 0.019, thickness: 0.006, holes: "center", material: "aluminum", origin: [0, 0, 0.133] },
+        { kind: "gripper", fingerLength: 0.045, width: 0.04, opening: 0.024, material: "plastic", origin: [0, 0, 0.136] },
+      ],
+    },
+    {
+      id: "right_arm", name: "Right arm", parts: [
+        { kind: "link", length: 0.13, width: 0.038, thickness: 0.018, lighteningHoles: true, material: "aluminum" },
+        { kind: "disc", radius: 0.019, thickness: 0.006, holes: "center", material: "aluminum", origin: [0, 0, 0.133] },
+        { kind: "gripper", fingerLength: 0.045, width: 0.04, opening: 0.024, material: "plastic", origin: [0, 0, 0.136] },
+      ],
+    },
+  ],
+  joints: [
+    {
+      id: "waist", name: "Waist", type: "revolute", parentLinkId: "base", childLinkId: "turret",
+      origin: [0, 0, 0.024], axis: [0, 0, 1], limits: { minDeg: -90, maxDeg: 90 }, homeDeg: 0,
+      damping: 0.04, armature: 0.01, frictionLoss: 0.006, actuator: servoActuator("servo_waist"),
+    },
+    {
+      id: "left_shoulder", name: "Left shoulder", type: "revolute", parentLinkId: "turret", childLinkId: "left_arm",
+      origin: [-0.08, 0, 0.02], axis: [0, 1, 0], limits: { minDeg: -45, maxDeg: 85 }, homeDeg: 0,
+      damping: 0.03, armature: 0.008, frictionLoss: 0.005, actuator: servoActuator("servo_left"),
+    },
+    {
+      id: "right_shoulder", name: "Right shoulder", type: "revolute", parentLinkId: "turret", childLinkId: "right_arm",
+      origin: [0.08, 0, 0.02], axis: [0, 1, 0], limits: { minDeg: -45, maxDeg: 85 }, homeDeg: 0,
+      damping: 0.03, armature: 0.008, frictionLoss: 0.005, actuator: servoActuator("servo_right"),
+    },
+  ],
+};
+
+export const PHASE9_FIXTURES: readonly RoboticsProject[] = [
+  CARTESIAN_3DOF,
+  SCARA_4DOF,
+  TWIN_ARM_TURRET,
+];
+
 export const VALID_ROBOT_FIXTURES: readonly RoboticsProject[] = [
   PAN_TILT_2DOF,
   ARM_3DOF,
@@ -491,4 +676,4 @@ export function cloneRobotFixture(fixture: RoboticsProject): RoboticsProject {
   return structuredClone(fixture);
 }
 
-export { PAN_TILT_2DOF, ARM_3DOF, ARM_4DOF_GRIPPER };
+export { PAN_TILT_2DOF, ARM_3DOF, ARM_4DOF_GRIPPER, CARTESIAN_3DOF, SCARA_4DOF, TWIN_ARM_TURRET };

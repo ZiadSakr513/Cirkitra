@@ -9,9 +9,11 @@ import {
 import {
   ROBOTICS_SCHEMA_VERSION,
   RoboticsValidationError,
+  prismaticActuatorMapping,
   safeParseRoboticsProject,
   type RoboticsProject,
   type RobotJoint,
+  type RobotJointType,
   type Vec3,
 } from "./schema.ts";
 import { resolveServoSpec, type EffectiveServoSpec, type ServoModelId } from "./servos.ts";
@@ -65,6 +67,10 @@ export interface CompiledRobotActuator {
   componentId: string;
   direction: 1 | -1;
   offsetDeg: number;
+  /** Prismatic joints only: linear travel per servo degree. */
+  metersPerDeg: number;
+  /** Prismatic joints only: position offset in meters at servo angle 0. */
+  offsetMeters: number;
   requestedServoModel: ServoModelId;
   servo: EffectiveServoSpec;
   controlRangeNm: readonly [number, number];
@@ -79,8 +85,18 @@ export interface CompiledRobotJoint {
   childLinkId: string;
   origin: Vec3;
   normalizedAxis: Vec3;
+  jointType: RobotJointType;
+  /** Angular limits (revolute only; continuous gets a nominal ±360° view, prismatic 0/0). */
   limitsDeg: { minDeg: number; maxDeg: number };
+  /** Linear limits for prismatic joints; null otherwise. */
+  limitsMeters: { minMeters: number; maxMeters: number } | null;
+  /** Home angle in degrees for angular joints (0 for prismatic). */
   homeDeg: number;
+  /** Home position in meters for prismatic joints (0 for angular). */
+  homeMeters: number;
+  /** Native home value for MuJoCo qpos: radians for angular joints, meters for prismatic. */
+  homeValue: number;
+  /** Angular home in radians (kept for backwards compatibility; 0 for prismatic). */
   homeRad: number;
   /** Index into MuJoCo qpos. */
   qposIndex: number;
@@ -239,7 +255,11 @@ export function compileRobotToMjcf(
       const dofIndex = dofCursor;
       qposCursor += 1;
       dofCursor += 1;
-      const homeRad = (incomingJoint.homeDeg * Math.PI) / 180;
+      const isPrismatic = incomingJoint.type === "prismatic";
+      const homeDeg = isPrismatic ? 0 : incomingJoint.homeDeg;
+      const homeMeters = isPrismatic ? incomingJoint.homeMeters : 0;
+      const homeRad = isPrismatic ? 0 : (homeDeg * Math.PI) / 180;
+      const homeValue = isPrismatic ? homeMeters : homeRad;
       const damping = incomingJoint.damping ?? defaultDamping;
       const armature = incomingJoint.armature ?? defaultArmature;
       const frictionLoss = incomingJoint.frictionLoss ?? defaultFrictionLoss;
@@ -253,12 +273,15 @@ export function compileRobotToMjcf(
           maxTorqueNm: binding.maxTorqueNm,
           maxSpeedDegPerSec: binding.maxSpeedDegPerSec,
         });
+        const linearMapping = isPrismatic ? prismaticActuatorMapping(binding, homeMeters) : { metersPerDeg: 0, offsetMeters: 0 };
         compiledActuator = {
           actuatorIndex: actuatorCursor,
           motorName: `motor_${incomingJoint.id}`,
           componentId: binding.componentId,
           direction: binding.direction,
           offsetDeg: binding.offsetDeg,
+          metersPerDeg: linearMapping.metersPerDeg,
+          offsetMeters: linearMapping.offsetMeters,
           requestedServoModel,
           servo,
           controlRangeNm: [-servo.maxTorqueNm, servo.maxTorqueNm],
@@ -266,6 +289,14 @@ export function compileRobotToMjcf(
         actuatorCursor += 1;
       }
 
+      const limitsDeg = incomingJoint.type === "continuous"
+        ? { minDeg: -360, maxDeg: 360 }
+        : incomingJoint.type === "revolute"
+          ? { minDeg: incomingJoint.limits.minDeg, maxDeg: incomingJoint.limits.maxDeg }
+          : { minDeg: 0, maxDeg: 0 };
+      const limitsMeters = incomingJoint.type === "prismatic"
+        ? { minMeters: incomingJoint.limits.minMeters, maxMeters: incomingJoint.limits.maxMeters }
+        : null;
       joints.push({
         jointId: incomingJoint.id,
         displayName: incomingJoint.name,
@@ -274,8 +305,12 @@ export function compileRobotToMjcf(
         childLinkId: incomingJoint.childLinkId,
         origin: [...incomingJoint.origin] as Vec3,
         normalizedAxis,
-        limitsDeg: { minDeg: incomingJoint.limits.minDeg, maxDeg: incomingJoint.limits.maxDeg },
-        homeDeg: incomingJoint.homeDeg,
+        jointType: incomingJoint.type,
+        limitsDeg,
+        limitsMeters,
+        homeDeg,
+        homeMeters,
+        homeValue,
         homeRad,
         qposIndex,
         dofIndex,
@@ -285,9 +320,19 @@ export function compileRobotToMjcf(
         actuator: compiledActuator,
       });
 
-      worldLines.push(
-        `${childIndent}<joint name="${jointNameForBody}" type="hinge" axis="${vecText(normalizedAxis)}" limited="true" range="${formatNumber(incomingJoint.limits.minDeg)} ${formatNumber(incomingJoint.limits.maxDeg)}" damping="${formatNumber(damping)}" armature="${formatNumber(armature)}" frictionloss="${formatNumber(frictionLoss)}"/>`,
-      );
+      if (incomingJoint.type === "prismatic") {
+        worldLines.push(
+          `${childIndent}<joint name="${jointNameForBody}" type="slide" axis="${vecText(normalizedAxis)}" limited="true" range="${formatNumber(incomingJoint.limits.minMeters)} ${formatNumber(incomingJoint.limits.maxMeters)}" damping="${formatNumber(damping)}" armature="${formatNumber(armature)}" frictionloss="${formatNumber(frictionLoss)}"/>`,
+        );
+      } else if (incomingJoint.type === "continuous") {
+        worldLines.push(
+          `${childIndent}<joint name="${jointNameForBody}" type="hinge" axis="${vecText(normalizedAxis)}" limited="false" damping="${formatNumber(damping)}" armature="${formatNumber(armature)}" frictionloss="${formatNumber(frictionLoss)}"/>`,
+        );
+      } else {
+        worldLines.push(
+          `${childIndent}<joint name="${jointNameForBody}" type="hinge" axis="${vecText(normalizedAxis)}" limited="true" range="${formatNumber(incomingJoint.limits.minDeg)} ${formatNumber(incomingJoint.limits.maxDeg)}" damping="${formatNumber(damping)}" armature="${formatNumber(armature)}" frictionloss="${formatNumber(frictionLoss)}"/>`,
+        );
+      }
     }
 
     worldLines.push(
@@ -353,7 +398,7 @@ export function compileRobotToMjcf(
   }
 
   const homeQposRad: number[] = new Array(joints.length).fill(0);
-  for (const joint of joints) homeQposRad[joint.qposIndex] = joint.homeRad;
+  for (const joint of joints) homeQposRad[joint.qposIndex] = joint.homeValue;
   const keyframeName = joints.length > 0 ? "home" : null;
 
   const lines: string[] = [

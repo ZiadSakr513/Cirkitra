@@ -76,3 +76,41 @@ export function servoControlTorque(input: ServoControlInput): number {
   if (!Number.isFinite(raw)) return 0;
   return clampNumber(raw, -limit, limit);
 }
+
+export interface LinearServoControlInput {
+  currentMeters: number;
+  velocityMPerSec: number;
+  targetMeters: number;
+  /** Maximum actuator force (N); uses the servo torque limit as a normalized force cap. */
+  maxForceN: number;
+  /** No-load linear speed in meters/second. */
+  noLoadSpeedMPerSec: number;
+  enabled?: boolean;
+  kp?: number;
+  kd?: number;
+  speedDamping?: number;
+}
+
+/**
+ * Pure PD force controller for prismatic axes (servo/lead-screw style):
+ *   raw = kp * (target - position) - kd * velocity (+ extra above no-load speed)
+ *   -> clamp to +/-maxForceN
+ */
+export function servoControlForce(input: LinearServoControlInput): number {
+  if (input.enabled === false) return 0;
+  const { currentMeters, velocityMPerSec, targetMeters, maxForceN, noLoadSpeedMPerSec } = input;
+  if (!Number.isFinite(currentMeters) || !Number.isFinite(velocityMPerSec) || !Number.isFinite(targetMeters)) return 0;
+  const limit = Number.isFinite(maxForceN) ? Math.max(0, maxForceN) : 0;
+  if (limit === 0) return 0;
+  const kp = Number.isFinite(input.kp) ? Math.max(0, input.kp!) : 500;
+  const kd = Number.isFinite(input.kd) ? Math.max(0, input.kd!) : 25;
+  const speedDamping = Number.isFinite(input.speedDamping) ? Math.max(0, input.speedDamping!) : 400;
+  let raw = kp * (targetMeters - currentMeters) - kd * velocityMPerSec;
+  const speedLimit = Number.isFinite(noLoadSpeedMPerSec) ? Math.max(0, noLoadSpeedMPerSec) : 0;
+  if (speedLimit > 0) {
+    const excess = Math.abs(velocityMPerSec) - speedLimit;
+    if (excess > 0) raw -= Math.sign(velocityMPerSec) * excess * speedDamping;
+  }
+  if (!Number.isFinite(raw)) return 0;
+  return clampNumber(raw, -limit, limit);
+}

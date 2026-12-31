@@ -130,7 +130,7 @@ test("URDF package round-trips through import, validates, compiles, binds, and s
   assert.equal(imported.robot.joints.length, 3);
   assert.equal(imported.robot.links[0]!.parts.length, original.links[0]!.parts.length);
   assert.ok(imported.robot.links.every((link) => link.massKg !== undefined && link.inertiaDiagonalKgM2 !== undefined));
-  const elbow = imported.robot.joints.find((joint) => joint.id === "elbow")!;
+  const elbow = imported.robot.joints.find((joint) => joint.id === "elbow") as Extract<(typeof imported.robot.joints)[number], { type: "revolute" }>;
   assert.ok(Math.abs(elbow.limits.minDeg - (-10)) < 1e-9);
   assert.ok(Math.abs(elbow.limits.maxDeg - 140) < 1e-9);
   assert.equal(elbow.homeDeg, 90);
@@ -211,7 +211,7 @@ test("standalone URDF bundle import also works and external primitive URDF auto-
   assert.equal(parsed.robot.name, "External Bot");
   assert.equal(parsed.robot.links.length, 2);
   assert.equal(parsed.robot.joints.length, 1);
-  const joint = parsed.robot.joints[0]!;
+  const joint = parsed.robot.joints[0] as Extract<(typeof parsed.robot.joints)[number], { type: "revolute" }>;
   assert.equal(joint.homeDeg, 0);
   assert.equal(joint.actuator, undefined);
   assert.equal(joint.damping, 0.04);

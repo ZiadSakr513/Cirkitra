@@ -3,7 +3,7 @@ import { degreesToRadians, rpyRadFromQuat } from "./math.ts";
 import { MATERIAL_IDS, isMaterialId, type MaterialId } from "./materials.ts";
 import { buildPartStl } from "./mesh.ts";
 import { defaultPartMaterial, partCollisionShapes } from "./parts.ts";
-import type { RoboticsProject, RobotJointActuator } from "./schema.ts";
+import { jointHomeValue, type RoboticsProject, type RobotJointActuator } from "./schema.ts";
 import { resolveServoSpec } from "./servos.ts";
 import { writeZip, type ZipInputEntry } from "./zip.ts";
 
@@ -170,7 +170,7 @@ function buildUrdf(
   const exportMetadata: UrdfExportMetadata = {
     version: URDF_METADATA_VERSION,
     name: robot.name,
-    homeDeg: Object.fromEntries(robot.joints.map((joint) => [joint.id, joint.homeDeg])),
+    homeDeg: Object.fromEntries(robot.joints.map((joint) => [joint.id, jointHomeValue(joint)])),
     actuators: Object.fromEntries(
       robot.joints
         .filter((joint): joint is typeof joint & { actuator: RobotJointActuator } => Boolean(joint.actuator))
@@ -235,13 +235,19 @@ function buildUrdf(
     const { effort, velocity } = jointLimitEffortVelocity(joint.actuator ?? null);
     const damping = compiledJoint.damping;
     const friction = compiledJoint.frictionLoss;
+    const urdfType = joint.type === "prismatic" ? "prismatic" : joint.type === "continuous" ? "continuous" : "revolute";
+    const limitLine = joint.type === "prismatic"
+      ? `    <limit lower="${formatNumber(joint.limits.minMeters)}" upper="${formatNumber(joint.limits.maxMeters)}" effort="${formatNumber(effort)}" velocity="${formatNumber(velocity)}"/>`
+      : joint.type === "continuous"
+        ? `    <limit effort="${formatNumber(effort)}" velocity="${formatNumber(velocity)}"/>`
+        : `    <limit lower="${formatNumber(degreesToRadians(joint.limits.minDeg))}" upper="${formatNumber(degreesToRadians(joint.limits.maxDeg))}" effort="${formatNumber(effort)}" velocity="${formatNumber(velocity)}"/>`;
     lines.push(
-      `  <joint name="${escapeXml(joint.id)}" type="revolute">`,
+      `  <joint name="${escapeXml(joint.id)}" type="${urdfType}">`,
       `    <parent link="${escapeXml(joint.parentLinkId)}"/>`,
       `    <child link="${escapeXml(joint.childLinkId)}"/>`,
       `    <origin xyz="${vecText(joint.origin)}" rpy="0 0 0"/>`,
       `    <axis xyz="${vecText(compiledJoint.normalizedAxis)}"/>`,
-      `    <limit lower="${formatNumber(degreesToRadians(joint.limits.minDeg))}" upper="${formatNumber(degreesToRadians(joint.limits.maxDeg))}" effort="${formatNumber(effort)}" velocity="${formatNumber(velocity)}"/>`,
+      limitLine,
       `    <dynamics damping="${formatNumber(damping)}" friction="${formatNumber(friction)}"/>`,
       `  </joint>`,
     );

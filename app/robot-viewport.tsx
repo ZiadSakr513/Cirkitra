@@ -19,7 +19,7 @@ import {
   ROBOT_BINDING_STATUS_LABELS,
   type RobotJointBinding,
 } from "../lib/robotics/bindings.ts";
-import { gripperActuatorKey, type RoboticsProject, type RobotJoint, type Vec3 } from "../lib/robotics/schema.ts";
+import { gripperActuatorKey, jointHomeValue, jointLimits, type RoboticsProject, type RobotJoint, type Vec3 } from "../lib/robotics/schema.ts";
 import { RobotInspector, type RobotSensorComponentOption } from "./robot-inspector";
 import {
   ROBOT_STATE_FLOATS_PER_BODY,
@@ -123,6 +123,10 @@ interface JointTelemetry {
   torqueNm: number;
   enabled: boolean;
   angularVelocityRadPerSec: number;
+  jointType?: "revolute" | "continuous" | "prismatic";
+  positionMeters?: number;
+  targetMeters?: number;
+  linearVelocityMPerSec?: number;
 }
 
 export interface RobotViewportTelemetry {
@@ -162,7 +166,7 @@ function normalizeAxis(axis: Vec3): THREE.Vector3 {
 }
 
 function buildHomeTargets(model: RoboticsProject): Record<string, number> {
-  return Object.fromEntries(model.joints.map((joint) => [joint.id, joint.homeDeg]));
+  return Object.fromEntries(model.joints.map((joint) => [joint.id, jointHomeValue(joint)]));
 }
 
 function defaultChartJointId(model: RoboticsProject): string {
@@ -182,8 +186,9 @@ function clampTargetsForModel(
   const result: Record<string, number> = {};
   for (const joint of model.joints) {
     const requested = targets[joint.id];
-    const value = typeof requested === "number" && Number.isFinite(requested) ? requested : joint.homeDeg;
-    result[joint.id] = clampNumber(value, joint.limits.minDeg, joint.limits.maxDeg);
+    const value = typeof requested === "number" && Number.isFinite(requested) ? requested : jointHomeValue(joint);
+    const limits = jointLimits(joint);
+    result[joint.id] = limits ? clampNumber(value, limits.min, limits.max) : value;
   }
   return result;
 }
@@ -662,13 +667,28 @@ export function RobotViewport({
       for (let index = 0; index < metadata.joints.length; index += 1) {
         const joint = metadata.joints[index];
         const offset = index * ROBOT_STATE_FLOATS_PER_JOINT;
-        joints[joint.jointId] = {
-          angleDeg: radiansToDegrees(message.jointStateBuffer[offset]),
-          targetDeg: radiansToDegrees(message.jointStateBuffer[offset + 1]),
-          torqueNm: message.jointStateBuffer[offset + 2],
-          enabled: message.jointStateBuffer[offset + 3] === 1,
-          angularVelocityRadPerSec: message.jointStateBuffer[offset + 4],
-        };
+        if (joint.jointType === "prismatic") {
+          joints[joint.jointId] = {
+            angleDeg: 0,
+            targetDeg: 0,
+            torqueNm: message.jointStateBuffer[offset + 2],
+            enabled: message.jointStateBuffer[offset + 3] === 1,
+            angularVelocityRadPerSec: 0,
+            jointType: joint.jointType,
+            positionMeters: message.jointStateBuffer[offset],
+            targetMeters: message.jointStateBuffer[offset + 1],
+            linearVelocityMPerSec: message.jointStateBuffer[offset + 4],
+          };
+        } else {
+          joints[joint.jointId] = {
+            angleDeg: radiansToDegrees(message.jointStateBuffer[offset]),
+            targetDeg: radiansToDegrees(message.jointStateBuffer[offset + 1]),
+            torqueNm: message.jointStateBuffer[offset + 2],
+            enabled: message.jointStateBuffer[offset + 3] === 1,
+            angularVelocityRadPerSec: message.jointStateBuffer[offset + 4],
+            jointType: joint.jointType,
+          };
+        }
       }
       return {
         simTimeSec: message.simTimeSec,
@@ -898,8 +918,8 @@ export function RobotViewport({
   const chartPoints = chartJoint ? chartHistory[chartJoint.id] ?? [] : [];
   const chartReading = chartJoint ? electricalReadings?.[chartJoint.id] : undefined;
   const chartLatest = chartPoints[chartPoints.length - 1];
-  const chartMinAngle = chartJoint?.limits.minDeg ?? -180;
-  const chartMaxAngle = chartJoint?.limits.maxDeg ?? 180;
+  const chartMinAngle = chartJoint ? (jointLimits(chartJoint)?.min ?? -180) : -180;
+  const chartMaxAngle = chartJoint ? (jointLimits(chartJoint)?.max ?? 180) : 180;
   const chartAngleSpan = Math.max(1e-6, chartMaxAngle - chartMinAngle);
   const chartMaxTorque = Math.max(0.001, (chartReading?.spec.maxTorqueNm ?? 1) * 1.25);
   const chartMaxCurrent = Math.max(0.001, chartReading?.spec.stallCurrentA ?? 1);
@@ -1040,25 +1060,26 @@ export function RobotViewport({
                       <p className="robot-physics-empty">No actuated joints in this robot model.</p>
                     ) : (
                       actuatedJoints.map((joint) => {
-                        const value = clampNumber(
-                          targets[joint.id] ?? joint.homeDeg,
-                          joint.limits.minDeg,
-                          joint.limits.maxDeg,
-                        );
+                        const limits = jointLimits(joint);
+                        const rangeMin = limits?.min ?? -180;
+                        const rangeMax = limits?.max ?? 180;
+                        const value = clampNumber(targets[joint.id] ?? jointHomeValue(joint), rangeMin, rangeMax);
+                        const isLinear = joint.type === "prismatic";
+                        const step = isLinear ? 0.005 : 1;
                         return (
                           <label key={joint.id} className="robot-target-row">
                             <span>
                               <span>{joint.name}</span>
-                              <output>{value.toFixed(0)}°</output>
+                              <output>{isLinear ? `${(value * 1000).toFixed(0)} mm` : `${value.toFixed(0)}°`}</output>
                             </span>
                             <input
                               type="range"
-                              min={joint.limits.minDeg}
-                              max={joint.limits.maxDeg}
-                              step={1}
+                              min={rangeMin}
+                              max={rangeMax}
+                              step={step}
                               value={value}
                               onChange={(event) => handleTargetChange(joint.id, Number(event.target.value))}
-                              aria-label={`${joint.name} target angle`}
+                              aria-label={`${joint.name} target ${isLinear ? "position" : "angle"}`}
                             />
                           </label>
                         );
@@ -1149,12 +1170,15 @@ export function RobotViewport({
                       const reading = electricalReadings?.[joint.id];
                       const binding = lifecycle ? bindings?.[joint.id] : undefined;
                       const bindingStatus = binding?.status ?? (lifecycle && joint.actuator ? "unbound" : null);
-                      const angle = live ? live.angleDeg : joint.homeDeg;
-                      const target = clampNumber(
-                        lifecycle ? binding?.targetDeg ?? joint.homeDeg : targets[joint.id] ?? joint.homeDeg,
-                        joint.limits.minDeg,
-                        joint.limits.maxDeg,
-                      );
+                      const isLinear = joint.type === "prismatic";
+                      const limits = jointLimits(joint);
+                      const angle = live
+                        ? (isLinear ? (live.positionMeters ?? 0) : live.angleDeg)
+                        : jointHomeValue(joint);
+                      const targetValue = lifecycle
+                        ? (binding?.targetDeg ?? jointHomeValue(joint))
+                        : (targets[joint.id] ?? jointHomeValue(joint));
+                      const target = limits ? clampNumber(targetValue, limits.min, limits.max) : targetValue;
                       const statusText = !joint.actuator
                         ? "Passive joint"
                         : bindingStatus

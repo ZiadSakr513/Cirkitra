@@ -473,6 +473,67 @@ function createFastenerLocalGroup(part: Extract<RobotPart, { kind: "fastener" }>
   return group;
 }
 
+function createWheelLocalGroup(part: Extract<RobotPart, { kind: "wheel" }>): THREE.Group {
+  const width = part.width ?? PART_DEFAULTS.wheel.width;
+  const hubStyle = part.hub ?? PART_DEFAULTS.wheel.hub;
+  const tread = part.tread ?? PART_DEFAULTS.wheel.tread;
+  const group = new THREE.Group();
+  const rubber = partMaterial("rubber");
+  const rim = partMaterial(defaultPartMaterial(part));
+  const steel = hardwareMaterial("hubSteel");
+  const bearing = hardwareMaterial("darkBearing");
+  attachMesh(group, cylinderZGeometry(part.radius, width, 40), rubber);
+  if (tread === "offroad") {
+    const lugRadius = part.radius * 1.045;
+    const lugs = Math.max(8, Math.min(20, Math.round((Math.PI * 2 * part.radius) / 0.018)));
+    const lugGeometry = cachedGeometry(
+      `wheel-lug:${numKey(part.radius)}:${numKey(width)}`,
+      () => new THREE.BoxGeometry(part.radius * 0.16, width * 0.72, part.radius * 0.1),
+    );
+    for (let index = 0; index < lugs; index += 1) {
+      const angle = (index / lugs) * Math.PI * 2;
+      const lug = attachMesh(group, lugGeometry, rubber, [
+        Math.cos(angle) * lugRadius,
+        Math.sin(angle) * lugRadius,
+        0,
+      ]);
+      lug.rotation.z = angle + Math.PI / 2;
+    }
+  }
+  attachMesh(group, cylinderZGeometry(part.radius * 0.62, width * 1.02, 32), rim);
+  if (hubStyle === "standard") {
+    attachMesh(group, cylinderZGeometry(part.radius * 0.34, width * 1.08, 24), steel);
+    for (const side of [-1, 1]) {
+      attachMesh(group, cylinderZGeometry(part.radius * 0.14, width * 1.12, 18), bearing, [0, 0, side * width * 0.02]);
+    }
+  }
+  return group;
+}
+
+function createRodLocalGroup(part: Extract<RobotPart, { kind: "rod" }>): THREE.Group {
+  const radius = part.radius ?? PART_DEFAULTS.rod.radius;
+  const group = new THREE.Group();
+  attachMesh(group, cylinderZGeometry(radius, part.length, 24), partMaterial(defaultPartMaterial(part)), [0, 0, part.length / 2]);
+  attachMesh(group, cylinderZGeometry(radius * 1.18, Math.min(radius * 1.2, part.length * 0.08), 24), hardwareMaterial("hubSteel"), [0, 0, 0]);
+  attachMesh(group, cylinderZGeometry(radius * 1.18, Math.min(radius * 1.2, part.length * 0.08), 24), hardwareMaterial("hubSteel"), [0, 0, part.length]);
+  return group;
+}
+
+function createRailLocalGroup(part: Extract<RobotPart, { kind: "rail" }>): THREE.Group {
+  const width = part.width ?? PART_DEFAULTS.rail.width;
+  const height = part.height ?? PART_DEFAULTS.rail.height;
+  const group = new THREE.Group();
+  const material = partMaterial(defaultPartMaterial(part));
+  attachMesh(group, roundedBoxGeometry(width, height, part.length, Math.min(width, height) * 0.18), material, [0, 0, part.length / 2]);
+  attachMesh(
+    group,
+    roundedBoxGeometry(width * 0.36, height * 0.18, Math.max(part.length * 0.94, 0.001), 0.0005),
+    hardwareMaterial("darkMetal"),
+    [0, height * 0.5, part.length / 2],
+  );
+  return group;
+}
+
 /**
  * Create a local-space Three.js group for one mechanical part descriptor.
  * The returned group is already positioned/rotated in the link frame.
@@ -504,6 +565,12 @@ export function createPartGroup(part: RobotPart): THREE.Group {
   } else if (part.kind === "gripper") {
     local = createGripperLocalGroup(part);
     if (local.userData.gripperJaws) outer.userData.gripperJaws = local.userData.gripperJaws;
+  } else if (part.kind === "wheel") {
+    local = createWheelLocalGroup(part);
+  } else if (part.kind === "rod") {
+    local = createRodLocalGroup(part);
+  } else if (part.kind === "rail") {
+    local = createRailLocalGroup(part);
   } else {
     local = createFastenerLocalGroup(part);
   }

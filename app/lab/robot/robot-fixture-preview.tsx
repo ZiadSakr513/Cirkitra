@@ -3,7 +3,7 @@
 import dynamic from "next/dynamic";
 import { useState } from "react";
 
-import { ARM_3DOF, ARM_4DOF_GRIPPER, PAN_TILT_2DOF } from "../../../lib/robotics/fixtures.ts";
+import { ARM_3DOF, ARM_4DOF_GRIPPER, CARTESIAN_3DOF, PAN_TILT_2DOF, SCARA_4DOF, TWIN_ARM_TURRET } from "../../../lib/robotics/fixtures.ts";
 import type { RoboticsProject } from "../../../lib/robotics/schema.ts";
 import type { RobotViewportStatus } from "../../robot-viewport";
 
@@ -16,6 +16,9 @@ const FIXTURES: ReadonlyArray<{ id: string; label: string; model: RoboticsProjec
   { id: "pan-tilt", label: "Pan-tilt 2-DOF", model: PAN_TILT_2DOF },
   { id: "arm-3dof", label: "3-DOF Arm", model: ARM_3DOF },
   { id: "arm-4dof", label: "4-DOF Arm + Gripper", model: ARM_4DOF_GRIPPER },
+  { id: "cartesian-3dof", label: "Cartesian Gantry", model: CARTESIAN_3DOF },
+  { id: "scara-4dof", label: "SCARA 4-DOF", model: SCARA_4DOF },
+  { id: "twin-arm", label: "Twin-Arm Turret", model: TWIN_ARM_TURRET },
 ];
 
 export default function RobotFixturePreview() {

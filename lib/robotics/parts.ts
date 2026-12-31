@@ -50,6 +50,9 @@ export interface PartDefaults {
     standoff: { length: number; radius: number; material: MaterialId };
     foot: { length: number; radius: number; material: MaterialId };
   };
+  wheel: { width: number; tread: "street" | "offroad"; hub: "none" | "standard"; material: MaterialId };
+  rod: { radius: number; material: MaterialId };
+  rail: { width: number; height: number; material: MaterialId };
 }
 
 /** Default dimensions and materials used when a part omits optional fields. */
@@ -65,6 +68,9 @@ export const PART_DEFAULTS: PartDefaults = {
     standoff: { length: 0.025, radius: 0.0035, material: "brass" },
     foot: { length: 0.005, radius: 0.008, material: "rubber" },
   },
+  wheel: { width: 0.024, tread: "street", hub: "standard", material: "rubber" },
+  rod: { radius: 0.006, material: "aluminum" },
+  rail: { width: 0.02, height: 0.012, material: "steel" },
 };
 
 export type GripperDimensions = {
@@ -117,6 +123,12 @@ export function defaultPartMaterial(part: RobotPart): MaterialId {
       return PART_DEFAULTS.gripper.material;
     case "fastener":
       return PART_DEFAULTS.fastener[part.style].material;
+    case "wheel":
+      return PART_DEFAULTS.wheel.material;
+    case "rod":
+      return PART_DEFAULTS.rod.material;
+    case "rail":
+      return PART_DEFAULTS.rail.material;
   }
 }
 
@@ -195,6 +207,35 @@ function localPrimitives(part: RobotPart): LocalPrimitive[] {
           radius: part.radius ?? defaults.radius,
           height: part.length ?? defaults.length,
           center: [0, 0, 0],
+        },
+      ];
+    }
+    case "wheel":
+      return [
+        {
+          shape: "cylinder",
+          radius: part.radius,
+          height: part.width ?? PART_DEFAULTS.wheel.width,
+          center: [0, 0, 0],
+        },
+      ];
+    case "rod":
+      return [
+        {
+          shape: "cylinder",
+          radius: part.radius ?? PART_DEFAULTS.rod.radius,
+          height: part.length,
+          center: [0, 0, part.length / 2],
+        },
+      ];
+    case "rail": {
+      const width = part.width ?? PART_DEFAULTS.rail.width;
+      const height = part.height ?? PART_DEFAULTS.rail.height;
+      return [
+        {
+          shape: "box",
+          size: [width, height, part.length],
+          center: [0, 0, part.length / 2],
         },
       ];
     }

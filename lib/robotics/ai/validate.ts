@@ -8,7 +8,7 @@ import {
   type RoboticsProject,
   type Vec3,
 } from "../schema.ts";
-import { servoControlTorque } from "../servo-controller.ts";
+import { servoControlForce, servoControlTorque } from "../servo-controller.ts";
 import type { CircuitProject } from "../../circuit/types.ts";
 import {
   gripperRequirementForPrompt,
@@ -89,6 +89,17 @@ export async function probeRobotPhysics(robot: RoboticsProject): Promise<RobotPh
     };
     const checkLimits = (phase: string, toleranceRad: number) => {
       for (const joint of metadata.joints) {
+        if (joint.jointType === "continuous") continue;
+        if (joint.jointType === "prismatic") {
+          const positionMeters = data!.qpos[joint.qposIndex];
+          const limits = joint.limitsMeters;
+          if (!limits) continue;
+          const toleranceMeters = toleranceRad * 0.1;
+          if (positionMeters < limits.minMeters - toleranceMeters || positionMeters > limits.maxMeters + toleranceMeters) {
+            issues.push(`Headless MuJoCo probe exceeded ${joint.jointId} travel limits during ${phase} (${positionMeters.toFixed(4)} m outside [${limits.minMeters}, ${limits.maxMeters}] m).`);
+          }
+          continue;
+        }
         const angleRad = data!.qpos[joint.qposIndex];
         const minRad = (joint.limitsDeg.minDeg * Math.PI) / 180;
         const maxRad = (joint.limitsDeg.maxDeg * Math.PI) / 180;
@@ -106,14 +117,26 @@ export async function probeRobotPhysics(robot: RoboticsProject): Promise<RobotPh
       for (const joint of metadata.joints) {
         const actuator = joint.actuator;
         if (!actuator) continue;
-        data.ctrl[actuator.actuatorIndex] = servoControlTorque({
-          currentAngleRad: data.qpos[joint.qposIndex],
-          angularVelocityRadPerSec: data.qvel[joint.dofIndex],
-          targetDeg: joint.homeDeg,
-          maxTorqueNm: actuator.servo.maxTorqueNm,
-          noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec,
-          enabled: true,
-        });
+        if (joint.jointType === "prismatic") {
+          const noLoadSpeedMPerSec = (actuator.servo.noLoadSpeedDegPerSec * Math.PI / 180) * actuator.metersPerDeg;
+          data.ctrl[actuator.actuatorIndex] = servoControlForce({
+            currentMeters: data.qpos[joint.qposIndex],
+            velocityMPerSec: data.qvel[joint.dofIndex],
+            targetMeters: joint.homeMeters,
+            maxForceN: actuator.servo.maxTorqueNm,
+            noLoadSpeedMPerSec,
+            enabled: true,
+          });
+        } else {
+          data.ctrl[actuator.actuatorIndex] = servoControlTorque({
+            currentAngleRad: data.qpos[joint.qposIndex],
+            angularVelocityRadPerSec: data.qvel[joint.dofIndex],
+            targetDeg: joint.homeDeg,
+            maxTorqueNm: actuator.servo.maxTorqueNm,
+            noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec,
+            enabled: true,
+          });
+        }
       }
       runtime.mj_step(model, data);
       steps += 1;
@@ -229,9 +252,18 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
     if ((actuator.servoModel ?? "generic") !== expectedModel) {
       issues.push(`$.joints[${index}].actuator.servoModel must be "${expectedModel}" to match circuit servo component "${servo.componentId}" (${servo.type}).`);
     }
-    const expectedOffset = joint.homeDeg - actuator.direction * 90;
-    if (Math.abs(actuator.offsetDeg - expectedOffset) > 1e-6) {
-      issues.push(`$.joints[${index}].actuator.offsetDeg is ${actuator.offsetDeg} but must be ${expectedOffset} (= homeDeg - direction * 90) so a centered 90° servo command holds the home pose.`);
+    if (joint.type === "prismatic") {
+      if (actuator.offsetMeters !== undefined) {
+        const expectedOffsetMeters = joint.homeMeters - actuator.direction * 90 * (actuator.metersPerDeg ?? 0.001);
+        if (Math.abs(actuator.offsetMeters - expectedOffsetMeters) > 1e-9) {
+          issues.push(`$.joints[${index}].actuator.offsetMeters must be ${Number(expectedOffsetMeters.toFixed(6))} (= homeMeters - direction * 90 * metersPerDeg) for a prismatic joint.`);
+        }
+      }
+    } else {
+      const expectedOffset = joint.homeDeg - actuator.direction * 90;
+      if (Math.abs(actuator.offsetDeg - expectedOffset) > 1e-6) {
+        issues.push(`$.joints[${index}].actuator.offsetDeg is ${actuator.offsetDeg} but must be ${expectedOffset} (= homeDeg - direction * 90) so a centered 90° servo command holds the home pose.`);
+      }
     }
   });
   for (const { link, part, partIndex } of actuatedGrippers) {
@@ -265,12 +297,9 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
 function gripperIssues(robot: RoboticsProject, prompt: string): string[] {
   const issues: string[] = [];
   const requirement = gripperRequirementForPrompt(prompt);
-  const gripperLinks: string[] = [];
   let gripperCount = 0;
   for (const link of robot.links) {
-    const count = link.parts.filter((part) => part.kind === "gripper").length;
-    gripperCount += count;
-    if (count > 0) gripperLinks.push(link.id);
+    gripperCount += link.parts.filter((part) => part.kind === "gripper").length;
   }
   if (requirement === "required" && gripperCount === 0) {
     issues.push("Arm-like robot must include exactly one gripper part (kind \"gripper\") on its end link because the request does not explicitly exclude a gripper.");
@@ -278,13 +307,14 @@ function gripperIssues(robot: RoboticsProject, prompt: string): string[] {
   if (requirement === "forbidden" && gripperCount > 0) {
     issues.push("The request explicitly excludes a gripper, so the robot must not include any gripper part.");
   }
-  if (gripperCount > 1) {
-    issues.push("A robot may include at most one gripper part; mount a single gripper on the end link.");
-  }
-  if (gripperCount === 1) {
-    const parentLinks = new Set(robot.joints.map((joint) => joint.parentLinkId));
-    if (parentLinks.has(gripperLinks[0]!)) {
-      issues.push(`Gripper part is on link "${gripperLinks[0]}", which is not an end link (it has a child joint). Mount the gripper on a leaf/end link.`);
+  const parentLinks = new Set(robot.joints.map((joint) => joint.parentLinkId));
+  for (const link of robot.links) {
+    const count = link.parts.filter((part) => part.kind === "gripper").length;
+    if (count > 1) {
+      issues.push(`Link "${link.id}" has ${count} gripper parts; a link may include at most one gripper part; mount a single gripper on each end link.`);
+    }
+    if (count > 0 && parentLinks.has(link.id)) {
+      issues.push(`Gripper part is on link "${link.id}", which is not an end link (it has a child joint). Mount the gripper on a leaf/end link.`);
     }
   }
   return issues;

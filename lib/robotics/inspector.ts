@@ -158,6 +158,7 @@ export function commitJointLimits(
 ): InspectorChangeResult {
   const joint = robot.joints.find((candidate) => candidate.id === jointId);
   if (!joint) return fail(`Unknown joint "${jointId}".`);
+  if (joint.type !== "revolute") return fail("Only revolute joint limits are editable here.");
   if (!Number.isFinite(minDeg) || !Number.isFinite(maxDeg)) {
     return fail("Joint limits must be finite numbers.");
   }
@@ -176,6 +177,7 @@ export function commitJointLimits(
   }
   const candidate = structuredClone(robot);
   const nextJoint = candidate.joints.find((item) => item.id === jointId)!;
+  if (nextJoint.type !== "revolute") return fail("Only revolute joint limits are editable here.");
   nextJoint.limits = { minDeg, maxDeg };
   return finalize(robot, candidate, true);
 }
@@ -187,13 +189,15 @@ export function commitJointHome(
 ): InspectorChangeResult {
   const joint = robot.joints.find((candidate) => candidate.id === jointId);
   if (!joint) return fail(`Unknown joint "${jointId}".`);
+  if (joint.type === "prismatic") return fail("Only angular joint home angles are editable here.");
   if (!Number.isFinite(homeDeg)) return fail("Home angle must be a finite number.");
-  if (homeDeg < joint.limits.minDeg - 1e-6 || homeDeg > joint.limits.maxDeg + 1e-6) {
+  if (joint.type === "revolute" && (homeDeg < joint.limits.minDeg - 1e-6 || homeDeg > joint.limits.maxDeg + 1e-6)) {
     return fail(`Home angle must lie within [${joint.limits.minDeg}°, ${joint.limits.maxDeg}°].`);
   }
   if (nearlyEqual(joint.homeDeg, homeDeg)) return unchanged(robot);
   const candidate = structuredClone(robot);
-  candidate.joints.find((item) => item.id === jointId)!.homeDeg = homeDeg;
+  const nextJoint = candidate.joints.find((item) => item.id === jointId)!;
+  if (nextJoint.type !== "prismatic") nextJoint.homeDeg = homeDeg;
   return finalize(robot, candidate, true);
 }
 

@@ -348,6 +348,9 @@ test("3D Robot tab is a lazy workspace view behind a Schematic/3D Robot switch",
   assert.match(fixturePreview, /Pan-tilt 2-DOF/);
   assert.match(fixturePreview, /ARM_3DOF/);
   assert.match(fixturePreview, /ARM_4DOF_GRIPPER/);
+  assert.match(fixturePreview, /CARTESIAN_3DOF/);
+  assert.match(fixturePreview, /SCARA_4DOF/);
+  assert.match(fixturePreview, /TWIN_ARM_TURRET/);
 });
 
 test("live robot physics runs MuJoCo in a worker with typed-array telemetry and clean lifecycle", async () => {
@@ -392,7 +395,7 @@ test("live robot physics runs MuJoCo in a worker with typed-array telemetry and 
   assert.match(viewport, /type: "shutdown"/);
   assert.match(viewport, /\{effectiveRunning \? "Pause" : "Play"\}/);
   assert.match(viewport, /Reset pose/);
-  assert.match(viewport, /aria-label=\{`\$\{joint\.name\} target angle`\}/);
+  assert.match(viewport, /aria-label=\{`\$\{joint\.name\} target \$\{isLinear \? "position" : "angle"\}`\}/);
   assert.match(viewport, /Robot inspector/);
   assert.match(viewport, /data-physics-running=/);
   assert.match(viewport, /data-sim-time=/);

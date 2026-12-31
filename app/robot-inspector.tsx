@@ -24,7 +24,7 @@ import {
   jointServoModel,
 } from "../lib/robotics/inspector.ts";
 import { MATERIAL_IDS, MATERIALS } from "../lib/robotics/materials.ts";
-import type { RoboticsProject } from "../lib/robotics/schema.ts";
+import { jointHomeValue, jointLimits, type RoboticsProject } from "../lib/robotics/schema.ts";
 import { SERVO_MODEL_IDS, SERVO_SPECS } from "../lib/robotics/servos.ts";
 import { exportRobotUrdfZip, exportRos2Package, robotSlug } from "../lib/robotics/urdf.ts";
 import { importUrdfZip, MAX_URDF_ZIP_BYTES } from "../lib/robotics/urdf-import.ts";
@@ -270,9 +270,12 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
           const servoSpec = effectiveJointServoSpec(joint);
           const modelId = jointServoModel(joint);
           const damping = effectiveJointDamping(joint);
-          const minDisplay = formatNumber(joint.limits.minDeg);
-          const maxDisplay = formatNumber(joint.limits.maxDeg);
-          const homeDisplay = formatNumber(joint.homeDeg);
+          const limits = jointLimits(joint);
+          const isLinear = joint.type === "prismatic";
+          const canEditAngularLimits = joint.type === "revolute";
+          const minDisplay = limits ? formatNumber(limits.min) : "—";
+          const maxDisplay = limits ? formatNumber(limits.max) : "—";
+          const homeDisplay = formatNumber(jointHomeValue(joint));
           const dampingDisplay = formatNumber(damping);
           const torqueDisplay = formatNumber(servoSpec?.maxTorqueNm ?? 0);
           const speedDisplay = formatNumber(servoSpec?.noLoadSpeedDegPerSec ?? 0);
@@ -281,52 +284,52 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
               <h4 className="robot-inspector-card-title">{joint.name}</h4>
               <div className="robot-inspector-grid">
                 <label className="robot-inspector-field">
-                  <span>Min (°)</span>
+                  <span>Min ({isLinear ? "m" : "°"})</span>
                   <input
                     key={`${joint.id}-min-${minDisplay}`}
                     type="number"
-                    min={-360}
-                    max={360}
+                    min={isLinear ? -5 : -360}
+                    max={isLinear ? 5 : 360}
                     step="any"
                     defaultValue={minDisplay}
-                    disabled={!editable}
-                    aria-label={`${joint.name} minimum limit in degrees`}
+                    disabled={!editable || !canEditAngularLimits}
+                    aria-label={`${joint.name} ${isLinear ? "minimum limit in meters" : "minimum limit in degrees"}`}
                     onBlur={(event) => handleNumberBlur(event, minDisplay, (raw) =>
-                      commitJointLimits(model, joint.id, raw === "" ? NaN : Number(raw), joint.limits.maxDeg))}
+                      commitJointLimits(model, joint.id, raw === "" ? NaN : Number(raw), joint.type === "revolute" ? joint.limits.maxDeg : 0))}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") event.currentTarget.blur();
                     }}
                   />
                 </label>
                 <label className="robot-inspector-field">
-                  <span>Max (°)</span>
+                  <span>Max ({isLinear ? "m" : "°"})</span>
                   <input
                     key={`${joint.id}-max-${maxDisplay}`}
                     type="number"
-                    min={-360}
-                    max={360}
+                    min={isLinear ? -5 : -360}
+                    max={isLinear ? 5 : 360}
                     step="any"
                     defaultValue={maxDisplay}
-                    disabled={!editable}
-                    aria-label={`${joint.name} maximum limit in degrees`}
+                    disabled={!editable || !canEditAngularLimits}
+                    aria-label={`${joint.name} ${isLinear ? "maximum limit in meters" : "maximum limit in degrees"}`}
                     onBlur={(event) => handleNumberBlur(event, maxDisplay, (raw) =>
-                      commitJointLimits(model, joint.id, joint.limits.minDeg, raw === "" ? NaN : Number(raw)))}
+                      commitJointLimits(model, joint.id, joint.type === "revolute" ? joint.limits.minDeg : 0, raw === "" ? NaN : Number(raw)))}
                     onKeyDown={(event) => {
                       if (event.key === "Enter") event.currentTarget.blur();
                     }}
                   />
                 </label>
                 <label className="robot-inspector-field">
-                  <span>Home (°)</span>
+                  <span>Home ({isLinear ? "m" : "°"})</span>
                   <input
                     key={`${joint.id}-home-${homeDisplay}`}
                     type="number"
-                    min={-360}
-                    max={360}
+                    min={isLinear ? -5 : -360}
+                    max={isLinear ? 5 : 360}
                     step="any"
                     defaultValue={homeDisplay}
-                    disabled={!editable}
-                    aria-label={`${joint.name} home angle in degrees`}
+                    disabled={!editable || isLinear}
+                    aria-label={`${joint.name} ${isLinear ? "home position in meters" : "home angle in degrees"}`}
                     onBlur={(event) => handleNumberBlur(event, homeDisplay, (raw) =>
                       commitJointHome(model, joint.id, raw === "" ? NaN : Number(raw)))}
                     onKeyDown={(event) => {

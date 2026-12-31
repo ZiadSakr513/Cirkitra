@@ -3,7 +3,7 @@ import type { ServoSupplyLoad } from "../simulator/servo-loads.ts";
 import type { SimulatorSnapshot } from "../simulator/types.ts";
 import { resolveComponentBoardPinEndpoints } from "../simulator/circuit-state.ts";
 import { getBoardProfile } from "../circuit/boards.ts";
-import type { RoboticsProject } from "./schema.ts";
+import { jointHomeValue, type RoboticsProject } from "./schema.ts";
 import { resolveServoSpec, type EffectiveServoSpec, type ServoModelId } from "./servos.ts";
 
 export const SERVO_ELECTRICAL_DEFAULTS = {
@@ -306,10 +306,11 @@ export function evaluateRobotElectrical(input: {
       maxTorqueNm: actuator.maxTorqueNm,
       maxSpeedDegPerSec: actuator.maxSpeedDegPerSec,
     });
+    const home = jointHomeValue(joint);
     const drive = input.drives?.[joint.id];
     const sample = telemetry?.joints[joint.id];
-    const angleDeg = finiteOr(sample?.angleDeg, joint.homeDeg);
-    const targetDeg = finiteOr(drive?.targetDeg ?? sample?.targetDeg, joint.homeDeg);
+    const angleDeg = finiteOr(sample?.angleDeg, home);
+    const targetDeg = finiteOr(drive?.targetDeg ?? sample?.targetDeg, home);
     const torqueNm = finiteOr(sample?.torqueNm, 0);
     const angularVelocityRadPerSec = finiteOr(sample?.angularVelocityRadPerSec, 0);
     const commandedEnabled = drive ? drive.enabled : true;

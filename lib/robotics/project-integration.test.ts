@@ -64,7 +64,7 @@ test("stored-project import preserves robotics while overriding identity", () =>
 test("invalid robotics inside a circuit reports issues under $.robotics", () => {
   const project = circuitWithRobot() as CircuitProject;
   const broken = cloneRobotFixture(PAN_TILT_2DOF) as RoboticsProject;
-  broken.joints[0].limits = { minDeg: 90, maxDeg: -90 };
+  (broken.joints[0] as Extract<(typeof broken.joints)[number], { type: "revolute" }>).limits = { minDeg: 90, maxDeg: -90 };
   project.robotics = broken;
 
   const result = safeParseCircuitProject(project);

@@ -5,8 +5,8 @@ import type { GripperRequirement, RobotServoComponent } from "./decision.ts";
 
 export const ROBOT_GENERATION_MAX_OUTPUT_TOKENS = 24_576;
 export const ROBOT_GENERATION_MAX_REPAIR_ATTEMPTS = 3;
-export const ROBOT_MAX_LINKS = 12;
-export const ROBOT_MAX_JOINTS = 10;
+export const ROBOT_MAX_LINKS = 30;
+export const ROBOT_MAX_JOINTS = 24;
 
 export const ROBOT_MECHANICAL_CATALOG = [
   {
@@ -45,6 +45,24 @@ export const ROBOT_MECHANICAL_CATALOG = [
     optional: "length, radius",
     use: "rubber feet, brass standoffs, screws. Never add height, width, depth, size, thickness, opening, holes, or teeth to a fastener; feet use radius and optional length, centered at origin z = radius.",
   },
+  {
+    kind: "wheel",
+    required: "radius",
+    optional: "width, tread:street|offroad, hub:none|standard",
+    use: "vehicle/robot wheels. Cylinder axis is local +Z; rotate the part (for example rotationDeg [90,0,0]) so the axle matches a pitch/Y wheel joint. Never add length, size, height, depth, opening, holes, style, or radius fields not listed.",
+  },
+  {
+    kind: "rod",
+    required: "length",
+    optional: "radius",
+    use: "cylindrical pushrods, axles, spars along +Z from z=0 to z=length. Never add size, width, height, depth, opening, style, or holes.",
+  },
+  {
+    kind: "rail",
+    required: "length",
+    optional: "width, height",
+    use: "linear guide rails along +Z from z=0 to z=length (use with prismatic joints/carriages). Never add size, radius, depth, opening, holes, or style.",
+  },
 ] as const;
 
 export const ROBOT_PART_FIELD_CONTRACT = `PART FIELD CONTRACT (strict - any field not listed for the part's kind rejects the whole robot)
@@ -55,6 +73,9 @@ export const ROBOT_PART_FIELD_CONTRACT = `PART FIELD CONTRACT (strict - any fiel
 - bracket: required style (u|l|pan-tilt); optional width, height, depth, thickness.
 - gripper: optional fingerLength, width, opening, actuator{componentId, servoModel, closedAngleDeg, openAngleDeg}.
 - fastener: required style (screw|standoff|foot); optional length, radius.
+- wheel: required radius; optional width, tread (street|offroad), hub (none|standard).
+- rod: required length; optional radius.
+- rail: required length; optional width, height.
 - Examples of forbidden mixes: height on a fastener, width or height on a plate, opening on anything except a gripper, style on a plate/link/gripper/disc, size on anything except a plate.`;
 
 export const ROBOT_ARCHETYPES = [
@@ -90,6 +111,22 @@ export const ROBOT_ARCHETYPES = [
     servos: "match the supplied circuit servos; use the strongest servos on shoulder and elbow",
     gripper: "compact gripper or flange on the final wrist link unless excluded",
   },
+  {
+    id: "cartesian-gantry",
+    title: "Cartesian 3-axis gantry (3 prismatic joints, 3 actuators)",
+    links: "frame (grounded base plate + two parallel rails), x_carriage (plate), y_carriage (plate), z_tool (plate + flange + gripper)",
+    joints: "x_axis: type prismatic, axis [1,0,0], limits {minMeters:-0.08,maxMeters:0.08}, homeMeters 0, origin on frame top; y_axis: type prismatic, axis [0,1,0], limits {minMeters:-0.055,maxMeters:0.055}, homeMeters 0, origin on x_carriage top; z_axis: type prismatic, axis [0,0,1], limits {minMeters:0,maxMeters:0.09}, homeMeters 0.02, origin on y_carriage top; every prismatic actuator uses offsetDeg 0, direction 1, metersPerDeg 0.0005-0.0008",
+    servos: "three servos/linear actuators matched to circuit components; bind one per prismatic joint",
+    gripper: "fixed gripper on the z_tool link; optional extra servo can drive fingers",
+  },
+  {
+    id: "scara-4dof",
+    title: "SCARA 4-DOF desktop arm (2 revolute + prismatic Z + wrist roll)",
+    links: "base (plate + slewing disc + column), turret (disc + horizontal first arm), forearm (disc + horizontal second arm), z_carriage (stepped rod/quill + wrist flange), tool (gripper)",
+    joints: "waist revolute Z; shoulder revolute Z at first arm end; z_axis prismatic Z on forearm end with limits {minMeters:0,maxMeters:0.07}, homeMeters 0.015-0.03; wrist revolute Z at quill bottom; horizontal arms use link parts rotated [0,90,0]",
+    servos: "four servos matched to circuit components; prismatic Z uses metersPerDeg 0.0005 and offsetDeg 0",
+    gripper: "fixed or actuated gripper on the tool link",
+  },
 ] as const;
 
 export const ROBOT_REFERENCE_DESIGNS = `REAL-WORLD REFERENCE DESIGNS (follow these proven mechanical layouts)
@@ -109,6 +146,9 @@ REFERENCE 4-DOF DESKTOP ARM LAYOUT (use this concrete recipe unless the user ask
 - Pitfalls that make an arm look wrong: thin ruler-like links, a wide flat base with no turret/tower, a bracket floating above the turret disc, a shoulder pivot on the bracket's outer top edge instead of inside the ears, U-bracket ears rotated 90 degrees away from the pitch axis, oversized wrist discs, disconnected decorative parts, or links that do not meet at a common pivot.`;
 
 export const ROBOT_STRUCTURE_GUIDANCE = `GEOMETRY AND PHYSICS CONVENTIONS
+- NON-NEGOTIABLE DESIGN RULES:
+  * NO HEADS, EVER: never add a head, neck, face, articulated neck, head-like sensor pod, or turret-head to any robot. Quadrupeds, hexapods and all robots are headless chassis/body + legs/arms; a flush front sensor plate integrated into the chassis is allowed.
+  * REFERENCES FIRST: ground every layout in named real-world references (MeArm, Dobot Magician, EEZYbotARM, ABB IRB/KUKA KR, Spot/Unitree Go2/ANYmal, RHex/Genghis/PhantomX, standard 2WD/4WD rover, standard SCARA/gantry/delta). Never invent stylized anatomy or sci-fi heads.
 - Units are meters, radians are avoided in the schema: angles are in degrees. World is +Z up. The root link is fixed to the world and must rest on the floor z=0 within 0.005 m.
 - Use exactly one root link and a connected tree: every other link has exactly one parent joint; every joint has a parentLinkId and childLinkId.
 - A joint's origin is in the parent link frame. The child link frame origin sits at that joint origin, so the child link's parts must include geometry touching or starting near (0,0,0).
@@ -122,6 +162,11 @@ export const ROBOT_STRUCTURE_GUIDANCE = `GEOMETRY AND PHYSICS CONVENTIONS
 - Realistic joint limits and home angles:
   * waist/yaw: limits [-90,90], home 0; shoulder: [-90,90] (or [-100,100]), home 0; elbow: [-10,140], home 90 (or [0,135], home 90); wrist: [-90,90], home 0; tilt: [-60,60], home 0.
   * homeDeg must lie inside [minDeg, maxDeg] and limits must be sensible (positive span, at most 300 degrees).
+- Joint types beyond revolute:
+  * continuous: type "continuous", no limits field, only homeDeg (unbounded spin, e.g. wheels/turntables).
+  * prismatic: type "prismatic", limits {minMeters, maxMeters}, homeMeters inside limits (linear travel along axis, e.g. Z lift, gantry axes, rail carriages). For a prismatic servo actuator set direction, offsetDeg 0, optional metersPerDeg (travel per servo degree, default 0.001) and offsetMeters (default homeMeters - direction * 90 * metersPerDeg).
+  * Branched trees are allowed: a parent link may own several child joints (e.g. twin arms or multi-leg chassis); every child still has exactly one parent joint and the robot has one root.
+  * New mechanical parts: wheel (radius, width, tread, hub; cylinder axis Z, rotate [90,0,0] for Y-axle wheels), rod (length, radius), rail (length, width, height).
 - Omit massKg, centerOfMass, inertiaDiagonalKgM2, friction, damping, armature, and frictionLoss overrides: masses and inertias are derived deterministically from part geometry and material density.`;
 
 export const ROBOT_MECHANICAL_ONLY_GUIDANCE = `PURELY MECHANICAL 3D ROBOT
@@ -270,6 +315,39 @@ const PART_OUTPUT_BRANCHES = [
     },
     required: ["kind", "origin", "material", "style"],
   },
+  {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["wheel"] },
+      ...PART_COMMON_PROPERTIES,
+      radius: { type: "number", description: "Tyre outer radius in meters (cylinder axis local +Z)." },
+      width: { type: "number", description: "Optional tyre width in meters." },
+      tread: { type: "string", enum: ["street", "offroad"] },
+      hub: { type: "string", enum: ["none", "standard"] },
+    },
+    required: ["kind", "origin", "material", "radius"],
+  },
+  {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["rod"] },
+      ...PART_COMMON_PROPERTIES,
+      length: { type: "number", description: "Rod length along +Z from z=0 to z=length in meters." },
+      radius: { type: "number", description: "Optional rod radius in meters." },
+    },
+    required: ["kind", "origin", "material", "length"],
+  },
+  {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["rail"] },
+      ...PART_COMMON_PROPERTIES,
+      length: { type: "number", description: "Rail length along +Z from z=0 to z=length in meters." },
+      width: { type: "number", description: "Optional rail width along X in meters." },
+      height: { type: "number", description: "Optional rail height along Y in meters." },
+    },
+    required: ["kind", "origin", "material", "length"],
+  },
 ] as const;
 
 // One branch per mechanical kind keeps Gemini from mixing kind-specific
@@ -284,7 +362,9 @@ const ACTUATOR_OUTPUT_SCHEMA = {
   properties: {
     componentId: { type: "string", description: "Exact circuit servo component ID bound to this joint." },
     direction: { type: "integer", enum: [1, -1] },
-    offsetDeg: { type: "number", description: "Must equal homeDeg - direction * 90." },
+    offsetDeg: { type: "number", description: "Angular joints: must equal homeDeg - direction * 90. Prismatic joints: set 0." },
+    metersPerDeg: { type: "number", description: "Prismatic joints: travel in meters per servo degree (default 0.001)." },
+    offsetMeters: { type: "number", description: "Prismatic joints: position at servo angle 0 (default homeMeters - direction * 90 * metersPerDeg)." },
     servoModel: { type: "string", enum: ["sg90", "mg996r", "generic"] },
   },
   required: ["componentId", "direction", "offsetDeg", "servoModel"],
@@ -295,20 +375,26 @@ const JOINT_OUTPUT_SCHEMA = {
   properties: {
     id: { type: "string", description: "Lowercase slug." },
     name: { type: "string" },
-    type: { type: "string", enum: ["revolute"] },
+    type: { type: "string", enum: ["revolute", "continuous", "prismatic"] },
     parentLinkId: { type: "string" },
     childLinkId: { type: "string" },
     origin: { ...vec3Schema, description: "Joint anchor in the parent link frame (meters)." },
-    axis: { ...vec3Schema, description: "Rotation axis in the parent frame, e.g. [0,0,1] or [0,1,0]." },
+    axis: { ...vec3Schema, description: "Rotation/slide axis in the parent frame, e.g. [0,0,1] or [0,1,0]." },
     limits: {
       type: "object",
-      properties: { minDeg: { type: "number" }, maxDeg: { type: "number" } },
-      required: ["minDeg", "maxDeg"],
+      properties: {
+        minDeg: { type: "number" },
+        maxDeg: { type: "number" },
+        minMeters: { type: "number" },
+        maxMeters: { type: "number" },
+      },
+      description: "revolute: {minDeg,maxDeg}; prismatic: {minMeters,maxMeters}; continuous: omit limits.",
     },
-    homeDeg: { type: "number" },
+    homeDeg: { type: "number", description: "Home angle for revolute/continuous joints." },
+    homeMeters: { type: "number", description: "Home position for prismatic joints." },
     actuator: ACTUATOR_OUTPUT_SCHEMA,
   },
-  required: ["id", "name", "type", "parentLinkId", "childLinkId", "origin", "axis", "limits", "homeDeg", "actuator"],
+  required: ["id", "name", "type", "parentLinkId", "childLinkId", "origin", "axis", "actuator"],
 } as const;
 
 const LINK_OUTPUT_SCHEMA = {
@@ -464,7 +550,7 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
     instructions.push("Use only mechanical part kinds (plate, disc, link, bracket, gripper, fastener) and their documented fields/materials. Remove any servo, PCB, LED, wire, sensor, or electronic fields from the 3D robot; servos exist only as joint actuator bindings.");
   }
   if (/Unknown field|Expected one of/i.test(joined)) {
-    instructions.push("Part-field repair: every part may contain only the common fields kind, origin, rotationDeg, material plus fields valid for its own kind. plate: size, cornerRadius, holes(none|corners|grid|slot). disc: radius, thickness, teeth, holes(none|boltCircle|center). link: length, width, thickness, lighteningHoles. bracket: style(u|l|pan-tilt), width, height, depth, thickness. gripper: fingerLength, width, opening, optional actuator{componentId, servoModel, closedAngleDeg, openAngleDeg}. fastener: style(screw|standoff|foot), length, radius. Remove every unsupported field: fasteners use length/radius, never height; plates use size, never width/height/depth; only grippers use opening; only brackets use bracket styles and height/depth; never add massKg, centerOfMass, inertiaDiagonalKgM2, friction, damping, armature, or frictionLoss overrides.");
+    instructions.push("Part-field repair: every part may contain only the common fields kind, origin, rotationDeg, material plus fields valid for its own kind. plate: size, cornerRadius, holes(none|corners|grid|slot). disc: radius, thickness, teeth, holes(none|boltCircle|center). link: length, width, thickness, lighteningHoles. bracket: style(u|l|pan-tilt), width, height, depth, thickness. gripper: fingerLength, width, opening, optional actuator{componentId, servoModel, closedAngleDeg, openAngleDeg}. fastener: style(screw|standoff|foot), length, radius. wheel: radius, width, tread(street|offroad), hub(none|standard). rod: length, radius. rail: length, width, height. Remove every unsupported field: fasteners use length/radius, never height; plates use size, never width/height/depth; only grippers use opening; only brackets use bracket styles and height/depth; never add massKg, centerOfMass, inertiaDiagonalKgM2, friction, damping, armature, or frictionLoss overrides.");
   }
   if (/actuator|servo|componentId|servoModel|offsetDeg|bound/i.test(joined)) {
     instructions.push("Binding repair: give every joint exactly one actuator, bind every supplied circuit servo component ID exactly once across joint actuators and optional gripper actuators, do not invent or reuse component IDs, set servoModel to match the circuit component type (sg90-servo->sg90, mg996r-servo->mg996r, servo->generic), and set offsetDeg = homeDeg - direction * 90. A gripper actuator uses {componentId, servoModel, closedAngleDeg, openAngleDeg} and must use a spare servo not bound to any joint.");
@@ -475,8 +561,8 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
   if (/origin|geometry|rest on the ground|ground plane|child link|disconnected|touch|clevis|bracket/i.test(joined)) {
     instructions.push("Geometry repair: keep the single root link's lowest point at z=0 (for example rubber feet plus a base plate), place every joint origin on or inside the parent link geometry with no gap, and make the child link's parts start at or touch the child frame origin (0,0,0). Remember a bracket of height h is centered on its origin (spans z +/- h/2), while a link spans z=0..length; compute the actual surface before placing a joint. All parts in one link must touch or overlap (a turret disc and its shoulder bracket must share a face; no floating brackets). For a shoulder/elbow pitch joint about [0,1,0], orient the supporting U-bracket with rotationDeg [0,0,90] so its ears flank the arm across the pivot axis, and put the joint origin inside the clevis ears (about 72% up the bracket height), not on the outer top edge.");
   }
-  if (/limit|homeDeg|axis|revolute|tree|root|cycle|unreachable|duplicate/i.test(joined)) {
-    instructions.push("Structure repair: keep exactly one grounded root link and one connected tree, use type \"revolute\", non-zero principal axes, valid limits with minDeg < maxDeg, and homeDeg inside the limits.");
+  if (/limit|homeDeg|homeMeters|axis|revolute|continuous|prismatic|tree|root|cycle|unreachable|duplicate/i.test(joined)) {
+    instructions.push("Structure repair: keep exactly one grounded root link and one connected tree (branched trees allowed), use type \"revolute\" with {minDeg,maxDeg} and homeDeg, \"continuous\" with homeDeg and no limits, or \"prismatic\" with {minMeters,maxMeters} and homeMeters. Non-zero principal axes, valid limits, home inside limits.");
   }
   if (/MuJoCo|MJCF|probe|compile|finite/i.test(joined)) {
     instructions.push("Physics repair: simplify or fix geometry/mass/inertia so the robot compiles to valid MJCF and remains numerically stable under the short headless MuJoCo probe; keep realistic dimensions and joint limits.");

@@ -59,7 +59,7 @@ test("bound sensor readings mirror physical joint angles and live project overri
 
   // Missing joint telemetry falls back to the home angle.
   const home = resolveRobotSensorReadings(robot, project, {});
-  assert.equal(home[0].angleDeg, robot.joints.find((joint) => joint.id === "elbow")!.homeDeg);
+  assert.equal(home[0].angleDeg, (robot.joints.find((joint) => joint.id === "elbow") as Extract<(typeof robot.joints)[number], { type: "revolute" }>).homeDeg);
 
   // Missing or wrong-type sensor components do not create an override.
   const withoutSensor = createRoboticsArmDemoProject();

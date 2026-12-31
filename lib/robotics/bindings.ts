@@ -8,8 +8,11 @@ import {
   DEFAULT_GRIPPER_CLOSED_ANGLE_DEG,
   DEFAULT_GRIPPER_OPEN_ANGLE_DEG,
   gripperActuatorKey,
+  jointLimits,
+  prismaticActuatorMapping,
   resolveGripperOpenFraction,
   type RoboticsProject,
+  type RobotJointType,
 } from "./schema.ts";
 
 export const SERVO_COMPONENT_TYPES = ["servo", "sg90-servo", "mg996r-servo"] as const;
@@ -25,7 +28,7 @@ export const ROBOT_BINDING_STATUS_LABELS: Readonly<Record<RobotJointBindingStatu
 };
 
 export interface RobotJointDriveCommand {
-  /** Target joint angle in degrees, clamped to the joint's limits. */
+  /** Native target: degrees for angular joints, meters for prismatic joints. */
   targetDeg: number;
   /** True only when the circuit binding is active (wired + attached + powered). */
   enabled: boolean;
@@ -37,7 +40,9 @@ export interface RobotJointBinding {
   componentId: string;
   componentLabel: string | null;
   status: RobotJointBindingStatus;
-  /** Mapped joint target; falls back to home when no sketch command exists. */
+  /** Joint type (revolute/continuous use degrees, prismatic uses meters). */
+  jointType?: RobotJointType;
+  /** Mapped joint target (native units); falls back to home when no sketch command exists. */
   targetDeg: number;
   /** True only for active bindings. */
   enabled: boolean;
@@ -180,15 +185,28 @@ export function resolveRobotJointDrives(
     const actuator = joint.actuator;
     if (!actuator) continue;
     totalCount += 1;
-    const homeTarget = clampNumber(joint.homeDeg, joint.limits.minDeg, joint.limits.maxDeg);
+    const limits = jointLimits(joint);
+    const home = joint.type === "prismatic" ? joint.homeMeters : joint.homeDeg;
+    const homeTarget = limits ? clampNumber(home, limits.min, limits.max) : home;
     const signal = resolveServoSignal(project, snapshot, actuator);
-    const targetDeg = signal.servoAngleDeg === null ? homeTarget : clampNumber(actuator.offsetDeg + actuator.direction * signal.servoAngleDeg, joint.limits.minDeg, joint.limits.maxDeg);
+    let targetDeg = homeTarget;
+    if (signal.servoAngleDeg !== null) {
+      if (joint.type === "prismatic") {
+        const mapping = prismaticActuatorMapping(actuator, joint.homeMeters);
+        const meters = mapping.offsetMeters + actuator.direction * signal.servoAngleDeg * mapping.metersPerDeg;
+        targetDeg = clampNumber(meters, joint.limits.minMeters, joint.limits.maxMeters);
+      } else {
+        const mapped = actuator.offsetDeg + actuator.direction * signal.servoAngleDeg;
+        targetDeg = joint.type === "continuous" ? mapped : clampNumber(mapped, joint.limits.minDeg, joint.limits.maxDeg);
+      }
+    }
     const binding: RobotJointBinding = {
       jointId: joint.id,
       jointName: joint.name,
       componentId: actuator.componentId,
       componentLabel: signal.componentLabel,
       status: signal.status,
+      jointType: joint.type,
       targetDeg,
       enabled: signal.status === "active",
       servoAngleDeg: signal.servoAngleDeg,

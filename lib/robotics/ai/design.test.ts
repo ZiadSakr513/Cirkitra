@@ -37,6 +37,9 @@ test("robot prompt covers the mechanical catalog, archetypes, bindings, gripper 
   assert.match(instruction, /all parts within one link must touch/i);
   assert.match(instruction, /width is the beam breadth along X/i);
   assert.match(instruction, /root link is fixed to the world and must rest on the floor z=0 within 0\.005 m/i);
+  assert.match(instruction, /NO HEADS, EVER/);
+  assert.match(instruction, /REFERENCES FIRST/);
+  assert.match(instruction, /Quadrupeds, hexapods and all robots are headless/);
   assert.match(instruction, /child link frame origin sits at that joint origin/i);
   assert.match(instruction, /Every robot joint must have one actuator and every servo component in the supplied circuit must be bound exactly once/i);
   assert.match(instruction, /offsetDeg = homeDeg - direction \* 90/);
@@ -94,8 +97,8 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
   assert.equal(schema.properties.robot.properties.joints.maxItems, undefined);
   assert.equal(schema.properties.robot.properties.links.items.properties.parts.maxItems, undefined);
   assert.equal(schema.properties.warnings.maxItems, 8);
-  assert.equal(ROBOT_MAX_LINKS, 12);
-  assert.equal(ROBOT_MAX_JOINTS, 10);
+  assert.equal(ROBOT_MAX_LINKS, 30);
+  assert.equal(ROBOT_MAX_JOINTS, 24);
   const branches = schema.properties.robot.properties.links.items.properties.parts.items.anyOf;
   assert.equal(branches.length, ROBOT_PART_KINDS.length);
   assert.deepEqual(branches.map((branch) => branch.properties.kind.enum[0]), [...ROBOT_PART_KINDS]);
@@ -107,6 +110,9 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
     bracket: ["kind", "origin", "rotationDeg", "material", "style", "width", "height", "depth", "thickness"],
     gripper: ["kind", "origin", "rotationDeg", "material", "fingerLength", "width", "opening", "actuator"],
     fastener: ["kind", "origin", "rotationDeg", "material", "style", "length", "radius"],
+    wheel: ["kind", "origin", "rotationDeg", "material", "radius", "width", "tread", "hub"],
+    rod: ["kind", "origin", "rotationDeg", "material", "length", "radius"],
+    rail: ["kind", "origin", "rotationDeg", "material", "length", "width", "height"],
   };
   for (const [kind, keys] of Object.entries(allowedKeys)) {
     const branch = branchByKind.get(kind)!;
@@ -153,8 +159,6 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
     "childLinkId",
     "origin",
     "axis",
-    "limits",
-    "homeDeg",
     "actuator",
   ]);
   assert.deepEqual(schema.required, ["robot", "explanation", "warnings"]);

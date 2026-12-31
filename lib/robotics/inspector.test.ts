@@ -105,11 +105,11 @@ test("link mass and friction overrides round-trip, clear at derived values, and 
 
 test("joint limit and home edits validate ranges, spans, and home containment", () => {
   const robot = cloneRobotFixture(ARM_3DOF);
-  const elbow = robot.joints.find((joint) => joint.id === "elbow")!;
+  const elbow = robot.joints.find((joint) => joint.id === "elbow")! as Extract<(typeof robot.joints)[number], { type: "revolute" }>;
   assert.equal(elbow.homeDeg, 90);
 
   const limits = expectOk(commitJointLimits(robot, "elbow", 0, 135));
-  const next = limits.robot.joints.find((joint) => joint.id === "elbow")!;
+  const next = limits.robot.joints.find((joint) => joint.id === "elbow") as Extract<(typeof robot.joints)[number], { type: "revolute" }>;
   assert.deepEqual(next.limits, { minDeg: 0, maxDeg: 135 });
   assert.equal(compileRobotToMjcf(limits.robot).metadata.joints.find((joint) => joint.jointId === "elbow")!.limitsDeg.maxDeg, 135);
 
@@ -124,7 +124,7 @@ test("joint limit and home edits validate ranges, spans, and home containment", 
   if (!homeOutside.ok) assert.match(homeOutside.error, /Home angle 90° must stay within/);
 
   const movedHome = expectOk(commitJointHome(robot, "elbow", 45));
-  assert.equal(movedHome.robot.joints.find((joint) => joint.id === "elbow")!.homeDeg, 45);
+  assert.equal((movedHome.robot.joints.find((joint) => joint.id === "elbow") as Extract<(typeof robot.joints)[number], { type: "revolute" }>).homeDeg, 45);
   const homeInvalid = commitJointHome(robot, "elbow", 200);
   assert.equal(homeInvalid.ok, false);
   if (!homeInvalid.ok) assert.match(homeInvalid.error, /Home angle must lie within/);

@@ -1,5 +1,6 @@
 import { clampNumber } from "./math.ts";
 import {
+  jointLimits,
   safeParseRoboticsProject,
   type RoboticsProject,
 } from "./schema.ts";
@@ -344,5 +345,6 @@ export async function runHeadlessSimulation(options: {
 export function clampHeadlessTarget(robot: RoboticsProject, jointId: string, value: number): number {
   const joint = robot.joints.find((candidate) => candidate.id === jointId);
   if (!joint) throw new HeadlessInputError(`Unknown joint "${jointId}".`);
-  return clampNumber(value, joint.limits.minDeg, joint.limits.maxDeg);
+  const limits = jointLimits(joint);
+  return limits ? clampNumber(value, limits.min, limits.max) : value;
 }

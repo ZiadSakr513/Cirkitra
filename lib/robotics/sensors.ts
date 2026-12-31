@@ -1,5 +1,5 @@
 import type { CircuitProject } from "../circuit/types.ts";
-import type { RoboticsProject } from "./schema.ts";
+import { jointHomeValue, type RoboticsProject } from "./schema.ts";
 
 /** Circuit components whose angle property can mirror a robot joint. */
 export const ROBOT_ANGLE_SENSOR_TYPES = ["as5600-magnetic-encoder"] as const;
@@ -47,7 +47,7 @@ export function resolveRobotSensorReadings(
     const requested = jointAngles[binding.jointId];
     const jointAngleDeg = typeof requested === "number" && Number.isFinite(requested)
       ? requested
-      : joint?.homeDeg ?? 0;
+      : joint ? jointHomeValue(joint) : 0;
     const component = componentById.get(binding.componentId);
     return {
       componentId: binding.componentId,

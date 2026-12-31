@@ -3,11 +3,12 @@ import type { MjData, MjModel } from "@mujoco/mujoco";
 import {
   compileRobotToMjcf,
   type CompiledRobot,
+  type CompiledRobotJoint,
   type RobotCompilationMetadata,
 } from "./compiler.ts";
 import { clampNumber, degreesToRadians, radiansToDegrees } from "./math.ts";
-import { servoControlTorque } from "./servo-controller.ts";
-import type { RoboticsProject, Vec3 } from "./schema.ts";
+import { servoControlForce, servoControlTorque } from "./servo-controller.ts";
+import type { RoboticsProject, RobotJointType, Vec3 } from "./schema.ts";
 
 /** Minimal surface of @mujoco/mujoco used by the simulation session. */
 export interface MujocoRuntime {
@@ -44,16 +45,35 @@ export interface RobotPhysicsSnapshot {
   targets: Record<string, number>;
   bodies: Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
   joints: Record<string, {
+    /** Angular position in degrees (0 for prismatic joints). */
     angleDeg: number;
+    /** Angular target in degrees (0 for prismatic joints). */
     targetDeg: number;
     torqueNm: number;
     enabled: boolean;
     angularVelocityRadPerSec: number;
+    jointType?: RobotJointType;
+    /** Linear position in meters for prismatic joints. */
+    positionMeters?: number;
+    /** Linear target in meters for prismatic joints. */
+    targetMeters?: number;
+    /** Linear velocity in meters/second for prismatic joints. */
+    linearVelocityMPerSec?: number;
   }>;
 }
 
 export const ROBOT_STATE_FLOATS_PER_BODY = 7; // x y z qw qx qy qz
-export const ROBOT_STATE_FLOATS_PER_JOINT = 5; // angleRad targetRad torqueNm enabled(0|1) angularVelocityRadPerSec
+export const ROBOT_STATE_FLOATS_PER_JOINT = 5; // positionRadOrMeters targetRadOrMeters actuatorOutput enabled(0|1) velocityRadOrMPerSec
+
+/** Native target clamp: degrees for angular joints (unbounded for continuous), meters for prismatic. */
+function clampJointTargetDeg(joint: CompiledRobotJoint, value: number): number {
+  if (joint.jointType === "prismatic") {
+    const limits = joint.limitsMeters ?? { minMeters: value, maxMeters: value };
+    return clampNumber(value, limits.minMeters, limits.maxMeters);
+  }
+  if (joint.jointType === "continuous") return value;
+  return clampNumber(value, joint.limitsDeg.minDeg, joint.limitsDeg.maxDeg);
+}
 
 /**
  * Owns one compiled MuJoCo model + data pair and advances it with torque-limited
@@ -123,10 +143,7 @@ export class RobotPhysicsSession {
     for (const joint of this.metadata.joints) {
       const value = targets[joint.jointId];
       if (typeof value !== "number" || !Number.isFinite(value)) continue;
-      this.targets.set(
-        joint.jointId,
-        clampNumber(value, joint.limitsDeg.minDeg, joint.limitsDeg.maxDeg),
-      );
+      this.targets.set(joint.jointId, clampJointTargetDeg(joint, value));
     }
   }
 
@@ -145,10 +162,7 @@ export class RobotPhysicsSession {
       const drive = drives[joint.jointId];
       if (!drive) continue;
       if (typeof drive.targetDeg === "number" && Number.isFinite(drive.targetDeg)) {
-        this.targets.set(
-          joint.jointId,
-          clampNumber(drive.targetDeg, joint.limitsDeg.minDeg, joint.limitsDeg.maxDeg),
-        );
+        this.targets.set(joint.jointId, clampJointTargetDeg(joint, drive.targetDeg));
       }
       if (typeof drive.enabled === "boolean") {
         this.jointEnabled.set(joint.jointId, drive.enabled);
@@ -192,10 +206,8 @@ export class RobotPhysicsSession {
     if (resetTargets) {
       this.targets.clear();
       for (const joint of this.metadata.joints) {
-        this.targets.set(
-          joint.jointId,
-          clampNumber(joint.homeDeg, joint.limitsDeg.minDeg, joint.limitsDeg.maxDeg),
-        );
+        const home = joint.jointType === "prismatic" ? joint.homeMeters : joint.homeDeg;
+        this.targets.set(joint.jointId, clampJointTargetDeg(joint, home));
       }
     }
   }
@@ -206,17 +218,29 @@ export class RobotPhysicsSession {
     for (const joint of this.metadata.joints) {
       const actuator = joint.actuator;
       if (!actuator) continue;
-      const targetDeg = this.targets.get(joint.jointId) ?? joint.homeDeg;
+      const target = this.targets.get(joint.jointId) ?? (joint.jointType === "prismatic" ? joint.homeMeters : joint.homeDeg);
       const torqueScale = this.jointTorqueScale.get(joint.jointId) ?? 1;
       const speedScale = this.jointSpeedScale.get(joint.jointId) ?? 1;
-      this.data.ctrl[actuator.actuatorIndex] = servoControlTorque({
-        currentAngleRad: this.data.qpos[joint.qposIndex],
-        angularVelocityRadPerSec: this.data.qvel[joint.dofIndex],
-        targetDeg,
-        maxTorqueNm: actuator.servo.maxTorqueNm * torqueScale,
-        noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec * speedScale,
-        enabled: this.isJointEnabled(joint.jointId),
-      });
+      if (joint.jointType === "prismatic") {
+        const noLoadSpeedMPerSec = (actuator.servo.noLoadSpeedDegPerSec * Math.PI / 180) * actuator.metersPerDeg;
+        this.data.ctrl[actuator.actuatorIndex] = servoControlForce({
+          currentMeters: this.data.qpos[joint.qposIndex],
+          velocityMPerSec: this.data.qvel[joint.dofIndex],
+          targetMeters: target,
+          maxForceN: actuator.servo.maxTorqueNm * torqueScale,
+          noLoadSpeedMPerSec: noLoadSpeedMPerSec * speedScale,
+          enabled: this.isJointEnabled(joint.jointId),
+        });
+      } else {
+        this.data.ctrl[actuator.actuatorIndex] = servoControlTorque({
+          currentAngleRad: this.data.qpos[joint.qposIndex],
+          angularVelocityRadPerSec: this.data.qvel[joint.dofIndex],
+          targetDeg: target,
+          maxTorqueNm: actuator.servo.maxTorqueNm * torqueScale,
+          noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec * speedScale,
+          enabled: this.isJointEnabled(joint.jointId),
+        });
+      }
     }
     this.runtime.mj_step(this.model, this.data);
   }
@@ -243,7 +267,7 @@ export class RobotPhysicsSession {
     }
   }
 
-  /** Fill [angleRad, targetRad, torqueNm, enabled(0|1), angularVelocityRadPerSec] per joint. */
+  /** Fill [positionNative, targetNative, actuatorOutput, enabled(0|1), velocityNative] per joint. */
   writeJointStateBuffer(buffer: Float64Array): void {
     this.assertAlive();
     const required = this.metadata.joints.length * ROBOT_STATE_FLOATS_PER_JOINT;
@@ -251,12 +275,18 @@ export class RobotPhysicsSession {
     for (let index = 0; index < this.metadata.joints.length; index += 1) {
       const joint = this.metadata.joints[index];
       const out = index * ROBOT_STATE_FLOATS_PER_JOINT;
-      const targetDeg = this.targets.get(joint.jointId) ?? joint.homeDeg;
-      buffer[out] = this.data.qpos[joint.qposIndex];
-      buffer[out + 1] = degreesToRadians(targetDeg);
+      const target = this.targets.get(joint.jointId) ?? (joint.jointType === "prismatic" ? joint.homeMeters : joint.homeDeg);
+      if (joint.jointType === "prismatic") {
+        buffer[out] = this.data.qpos[joint.qposIndex];
+        buffer[out + 1] = target;
+        buffer[out + 4] = this.data.qvel[joint.dofIndex];
+      } else {
+        buffer[out] = this.data.qpos[joint.qposIndex];
+        buffer[out + 1] = degreesToRadians(target);
+        buffer[out + 4] = this.data.qvel[joint.dofIndex];
+      }
       buffer[out + 2] = joint.actuator ? this.data.ctrl[joint.actuator.actuatorIndex] : 0;
       buffer[out + 3] = joint.actuator && this.isJointEnabled(joint.jointId) ? 1 : 0;
-      buffer[out + 4] = this.data.qvel[joint.dofIndex];
     }
   }
 
@@ -282,13 +312,28 @@ export class RobotPhysicsSession {
     for (let index = 0; index < this.metadata.joints.length; index += 1) {
       const joint = this.metadata.joints[index];
       const out = index * ROBOT_STATE_FLOATS_PER_JOINT;
-      joints[joint.jointId] = {
-        angleDeg: radiansToDegrees(jointBuffer[out]),
-        targetDeg: radiansToDegrees(jointBuffer[out + 1]),
-        torqueNm: jointBuffer[out + 2],
-        enabled: jointBuffer[out + 3] === 1,
-        angularVelocityRadPerSec: jointBuffer[out + 4],
-      };
+      if (joint.jointType === "prismatic") {
+        joints[joint.jointId] = {
+          angleDeg: 0,
+          targetDeg: 0,
+          torqueNm: jointBuffer[out + 2],
+          enabled: jointBuffer[out + 3] === 1,
+          angularVelocityRadPerSec: 0,
+          jointType: joint.jointType,
+          positionMeters: jointBuffer[out],
+          targetMeters: jointBuffer[out + 1],
+          linearVelocityMPerSec: jointBuffer[out + 4],
+        };
+      } else {
+        joints[joint.jointId] = {
+          angleDeg: radiansToDegrees(jointBuffer[out]),
+          targetDeg: radiansToDegrees(jointBuffer[out + 1]),
+          torqueNm: jointBuffer[out + 2],
+          enabled: jointBuffer[out + 3] === 1,
+          angularVelocityRadPerSec: jointBuffer[out + 4],
+          jointType: joint.jointType,
+        };
+      }
     }
     return {
       simTimeSec: this.data.time,

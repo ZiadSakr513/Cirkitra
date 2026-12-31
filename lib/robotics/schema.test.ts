@@ -120,15 +120,17 @@ test("validates physical override fields", () => {
 
 test("rejects malformed joints, bad limits, duplicate bindings, and invalid actuators", () => {
   const invalidJoint = cloneRobotFixture(ARM_3DOF);
-  invalidJoint.joints[0].type = "prismatic" as never;
-  invalidJoint.joints[0].limits = { minDeg: 90, maxDeg: -90 };
-  invalidJoint.joints[1].homeDeg = 500;
+  invalidJoint.joints[0].type = "ball" as never;
+  (invalidJoint.joints[1] as Extract<(typeof invalidJoint.joints)[number], { type: "revolute" }>).homeDeg = 500;
   invalidJoint.joints[2].axis = [0, 0, 0];
   const issues = failedIssues(invalidJoint);
   assert.ok(issues.some((issue) => issue.path === "$.joints[0].type"));
-  assert.ok(issues.some((issue) => issue.path === "$.joints[0].limits"));
   assert.ok(issues.some((issue) => issue.path === "$.joints[1].homeDeg"));
   assert.ok(issues.some((issue) => issue.path === "$.joints[2].axis"));
+
+  const badLimits = cloneRobotFixture(ARM_3DOF);
+  (badLimits.joints[0] as Extract<(typeof badLimits.joints)[number], { type: "revolute" }>).limits = { minDeg: 90, maxDeg: -90 };
+  assert.ok(failedIssues(badLimits).some((issue) => issue.path === "$.joints[0].limits"));
 
   const duplicateServo = cloneRobotFixture(ARM_3DOF);
   duplicateServo.joints[1].actuator!.componentId = duplicateServo.joints[0].actuator!.componentId;
@@ -146,8 +148,9 @@ test("rejects malformed joints, bad limits, duplicate bindings, and invalid actu
   assert.ok(actuatorIssues.some((issue) => issue.path === "$.joints[0].actuator.servoModel"));
 
   const spanTooWide = cloneRobotFixture(PAN_TILT_2DOF);
-  spanTooWide.joints[0].limits = { minDeg: -360, maxDeg: 360 };
-  spanTooWide.joints[0].homeDeg = 0;
+  const angleJoint = (joint: (typeof spanTooWide.joints)[number]) => joint as Extract<typeof joint, { type: "revolute" }>;
+  angleJoint(spanTooWide.joints[0]).limits = { minDeg: -360, maxDeg: 360 };
+  angleJoint(spanTooWide.joints[0]).homeDeg = 0;
   assert.ok(failedIssues(spanTooWide).some((issue) => issue.path === "$.joints[0].limits"));
 });
 

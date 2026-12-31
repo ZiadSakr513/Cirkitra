@@ -6,10 +6,10 @@ import { linkAabb } from "./parts.ts";
 export const ROBOTICS_SCHEMA_VERSION = 1 as const;
 
 export const ROBOTICS_LIMITS = {
-  maxLinks: 12,
-  maxJoints: 10,
-  maxPartsPerLink: 16,
-  maxTotalParts: 80,
+  maxLinks: 30,
+  maxJoints: 24,
+  maxPartsPerLink: 24,
+  maxTotalParts: 200,
   maxNameLength: 120,
   maxLinkNameLength: 80,
   maxJointNameLength: 80,
@@ -24,6 +24,7 @@ export const ROBOTICS_LIMITS = {
   minLimitDeg: -360,
   maxLimitDeg: 360,
   maxLimitSpanDeg: 360,
+  maxLinearTravelMeters: 5,
   maxOffsetDeg: 720,
   groundToleranceMeters: 0.005,
   minMassKg: 0.00001,
@@ -50,6 +51,9 @@ export const ROBOT_PART_KINDS = [
   "bracket",
   "gripper",
   "fastener",
+  "wheel",
+  "rod",
+  "rail",
 ] as const;
 
 export type RobotPartKind = (typeof ROBOT_PART_KINDS)[number];
@@ -57,6 +61,8 @@ export type PlateHolePattern = "none" | "corners" | "grid" | "slot";
 export type DiscHolePattern = "none" | "boltCircle" | "center";
 export type BracketStyle = "u" | "l" | "pan-tilt";
 export type FastenerStyle = "screw" | "standoff" | "foot";
+export type WheelTread = "street" | "offroad";
+export type WheelHub = "none" | "standard";
 
 interface RobotPartBase {
   /** Part origin in the link-local frame (meters). */
@@ -115,6 +121,27 @@ export type RobotPart = RobotPartBase &
         length?: number;
         radius?: number;
       }
+    | {
+        kind: "wheel";
+        /** Tyre outer radius in meters. Wheel spins about the link-local X axis. */
+        radius: number;
+        width?: number;
+        tread?: WheelTread;
+        hub?: WheelHub;
+      }
+    | {
+        kind: "rod";
+        /** Rod extends +Z from z=0 to z=length, centered on the part origin in X/Y. */
+        length: number;
+        radius?: number;
+      }
+    | {
+        kind: "rail";
+        /** Linear guide extends +Z from z=0 to z=length. */
+        length: number;
+        width?: number;
+        height?: number;
+      }
   );
 
 export interface RobotLink {
@@ -142,6 +169,10 @@ export interface RobotJointActuator {
   direction: 1 | -1;
   /** Joint angle contribution at servo angle 0: jointDeg = offsetDeg + direction * servoDeg. */
   offsetDeg: number;
+  /** Prismatic joints: travel in meters per degree of servo command (default 0.001). */
+  metersPerDeg?: number;
+  /** Prismatic joints: position in meters at servo angle 0 (default homeMeters - direction * 90 * metersPerDeg). */
+  offsetMeters?: number;
   servoModel?: ServoModelId;
   /** Optional torque override in N·m (otherwise servoModel's nominal value). */
   maxTorqueNm?: number;
@@ -180,23 +211,78 @@ export function resolveGripperOpenFraction(
   return Math.min(1, Math.max(0, (servoAngleDeg - closed) / span));
 }
 
-export interface RobotJoint {
+export type RobotJointType = "revolute" | "continuous" | "prismatic";
+
+export interface RobotJointLimits {
+  minDeg: number;
+  maxDeg: number;
+}
+
+export interface RobotPrismaticLimits {
+  minMeters: number;
+  maxMeters: number;
+}
+
+interface RobotJointBase {
   id: string;
   name: string;
-  type: "revolute";
   parentLinkId: string;
   childLinkId: string;
   /** Joint anchor in the parent link frame (meters). */
   origin: Vec3;
-  /** Rotation axis in the parent link frame (normalized by the compiler). */
+  /** Rotation/slide axis in the parent link frame (normalized by the compiler). */
   axis: Vec3;
-  limits: RobotJointLimits;
-  /** Home angle in degrees; must lie within limits. */
-  homeDeg: number;
   damping?: number;
   armature?: number;
   frictionLoss?: number;
   actuator?: RobotJointActuator;
+}
+
+export interface RobotRevoluteJoint extends RobotJointBase {
+  type: "revolute";
+  limits: RobotJointLimits;
+  /** Home angle in degrees; must lie within limits. */
+  homeDeg: number;
+}
+
+export interface RobotContinuousJoint extends RobotJointBase {
+  type: "continuous";
+  /** Home angle in degrees (unbounded rotation; no limits). */
+  homeDeg: number;
+}
+
+export interface RobotPrismaticJoint extends RobotJointBase {
+  type: "prismatic";
+  limits: RobotPrismaticLimits;
+  /** Home position in meters; must lie within limits. */
+  homeMeters: number;
+}
+
+export type RobotJoint = RobotRevoluteJoint | RobotContinuousJoint | RobotPrismaticJoint;
+
+/** Native home value: degrees for angular joints, meters for prismatic joints. */
+export function jointHomeValue(joint: RobotJoint): number {
+  return joint.type === "prismatic" ? joint.homeMeters : joint.homeDeg;
+}
+
+/** Native limits: degrees for revolute, meters for prismatic, null for continuous. */
+export function jointLimits(joint: RobotJoint): { min: number; max: number } | null {
+  if (joint.type === "continuous") return null;
+  return joint.type === "prismatic"
+    ? { min: joint.limits.minMeters, max: joint.limits.maxMeters }
+    : { min: joint.limits.minDeg, max: joint.limits.maxDeg };
+}
+
+/** Prismatic actuator linear mapping: positionMeters = offsetMeters + direction * servoDeg * metersPerDeg. */
+export function prismaticActuatorMapping(
+  actuator: RobotJointActuator,
+  homeMeters: number,
+): { metersPerDeg: number; offsetMeters: number } {
+  const metersPerDeg = actuator.metersPerDeg ?? 0.001;
+  return {
+    metersPerDeg,
+    offsetMeters: actuator.offsetMeters ?? homeMeters - actuator.direction * 90 * metersPerDeg,
+  };
 }
 
 /** Maps a physical joint angle to a circuit angle sensor (e.g. AS5600). */
@@ -530,6 +616,9 @@ function validatePart(
     bracket: ["style", "width", "height", "depth", "thickness"],
     gripper: ["fingerLength", "width", "opening", "actuator"],
     fastener: ["style", "length", "radius"],
+    wheel: ["radius", "width", "tread", "hub"],
+    rod: ["length", "radius"],
+    rail: ["length", "width", "height"],
   };
   if (kind) checkAllowedKeys(value, [...baseKeys, ...kindKeys[kind]], path, issues);
 
@@ -617,6 +706,24 @@ function validatePart(
       });
       break;
     }
+    case "wheel": {
+      readRequiredFinite(value, "radius", path, issues, dimension);
+      readOptionalFinite(value, "width", path, issues, dimension);
+      readOptionalEnum(value, "tread", ["street", "offroad"] as const, path, issues);
+      readOptionalEnum(value, "hub", ["none", "standard"] as const, path, issues);
+      break;
+    }
+    case "rod": {
+      readRequiredFinite(value, "length", path, issues, dimension);
+      readOptionalFinite(value, "radius", path, issues, dimension);
+      break;
+    }
+    case "rail": {
+      readRequiredFinite(value, "length", path, issues, dimension);
+      readOptionalFinite(value, "width", path, issues, dimension);
+      readOptionalFinite(value, "height", path, issues, dimension);
+      break;
+    }
   }
 }
 
@@ -688,7 +795,7 @@ function validateActuator(
   }
   checkAllowedKeys(
     value,
-    ["componentId", "direction", "offsetDeg", "servoModel", "maxTorqueNm", "maxSpeedDegPerSec"],
+    ["componentId", "direction", "offsetDeg", "servoModel", "maxTorqueNm", "maxSpeedDegPerSec", "metersPerDeg", "offsetMeters"],
     path,
     issues,
   );
@@ -721,6 +828,15 @@ function validateActuator(
     max: ROBOTICS_LIMITS.maxSpeedDegPerSec,
     exclusiveMin: true,
   });
+  readOptionalFinite(value, "metersPerDeg", path, issues, {
+    min: 0,
+    max: 0.1,
+    exclusiveMin: true,
+  });
+  readOptionalFinite(value, "offsetMeters", path, issues, {
+    min: -ROBOTICS_LIMITS.maxLinearTravelMeters * 2,
+    max: ROBOTICS_LIMITS.maxLinearTravelMeters * 2,
+  });
 }
 
 function validateJoint(
@@ -744,6 +860,7 @@ function validateJoint(
       "axis",
       "limits",
       "homeDeg",
+      "homeMeters",
       "damping",
       "armature",
       "frictionLoss",
@@ -758,15 +875,7 @@ function validateJoint(
     patternLabel: "Joint id must be a lowercase slug (a-z, 0-9, _).",
   });
   readRequiredString(value, "name", path, issues, { maxLength: ROBOTICS_LIMITS.maxJointNameLength });
-  if (value.type !== "revolute") {
-    addIssue(
-      issues,
-      value.type === undefined ? "required" : "invalid_value",
-      `${path}.type`,
-      'Expected joint type "revolute".',
-      value.type,
-    );
-  }
+  const jointType = readRequiredEnum(value, "type", ["revolute", "continuous", "prismatic"] as const, path, issues);
   readRequiredString(value, "parentLinkId", path, issues, { maxLength: ROBOTICS_LIMITS.maxIdLength });
   readRequiredString(value, "childLinkId", path, issues, { maxLength: ROBOTICS_LIMITS.maxIdLength });
   readVec3(value.origin, `${path}.origin`, issues, {
@@ -776,63 +885,85 @@ function validateJoint(
   });
   readVec3(value.axis, `${path}.axis`, issues, { required: true, nonZero: true });
 
-  let minDeg: number | undefined;
-  let maxDeg: number | undefined;
-  if (!isRecord(value.limits)) {
-    addIssue(
-      issues,
-      value.limits === undefined ? "required" : "invalid_type",
-      `${path}.limits`,
-      "Expected joint limits { minDeg, maxDeg }.",
-      value.limits,
-    );
-  } else {
-    checkAllowedKeys(value.limits, ["minDeg", "maxDeg"], `${path}.limits`, issues);
-    minDeg = readRequiredFinite(value.limits, "minDeg", `${path}.limits`, issues, {
-      min: ROBOTICS_LIMITS.minLimitDeg,
-      max: ROBOTICS_LIMITS.maxLimitDeg,
-    });
-    maxDeg = readRequiredFinite(value.limits, "maxDeg", `${path}.limits`, issues, {
-      min: ROBOTICS_LIMITS.minLimitDeg,
-      max: ROBOTICS_LIMITS.maxLimitDeg,
-    });
-    if (minDeg !== undefined && maxDeg !== undefined) {
-      if (minDeg >= maxDeg) {
-        addIssue(
-          issues,
-          "invalid_value",
-          `${path}.limits`,
-          "minDeg must be less than maxDeg.",
-          value.limits,
-        );
-        minDeg = undefined;
-        maxDeg = undefined;
-      } else if (maxDeg - minDeg > ROBOTICS_LIMITS.maxLimitSpanDeg + 1e-9) {
-        addIssue(
-          issues,
-          "invalid_value",
-          `${path}.limits`,
-          `Joint limit span must be at most ${ROBOTICS_LIMITS.maxLimitSpanDeg} degrees.`,
-          value.limits,
-        );
-        minDeg = undefined;
-        maxDeg = undefined;
-      }
-    }
-  }
-  const homeDeg = readRequiredFinite(value, "homeDeg", path, issues, {
-    min: ROBOTICS_LIMITS.minLimitDeg,
-    max: ROBOTICS_LIMITS.maxLimitDeg,
-  });
-  if (homeDeg !== undefined && minDeg !== undefined && maxDeg !== undefined) {
-    if (homeDeg < minDeg - 1e-6 || homeDeg > maxDeg + 1e-6) {
+  if (jointType === "prismatic") {
+    let minMeters: number | undefined;
+    let maxMeters: number | undefined;
+    if (!isRecord(value.limits)) {
       addIssue(
         issues,
-        "invalid_value",
-        `${path}.homeDeg`,
-        "homeDeg must lie within joint limits.",
-        homeDeg,
+        value.limits === undefined ? "required" : "invalid_type",
+        `${path}.limits`,
+        "Prismatic joints need limits { minMeters, maxMeters }.",
+        value.limits,
       );
+    } else {
+      checkAllowedKeys(value.limits, ["minMeters", "maxMeters"], `${path}.limits`, issues);
+      minMeters = readRequiredFinite(value.limits, "minMeters", `${path}.limits`, issues, {
+        min: -ROBOTICS_LIMITS.maxLinearTravelMeters,
+        max: ROBOTICS_LIMITS.maxLinearTravelMeters,
+      });
+      maxMeters = readRequiredFinite(value.limits, "maxMeters", `${path}.limits`, issues, {
+        min: -ROBOTICS_LIMITS.maxLinearTravelMeters,
+        max: ROBOTICS_LIMITS.maxLinearTravelMeters,
+      });
+      if (minMeters !== undefined && maxMeters !== undefined && minMeters >= maxMeters) {
+        addIssue(issues, "invalid_value", `${path}.limits`, "minMeters must be less than maxMeters.", value.limits);
+        minMeters = undefined;
+        maxMeters = undefined;
+      }
+    }
+    const homeMeters = readRequiredFinite(value, "homeMeters", path, issues, {
+      min: -ROBOTICS_LIMITS.maxLinearTravelMeters,
+      max: ROBOTICS_LIMITS.maxLinearTravelMeters,
+    });
+    if (homeMeters !== undefined && minMeters !== undefined && maxMeters !== undefined) {
+      if (homeMeters < minMeters - 1e-9 || homeMeters > maxMeters + 1e-9) {
+        addIssue(issues, "invalid_value", `${path}.homeMeters`, "homeMeters must lie within joint limits.", homeMeters);
+      }
+    }
+  } else {
+    let minDeg: number | undefined;
+    let maxDeg: number | undefined;
+    if (jointType === "revolute") {
+      if (!isRecord(value.limits)) {
+        addIssue(
+          issues,
+          value.limits === undefined ? "required" : "invalid_type",
+          `${path}.limits`,
+          "Expected joint limits { minDeg, maxDeg }.",
+          value.limits,
+        );
+      } else {
+        checkAllowedKeys(value.limits, ["minDeg", "maxDeg"], `${path}.limits`, issues);
+        minDeg = readRequiredFinite(value.limits, "minDeg", `${path}.limits`, issues, {
+          min: ROBOTICS_LIMITS.minLimitDeg,
+          max: ROBOTICS_LIMITS.maxLimitDeg,
+        });
+        maxDeg = readRequiredFinite(value.limits, "maxDeg", `${path}.limits`, issues, {
+          min: ROBOTICS_LIMITS.minLimitDeg,
+          max: ROBOTICS_LIMITS.maxLimitDeg,
+        });
+        if (minDeg !== undefined && maxDeg !== undefined) {
+          if (minDeg >= maxDeg) {
+            addIssue(issues, "invalid_value", `${path}.limits`, "minDeg must be less than maxDeg.", value.limits);
+            minDeg = undefined;
+            maxDeg = undefined;
+          } else if (maxDeg - minDeg > ROBOTICS_LIMITS.maxLimitSpanDeg + 1e-9) {
+            addIssue(issues, "invalid_value", `${path}.limits`, `Joint limit span must be at most ${ROBOTICS_LIMITS.maxLimitSpanDeg} degrees.`, value.limits);
+            minDeg = undefined;
+            maxDeg = undefined;
+          }
+        }
+      }
+    }
+    const homeDeg = readRequiredFinite(value, "homeDeg", path, issues, {
+      min: ROBOTICS_LIMITS.minLimitDeg,
+      max: ROBOTICS_LIMITS.maxLimitDeg,
+    });
+    if (homeDeg !== undefined && minDeg !== undefined && maxDeg !== undefined) {
+      if (homeDeg < minDeg - 1e-6 || homeDeg > maxDeg + 1e-6) {
+        addIssue(issues, "invalid_value", `${path}.homeDeg`, "homeDeg must lie within joint limits.", homeDeg);
+      }
     }
   }
   readOptionalFinite(value, "damping", path, issues, { min: 0, max: ROBOTICS_LIMITS.maxDamping });
