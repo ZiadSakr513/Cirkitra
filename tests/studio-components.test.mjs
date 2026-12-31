@@ -620,7 +620,11 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
   assert.match(validate, /must include exactly one gripper part/);
   assert.match(validate, /at most one gripper part/);
   assert.match(validate, /is not an end link/);
-  assert.match(validate, /within 0\.03 m of its parts/);
+  assert.match(validate, /JOINT_GEOMETRY_TOLERANCE_M = 0\.003/);
+  assert.match(validate, /JOINT_AUTO_SNAP_LIMIT_M = 0\.045/);
+  assert.match(validate, /function snapSmallJointGaps/);
+  assert.match(validate, /within \$\{JOINT_GEOMETRY_TOLERANCE_M\} m of its parts/);
+  assert.match(design, /A "bracket" is centered on its origin: height h spans origin\.z ± h\/2/);
   assert.match(validate, /child link parts must start at or touch \(0,0,0\)/);
   assert.match(generate, /for \(let attempt = 0; attempt <= maxRepairs; attempt \+= 1\)/);
   assert.match(generate, /robotRepairInstructions\(lastIssues\)/);

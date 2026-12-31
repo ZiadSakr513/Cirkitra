@@ -260,6 +260,9 @@ function gripperIssues(robot: RoboticsProject, prompt: string): string[] {
   return issues;
 }
 
+const JOINT_GEOMETRY_TOLERANCE_M = 0.003;
+const JOINT_AUTO_SNAP_LIMIT_M = 0.045;
+
 function distanceToAabb(point: Vec3, box: Aabb): number {
   let squared = 0;
   for (let axis = 0; axis < 3; axis += 1) {
@@ -274,6 +277,57 @@ function distanceToAabb(point: Vec3, box: Aabb): number {
   return Math.sqrt(squared);
 }
 
+function nearestPointOnAabb(point: Vec3, box: Aabb): Vec3 {
+  return [0, 1, 2].map((axis) => Math.min(box.max[axis], Math.max(box.min[axis], point[axis]))) as Vec3;
+}
+
+const formatSnapNumber = (value: number) => String(Number(value.toFixed(4)));
+const formatSnapVec = (value: Vec3) => `[${value.map(formatSnapNumber).join(", ")}]`;
+
+/**
+ * Small placement mistakes (for example a joint 1.5 cm above the top of its
+ * turret) still produce a floating visual even though MuJoCo can solve the
+ * joint. Snap those gaps closed deterministically instead of returning a
+ * levitating arm; larger gaps stay validation errors for the repair loop.
+ */
+function snapSmallJointGaps(robot: RoboticsProject, warnings: string[]): void {
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  for (const joint of robot.joints) {
+    const parent = linksById.get(joint.parentLinkId);
+    const child = linksById.get(joint.childLinkId);
+    if (!parent || !child) continue;
+    try {
+      const parentBox = linkAabb(parent);
+      const parentDistance = distanceToAabb(joint.origin, parentBox);
+      if (parentDistance > JOINT_GEOMETRY_TOLERANCE_M && parentDistance <= JOINT_AUTO_SNAP_LIMIT_M) {
+        const snapped = nearestPointOnAabb(joint.origin, parentBox);
+        warnings.push(`Snapped joint "${joint.id}" origin from ${formatSnapVec(joint.origin)} to ${formatSnapVec(snapped)} to meet parent link "${parent.id}" geometry.`);
+        joint.origin = snapped;
+      }
+      const childBox = linkAabb(child);
+      const childDistance = distanceToAabb([0, 0, 0], childBox);
+      if (childDistance > JOINT_GEOMETRY_TOLERANCE_M && childDistance <= JOINT_AUTO_SNAP_LIMIT_M) {
+        const nearest = nearestPointOnAabb([0, 0, 0], childBox);
+        const delta: Vec3 = [-nearest[0], -nearest[1], -nearest[2]];
+        for (const part of child.parts) {
+          const origin = part.origin ?? [0, 0, 0];
+          part.origin = [origin[0] + delta[0], origin[1] + delta[1], origin[2] + delta[2]];
+        }
+        if (child.centerOfMass) {
+          child.centerOfMass = [
+            child.centerOfMass[0] + delta[0],
+            child.centerOfMass[1] + delta[1],
+            child.centerOfMass[2] + delta[2],
+          ];
+        }
+        warnings.push(`Shifted child link "${child.id}" geometry by ${formatSnapVec(delta)} to meet its joint frame (${childDistance.toFixed(3)} m gap).`);
+      }
+    } catch {
+      // geometryIssues reports bounds that cannot be computed below.
+    }
+  }
+}
+
 function geometryIssues(robot: RoboticsProject): string[] {
   const issues: string[] = [];
   const linksById = new Map(robot.links.map((link) => [link.id, link]));
@@ -283,11 +337,11 @@ function geometryIssues(robot: RoboticsProject): string[] {
     if (!parent || !child) return;
     try {
       const parentDistance = distanceToAabb(joint.origin, linkAabb(parent));
-      if (parentDistance > 0.03) {
-        issues.push(`$.joints[${index}].origin [${joint.origin.join(", ")}] is ${parentDistance.toFixed(3)} m from the geometry of parent link "${parent.id}"; place the joint anchor on the parent link (within 0.03 m of its parts).`);
+      if (parentDistance > JOINT_GEOMETRY_TOLERANCE_M) {
+        issues.push(`$.joints[${index}].origin ${formatSnapVec(joint.origin)} is ${parentDistance.toFixed(3)} m from the geometry of parent link "${parent.id}"; place the joint anchor on the parent link (within ${JOINT_GEOMETRY_TOLERANCE_M} m of its parts).`);
       }
       const childDistance = distanceToAabb([0, 0, 0], linkAabb(child));
-      if (childDistance > 0.035) {
+      if (childDistance > JOINT_GEOMETRY_TOLERANCE_M) {
         issues.push(`$.joints[${index}] child link "${child.id}" geometry is ${childDistance.toFixed(3)} m from its local frame origin; child link parts must start at or touch (0,0,0) so the joint connects to the link.`);
       }
     } catch {
@@ -328,7 +382,11 @@ export async function validateGeneratedRobot(
     }
     return { ok: false, issues: [...new Set(issues)].slice(0, 30) };
   }
-  const robot = parsed.data;
+  // safeParseRoboticsProject returns the input object; clone before applying
+  // deterministic gap snapping so callers' raw robots stay untouched.
+  const robot = structuredClone(parsed.data);
+  const warnings: string[] = [];
+  snapSmallJointGaps(robot, warnings);
 
   issues.push(...bindingIssues(robot, options.circuitProject));
   issues.push(...gripperIssues(robot, options.prompt));
@@ -348,5 +406,5 @@ export async function validateGeneratedRobot(
     }
   }
 
-  return { ok: true, robot: structuredClone(robot), issues: [], warnings: [] };
+  return { ok: true, robot: structuredClone(robot), issues: [], warnings: [...new Set(warnings)].slice(0, 8) };
 }

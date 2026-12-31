@@ -300,6 +300,45 @@ test("joint origins must sit on parent geometry and child geometry must touch it
   }
 });
 
+test("small floating joint gaps are auto-snapped to parent geometry with a warning", async () => {
+  const floating = structuredClone(ARM_3DOF);
+  const shoulder = floating.joints.find((joint) => joint.id === "shoulder")!;
+  shoulder.origin = [0, 0, 0.095]; // turret geometry top is z=0.080: a 1.5 cm visible gap
+  const untouched = structuredClone(floating);
+
+  const result = await validateGeneratedRobot(floating, {
+    circuitProject: arm3Circuit,
+    prompt: "Create a 3-DOF robot arm",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.ok ? [] : result.issues));
+  if (result.ok) {
+    const snappedOrigin = result.robot.joints.find((joint) => joint.id === "shoulder")!.origin;
+    assert.ok(Math.abs(snappedOrigin[2] - 0.08) < 1e-9, `expected shoulder z near 0.08, got ${snappedOrigin[2]}`);
+    assert.ok(result.warnings.some((warning) => /Snapped joint "shoulder" origin from \[0, 0, 0\.095\] to \[0, 0, 0\.08\]/.test(warning)));
+    assert.deepEqual(floating, untouched, "validation must not mutate the caller's raw robot");
+  }
+
+  const floatingChild = structuredClone(ARM_3DOF);
+  const forearm = floatingChild.links.find((link) => link.id === "forearm")!;
+  for (const part of forearm.parts) {
+    const origin = part.origin ?? [0, 0, 0];
+    part.origin = [origin[0], origin[1], origin[2] + 0.01];
+  }
+  const childResult = await validateGeneratedRobot(floatingChild, {
+    circuitProject: arm3Circuit,
+    prompt: "Create a 3-DOF robot arm",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(childResult.ok, true, JSON.stringify(childResult.ok ? [] : childResult.issues));
+  if (childResult.ok) {
+    assert.ok(childResult.warnings.some((warning) => /Shifted child link "forearm" geometry/.test(warning)));
+    const fixedForearm = childResult.robot.links.find((link) => link.id === "forearm")!;
+    const gripper = fixedForearm.parts.find((part) => part.kind === "gripper")!;
+    assert.ok(Math.abs((gripper.origin?.[2] ?? 0) - 0.12) < 1e-9, "child geometry should shift back to the joint frame");
+  }
+});
+
 test("grounded root and connected-tree requirements reject floating, disconnected, and cyclic robots", async () => {
   const validate = (robot: unknown) => validateGeneratedRobot(robot, {
     circuitProject: arm3Circuit,

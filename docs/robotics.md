@@ -744,6 +744,13 @@ Dev route `http://localhost:3100/lab/phase8?scenario=<name>` (dev only; producti
 - Schematic running (10 components, 18 wires): **~121 FPS**, avg 8.25 ms/frame, p95 13.9 ms, 0 long tasks in 3 s.
 - Verified pot dial interaction, closed-loop AS5600 scenario (75.3° arm / 75.3° sensor / 0.2092 analog), weak-supply viewport warning list (weak supply + brownout live), and 3D robot motion after the optimizations.
 
+### Joint placement fix (2026-12-31)
+
+- **Bug:** a generated 3-DOF arm had its shoulder joint at `z = 0.05` while the turret U-bracket (height `0.06` centered at `z = 0.005`) only reached `z = 0.035`, leaving a 1.5 cm visible air gap. The previous 3 cm parent/child geometry tolerance accepted it, so MuJoCo held the arm together across the gap and it appeared to levitate.
+- **Fix:** `lib/robotics/ai/validate.ts` now uses a 3 mm joint/geometry contact tolerance and deterministically snaps small gaps (≤45 mm) to the nearest parent AABB point or shifts child geometry to meet its joint frame, returning a warning. Larger gaps remain validation errors for the repair loop. Input robots are cloned before snapping.
+- **Guidance:** `lib/robotics/ai/design.ts` now states that brackets are centered on their origin (`height h` spans `z ± h/2`, `depth d` spans `y ± d/2`), while links span `z = 0..length`, and requires joint origins exactly on the parent surface; geometry repair instructions repeat the bracket-centering rule.
+- Existing dev project corrected: shoulder origin `[0, 0, 0.05]` → `[0, 0, 0.035]`; the arm now visibly seats on the turret bracket.
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
@@ -756,4 +763,5 @@ Dev route `http://localhost:3100/lab/phase8?scenario=<name>` (dev only; producti
 - **Phase 6B — 2026-12-31:** live prompt QA across 3 core prompts and 6 edge cases; fixed negative part constraints, redundant edit wire-removal handling, and generic-servo schematic horn sync; full browser/headless/screenshot evidence recorded; 820 tests pass. Gate 6B approved.
 - **Phase 7 — 2026-12-31:** robot inspector (material/mass/friction, limits/home/damping, servo model/torque/speed with one-Undo commits), MJCF/URDF+mesh/ROS 2 package exports with valid structure, size-limited URDF zip import with clear unsupported-construct errors, deterministic headless MuJoCo CLI, and documentation/browser/independent verification complete; 840 tests pass. Gate 7 approved.
 - **Phase 8 — 2026-12-31:** voltage-dependent servo torque/speed, load-dependent current, Thevenin supply droop, brownout holdoff, stall/over-current detection and warnings, live angle/target/torque/current/voltage chart, AS5600 joint feedback bindings + closed-loop sketch, four reproducible scenarios, and headless/browser verification complete; 857 tests pass. Ready for Gate 8 review.
-- **Performance pass — 2026-12-31:** single simulator solve/publish per frame, 20 Hz UI snapshot throttle, conditional panel content, memoized palette/editor/schematic/pot subtrees, warning/scale-signature electrical state updates with viewport-local live readings, and dev Strict Mode disabled; 3D Robot ~116-120 FPS and Schematic ~121 FPS with expanded panels and simulation running; 859 tests pass.
+- **Performance pass — 2026-12-31:** single simulator solve/publish per frame, 20 Hz UI snapshot throttle, conditional panel content, memoized palette/editor/schematic/pot subtrees, warning/scale-signature electrical state updates with viewport-local live readings, and dev Strict Mode disabled; 3D Robot ~116-120 FPS and Schematic ~121 FPS with expanded panels and simulation running; 859 tests pass at that point.
+- **Joint placement fix — 2026-12-31:** tightened generated-robot parent/child geometry contact to 3 mm, auto-snap small joint/child gaps with warnings, clarified bracket centering in generation/repair guidance, and corrected the floating generated shoulder origin; 860 tests pass.
