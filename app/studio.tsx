@@ -11,10 +11,12 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
+import dynamic from "next/dynamic";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AssistantMarkdown } from "./assistant-markdown";
+import type { RobotViewportStatus } from "./robot-viewport";
 import {
   COMPONENT_CATALOG,
   COMPONENT_CATEGORIES,
@@ -67,6 +69,13 @@ import { generationFailureNextStep } from "../lib/circuit/generation-error-guida
 import { createClient as createSupabaseClient } from "../lib/supabase/client";
 import { serializeJson } from "../lib/supabase/database.types";
 import { signOutFromCirkitra } from "../lib/firebase/session-client";
+import { ARM_4DOF_GRIPPER as DEV_ROBOT_FIXTURE } from "../lib/robotics/fixtures.ts";
+import { safeParseRoboticsProject } from "../lib/robotics/schema.ts";
+
+const RobotViewport = dynamic(() => import("./robot-viewport"), {
+  ssr: false,
+  loading: () => <div className="robot-fallback" role="status">Loading 3D view…</div>,
+});
 
 const LAYOUT_STORAGE_KEY = "ai-circuit-studio.layout.v1";
 const MODEL_STORAGE_KEY = "ai-circuit-studio.ai-model.v1";
@@ -445,10 +454,39 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const ultrasonicEchoPinsRef = useRef<Set<string>>(new Set());
   const [simulator] = useState(() => new MultiBoardSimulator(initialProject.code));
   const [snapshot, setSnapshot] = useState<SimulatorSnapshot>(() => simulator.getSnapshot());
+  const [workspaceView, setWorkspaceView] = useState<"schematic" | "robot">("schematic");
+  const [robotViewportStatus, setRobotViewportStatus] = useState<RobotViewportStatus>("loading");
+  const devRobotPreview = process.env.NEXT_PUBLIC_ROBOTICS_DEV_PREVIEW === "1" && process.env.NODE_ENV !== "production";
+  const parsedRobotics = useMemo(
+    () => (project.robotics ? safeParseRoboticsProject(project.robotics) : null),
+    [project.robotics],
+  );
+  const robotModel = parsedRobotics?.success ? parsedRobotics.data : devRobotPreview ? DEV_ROBOT_FIXTURE : null;
+  const showRobotView = workspaceView === "robot" && robotModel !== null;
 
   useEffect(() => {
     projectRef.current = project;
   }, [project]);
+
+  useEffect(() => {
+    if (process.env.NODE_ENV === "production") return;
+    const target = window as unknown as { __cirkitraRobot?: unknown };
+    const api = {
+      getModel: () => robotModel,
+      getViewportState: () => ({
+        status: robotViewportStatus,
+        view: showRobotView ? "robot" : "schematic",
+        hasModel: Boolean(robotModel),
+        links: robotModel?.links.length ?? 0,
+        joints: robotModel?.joints.length ?? 0,
+        devPreview: devRobotPreview,
+      }),
+    };
+    target.__cirkitraRobot = api;
+    return () => {
+      if (target.__cirkitraRobot === api) delete target.__cirkitraRobot;
+    };
+  }, [robotModel, robotViewportStatus, showRobotView, devRobotPreview]);
 
   useEffect(() => {
     const previous = lastObservedProjectRef.current;
@@ -1583,31 +1621,68 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
         <section className="canvas-column">
           <div className="canvas-toolbar">
-            <div className="tool-group">
-              <button className={`tool ${canvasTool === "select" && !spaceHeld ? "active" : ""}`} onClick={() => setCanvasTool("select")} aria-label="Select" title="Select, move, or drag a box around parts">↖ <span>Select</span></button>
-              <button className={`tool ${canvasTool === "pan" || spaceHeld || panDrag ? "active" : ""}`} onClick={() => setCanvasTool("pan")} aria-label="Pan" title="Drag empty canvas to pan, or drag a component to move it. Middle-drag or hold Space to pan anywhere.">✋ <span>Pan</span></button>
-              <button className={`tool ${pendingPin ? "active amber" : ""}`} onClick={() => setPendingPin(null)} aria-label={pendingPin ? "Cancel wire" : "Wire"} title="Wire">⌁ <span>{pendingPin ? "Cancel wire" : "Wire"}</span></button>
-              <button className={`tool connections-tool ${showConnections ? "active" : ""}`} onClick={() => setShowConnections((value) => !value)} aria-label="Connections" title="Show connections" aria-expanded={showConnections} aria-controls="connection-list">
-                <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M5 5h5v10h5"/><circle cx="3" cy="5" r="2"/><circle cx="17" cy="15" r="2"/></svg>
-                <span>Connections</span>
-              </button>
-            </div>
+            {showRobotView ? (
+              <div className="tool-group robot-tool-group">
+                <span className="robot-tool-group-note">Static mechanical preview</span>
+              </div>
+            ) : (
+              <div className="tool-group">
+                <button className={`tool ${canvasTool === "select" && !spaceHeld ? "active" : ""}`} onClick={() => setCanvasTool("select")} aria-label="Select" title="Select, move, or drag a box around parts">↖ <span>Select</span></button>
+                <button className={`tool ${canvasTool === "pan" || spaceHeld || panDrag ? "active" : ""}`} onClick={() => setCanvasTool("pan")} aria-label="Pan" title="Drag empty canvas to pan, or drag a component to move it. Middle-drag or hold Space to pan anywhere.">✋ <span>Pan</span></button>
+                <button className={`tool ${pendingPin ? "active amber" : ""}`} onClick={() => setPendingPin(null)} aria-label={pendingPin ? "Cancel wire" : "Wire"} title="Wire">⌁ <span>{pendingPin ? "Cancel wire" : "Wire"}</span></button>
+                <button className={`tool connections-tool ${showConnections ? "active" : ""}`} onClick={() => setShowConnections((value) => !value)} aria-label="Connections" title="Show connections" aria-expanded={showConnections} aria-controls="connection-list">
+                  <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true"><path d="M5 5h5v10h5"/><circle cx="3" cy="5" r="2"/><circle cx="17" cy="15" r="2"/></svg>
+                  <span>Connections</span>
+                </button>
+              </div>
+            )}
             <div className="mobile-panel-buttons" aria-label="Workspace panels">
               <button onClick={() => setMobilePanel("library")} aria-controls="components-panel" aria-expanded={mobilePanel === "library"}>Components</button>
               <button onClick={() => { setSideTab("assistant"); setMobilePanel("assistant"); }} aria-controls="ai-panel" aria-expanded={mobilePanel === "assistant"}>AI assistant</button>
             </div>
             <div className="canvas-title">
-              <strong>Schematic</strong><span>{project.components.length} parts · {project.connections.length} wires</span>
-              {wireRoutingError && <small className="wire-routing-error" role="status" aria-live="polite">{wireRoutingError}</small>}
+              <div className="view-switch" role="tablist" aria-label="Workspace view">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={!showRobotView}
+                  className={!showRobotView ? "active" : ""}
+                  onClick={() => setWorkspaceView("schematic")}
+                >
+                  Schematic
+                </button>
+                {robotModel && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={showRobotView}
+                    className={showRobotView ? "active" : ""}
+                    onClick={() => setWorkspaceView("robot")}
+                  >
+                    3D Robot
+                  </button>
+                )}
+              </div>
+              <span>{showRobotView && robotModel ? `${robotModel.links.length} links · ${robotModel.joints.length} joints` : `${project.components.length} parts · ${project.connections.length} wires`}</span>
+              {!showRobotView && wireRoutingError && <small className="wire-routing-error" role="status" aria-live="polite">{wireRoutingError}</small>}
             </div>
-            <div className="zoom-controls">
-              <button onClick={() => zoomAt(zoom - 0.1)} title="Zoom out">−</button>
-              <span>{Math.round(zoom * 100)}%</span>
-              <button onClick={() => zoomAt(zoom + 0.1)} title="Zoom in">+</button>
-              <button onClick={fitCanvas} title="Fit all components">⊙</button>
-            </div>
+            {showRobotView ? (
+              <div className="zoom-controls robot-zoom-placeholder" aria-hidden="true" />
+            ) : (
+              <div className="zoom-controls">
+                <button onClick={() => zoomAt(zoom - 0.1)} title="Zoom out">−</button>
+                <span>{Math.round(zoom * 100)}%</span>
+                <button onClick={() => zoomAt(zoom + 0.1)} title="Zoom in">+</button>
+                <button onClick={fitCanvas} title="Fit all components">⊙</button>
+              </div>
+            )}
           </div>
 
+          {showRobotView && robotModel ? (
+            <div className="canvas-viewport robot-view-host">
+              <RobotViewport model={robotModel} onViewportStatus={setRobotViewportStatus} />
+            </div>
+          ) : (
           <div
             ref={viewportRef}
             className={`canvas-viewport ${panDrag ? "is-panning" : ""} ${spaceHeld ? "space-pan" : ""} ${marquee ? "is-selecting" : ""}`}
@@ -1782,6 +1857,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             </div>
             <div className="pan-readout" aria-hidden="true">X {Math.round(-pan.x / zoom)} &nbsp; Y {Math.round(-pan.y / zoom)}</div>
           </div>
+          )}
         </section>
 
         <aside className={`ai-panel ${mobilePanel === "assistant" ? "mobile-open" : ""}`} id="ai-panel">

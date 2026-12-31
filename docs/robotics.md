@@ -2,7 +2,7 @@
 
 ## Current status
 
-Phases 0–2 are complete: clean baseline, MuJoCo browser proof, and the robot data model + MJCF compiler. No product 3D UI exists yet; the static 3D Robot tab starts in Phase 3.
+Phases 0–3 are complete: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, and the static 3D Robot tab. Physics is not connected to the viewport yet; Phase 4 adds the live MuJoCo worker.
 
 - Working branch: `feat/mujoco-robotics` (created from GitHub `main` at `d17105b`)
 - Baseline date: 2026-12-31
@@ -194,8 +194,72 @@ Screenshots reviewed and copied to `work/robotics-verification/phase1-mujoco-lab
 
 New test files: `schema.test.ts` (9), `parts.test.ts` (8), `compiler.test.ts` (6), `project-integration.test.ts` (7).
 
+## Phase 3 — Static 3D Robot tab
+
+### Files
+
+- `app/robot-parts-three.ts` — procedural Three.js geometry/materials for all part kinds + automatic joint hardware, shared geometry/material caches, `disposeRobotPartCaches()`.
+- `app/robot-viewport.tsx` — lazy client-only viewport, static home-pose scene
+- `app/studio.tsx` — `Schematic | 3D Robot` view switch, lazy `RobotViewport`, dev-only preview flag, debug hook.
+- `app/globals.css` — view switch, viewport overlays, joint panel, responsive/container rules.
+- `app/lab/robot/` — dev-only fixture gallery (404 in production) for all three fixtures.
+- `app/lab/studio/` — dev-only Studio harness using the real `CircuitStudio` with a fixture robot (404 in production; bypasses auth, so `/api/ai/usage` returns expected 401 there).
+
+### Viewport and scene
+
+- Robot world is +Z up (no root rotation); `camera.up = (0,0,1)`, `OrbitControls` with damping, orbit/zoom/pan, Reset view, WebGL-unavailable fallback.
+- Studio lighting: PMREM `RoomEnvironment`, hemisphere + key/fill/rim directional lights, PCF shadows, dark circular deck with rim and subtle grid.
+- Lazy loaded via `next/dynamic` (`ssr: false`); no Three.js imports in the Studio bundle. Cleanup disposes renderer, controls, observer, shadow map, environment texture, and part caches.
+- Static home pose is assembled as a joint-pivot hierarchy: each child link sits under a pivot at `joint.origin`, rotated about normalized `joint.axis` by `homeDeg`. No per-frame pose math or simulation runs in the viewport.
+- **Pose parity check:** browser `getLinkWorldPoses()` matches MuJoCo `mj_resetDataKeyframe` body `xpos/xquat` for every link of all three fixtures (base/turret/upper_arm/forearm/wrist/yaw_stage/head; e.g. 3-DOF forearm `[0,0,0.272]`, quat `[0.7071,0,0.7071,0]`).
+- Dev-only `window.__cirkitraRobotViewport.getLinkWorldPoses()` and `window.__cirkitraRobot.getViewportState()` hooks exist outside production.
+
+### Procedural mechanical visuals
+
+- Part materials: aluminum, plastic, acrylic, brass, steel, rubber (mechanical palette from `materials.ts`; no servos/PCBs/LEDs/wires in 3D).
+- `plate`: extruded rounded rectangle with bevel and real through-holes (`corners`, `grid`, `slot`).
+- `disc`: extruded ring with optional toothed gear rim and center/bolt-circle bores.
+- `link`: pill-shaped extruded clevis beam along +Z with optional lightening holes; mapped into link frame so thickness is X, width Y, length Z.
+- `bracket`: cut-sheet plates for `l`, `u`, and `pan-tilt` styles using rounded boxes.
+- `gripper`: aluminum wrist flange/collar, molded palm, dark drive cover, two aluminum jaws with rubber grip pads and steel pivot pins.
+- `fastener`: rubber feet, hex brass standoffs, steel screw shanks/heads.
+- Automatic joint hardware at `joint.origin` on the parent link, aligned to `joint.axis`:
+  - pitch/roll joints → dark bearing drum, steel rings, dark caps, hex axle bolts, four cap bolts per side (clevis style).
+  - vertical joints → slewing ring + bolts only when neither adjacent link authors a `disc` (authored turntables/rings take precedence).
+
+### Studio integration and overlays
+
+- Center toolbar now shows a `Schematic | 3D Robot` `view-switch` tablist. `3D Robot` appears only when a valid `project.robotics` exists, or in dev when `NEXT_PUBLIC_ROBOTICS_DEV_PREVIEW=1` (falls back to `ARM_4DOF_GRIPPER` if the project has no robot).
+- Robot view replaces schematic tools with “Static mechanical preview”, hides schematic zoom controls, and shows links/joints count.
+- Overlays: robot name + caption “Static mechanical preview — joints at home pose”, Reset view button, interaction hint, and a collapsible Joints panel (default collapsed; explicit expand/collapse persisted in `localStorage` under `cirkitra.robot-joint-panel-collapsed.v1`). The hint + Joints panel share `.robot-bottom-overlay` flex row and cannot overlap; at container ≤620px the hint hides; at ≤540px view-switch buttons compact.
+- Returning to Schematic restores components, wire routing, toolbar tools, zoom controls, and the code editor unchanged.
+
+### Phase 3 browser verification (2026-12-31, Chromium)
+
+| Check | Result |
+|---|---|
+| `/lab/robot` fixture gallery | All three fixtures render; status `ready`; no console errors |
+| Home pose vs MuJoCo keyframe | Pan-tilt, 3-DOF, 4-DOF: every link pose matches within floating-point precision |
+| Joint panel | 2/3/4 joints with home angles (e.g. Elbow 90.0°); expand/collapse works and persists |
+| Studio view switch (`/lab/studio` dev harness) | Schematic → 3D Robot mounts viewport lazily; toolbar note/caption/joints correct; switch back restores schematic/editor/tools/zoom |
+| Narrow center column (430px container test) | View switch stays visible; interaction hint hidden; joint panel fits (236px) |
+| Console (`/lab/studio`) | Only expected `/api/ai/usage` 401 from bypassing auth in the dev harness; robot viewport has no errors |
+| Visual bug found & fixed | Fixture rubber feet were placed outside base plates (x=±0.175 vs plate half-width 0.10); moved to `x/2−0.025`, `y/2−0.02`, then re-rendered and re-tested |
+
+Screenshots reviewed and saved under `work/robotics-verification/phase3-static/` (gitignored): fixture gallery + Studio collapsed/expanded/narrow states.
+
+### Phase 3 verification
+
+| Check | Result |
+|---|---|
+| `npx tsc --noEmit --incremental false` | Pass |
+| `npm run lint` | Pass |
+| `npm run build` | Pass |
+| `npm test` | Pass — **750 tests, 0 failures** (749 prior + 1 Studio static-preview source test) |
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
 - **Phase 1 — 2026-12-31:** MuJoCo WASM + Web Worker + Three.js lab proof passes headless and browser verification; 719 tests pass.
-- **Phase 2 — 2026-12-31:** robot schema, physical derivation, deterministic MJCF compiler, three reference fixtures, and project integration complete; 749 tests pass. Ready for Gate 2 review.
+- **Phase 2 — 2026-12-31:** robot schema, physical derivation, deterministic MJCF compiler, three reference fixtures, and project integration complete; 749 tests pass.
+- **Phase 3 — 2026-12-31:** static 3D Robot tab, procedural mechanical visuals, joint hardware, Studio view switch, dev fixture gallery, and browser/home-pose verification complete; 750 tests pass. Ready for Gate 3 review.

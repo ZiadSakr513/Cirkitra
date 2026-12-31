@@ -288,3 +288,65 @@ test("mobile users can open both workspace side panels", async () => {
   assert.doesNotMatch(styles, /\.zoom-controls button:first-child[\s\S]*?display: none/);
   assert.doesNotMatch(styles, /\.zoom-controls button:nth-child\(3\)[\s\S]*?display: none/);
 });
+
+test("3D Robot tab is a lazy static mechanical preview behind a Schematic/3D Robot switch", async () => {
+  const [
+    studio,
+    viewport,
+    partsThree,
+    styles,
+    robotLabPage,
+    studioLabPage,
+    fixturePreview,
+  ] = await Promise.all([
+    readFile(studioUrl, "utf8"),
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-parts-three.ts", import.meta.url), "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(new URL("../app/lab/robot/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/lab/studio/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/lab/robot/robot-fixture-preview.tsx", import.meta.url), "utf8"),
+  ]);
+
+  // Studio integration: lazy viewport, view switch, dev fixture flag, static caption.
+  assert.match(studio, /dynamic\(\(\) => import\("\.\/robot-viewport"\)/);
+  assert.match(studio, /NEXT_PUBLIC_ROBOTICS_DEV_PREVIEW/);
+  assert.match(studio, /DEV_ROBOT_FIXTURE/);
+  assert.match(studio, /className="view-switch" role="tablist" aria-label="Workspace view"/);
+  assert.match(studio, /3D Robot/);
+  assert.match(studio, /<RobotViewport model=\{robotModel\} onViewportStatus=\{setRobotViewportStatus\} \/>/);
+  assert.match(studio, /Static mechanical preview/);
+  assert.match(studio, /safeParseRoboticsProject\(project\.robotics\)/);
+  assert.doesNotMatch(studio, /useRobotPose|solveRobotPose|resolveJointCommands/);
+
+  // Viewport: static home assembly + orbit/reset/debug hook, no physics engine or servo-animation bridge.
+  assert.match(viewport, /OrbitControls/);
+  assert.match(viewport, /Static mechanical preview — joints at home pose/);
+  assert.match(viewport, /setFromAxisAngle\(normalizeAxis\(joint\.axis\), THREE\.MathUtils\.degToRad\(joint\.homeDeg\)\)/);
+  assert.match(viewport, /createJointHardwareGroup\(joint\.axis, vertical \? "slewing" : "clevis"\)/);
+  assert.match(viewport, /createPartGroup/);
+  assert.match(viewport, /data-joint-home-angle=/);
+  assert.match(viewport, /getLinkWorldPoses/);
+  assert.match(viewport, /disposeRobotPartCaches\(\)/);
+  assert.doesNotMatch(viewport, /from\s+["']@mujoco\/mujoco|physics\.worker|useRobotPose|solveRobotPose/i);
+
+  // Procedural mechanical part geometry and reusable materials/caches.
+  assert.match(partsThree, /RoundedBoxGeometry/);
+  assert.match(partsThree, /ExtrudeGeometry/);
+  assert.match(partsThree, /createPartGroup/);
+  assert.match(partsThree, /createJointHardwareGroup/);
+  assert.match(partsThree, /disposeRobotPartCaches/);
+
+  // Overlay + responsive layout guards.
+  assert.match(styles, /\.view-switch \{/);
+  assert.match(styles, /\.robot-bottom-overlay \{[^}]*display: flex/);
+  assert.match(styles, /\.robot-joint-panel \{[^}]*position: relative/);
+  assert.match(styles, /@container schematic \(max-width: 620px\) \{[^}]*\.robot-hint \{ display: none; \}/);
+
+  // Dev-only lab routes must 404 in production; fixture gallery covers all three fixtures.
+  assert.match(robotLabPage, /process\.env\.NODE_ENV === "production"\) notFound\(\)/);
+  assert.match(studioLabPage, /process\.env\.NODE_ENV === "production"\) notFound\(\)/);
+  assert.match(fixturePreview, /Pan-tilt 2-DOF/);
+  assert.match(fixturePreview, /ARM_3DOF/);
+  assert.match(fixturePreview, /ARM_4DOF_GRIPPER/);
+});

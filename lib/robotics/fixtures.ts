@@ -30,7 +30,7 @@ function baseDeck(x: number, y: number, plateThickness: number, standoffLength: 
   const parts: RobotPart[] = [];
   for (const sx of [-1, 1]) {
     for (const sy of [-1, 1]) {
-      foot(parts, sx * (x - 0.025), sy * (y - 0.02));
+      foot(parts, sx * (x / 2 - 0.025), sy * (y / 2 - 0.02));
     }
   }
   const bottomThickness = 0.008;
