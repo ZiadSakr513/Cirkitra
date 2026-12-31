@@ -62,7 +62,7 @@ function endpointMatchesServo(
   return resolveBoardPin(endpoint.boardId, endpoint.pin) === servo.pin;
 }
 
-function resolveServoPowered(
+export function resolveServoPowered(
   project: CircuitProject,
   snapshot: SimulatorSnapshot,
   component: CircuitComponent,

@@ -71,7 +71,7 @@ import { createClient as createSupabaseClient } from "../lib/supabase/client";
 import { serializeJson } from "../lib/supabase/database.types";
 import { signOutFromCirkitra } from "../lib/firebase/session-client";
 import { ARM_4DOF_GRIPPER as DEV_ROBOT_FIXTURE } from "../lib/robotics/fixtures.ts";
-import { resolveRobotJointDrives } from "../lib/robotics/bindings.ts";
+import { resolveRobotJointDrives, resolveServoPowered } from "../lib/robotics/bindings.ts";
 import { safeParseRoboticsProject, type RoboticsProject } from "../lib/robotics/schema.ts";
 import {
   POT_DEFAULT,
@@ -2156,7 +2156,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                   : undefined;
                 const lcdState = component.type === "lcd-16x2" ? snapshot.lcds[0] : undefined;
                 const electricalState = snapshot.componentStates[component.id];
-                const servoCommandActive = Boolean(servoState && electricalState?.powered);
+                const servoCommandActive = Boolean(servoState && (electricalState?.powered ?? resolveServoPowered(project, snapshot, component)));
                 const servoAngle = servoCommandActive ? servoState!.angle : Number(component.properties?.angle ?? 90);
                 const symbolProperties = isServo
                   ? { ...component.properties, angle: servoAngle, __servoCommandActive: servoCommandActive }

@@ -2,7 +2,7 @@
 
 ## Current status
 
-Phases 0–6 are complete: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, circuit/firmware-coupled robot control with live potentiometers, and AI robot generation with deterministic validation + headless MuJoCo probing. Phase 6B (live prompt QA and hardening) is next after Gate 6 approval.
+Phases 0–6B are implemented and verified: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, circuit/firmware-coupled robot control with live potentiometers, AI robot generation with deterministic validation + headless MuJoCo probing, and live prompt QA/hardening. Gate 6B review / full MVP demo is next.
 
 - Working branch: `feat/mujoco-robotics` (created from GitHub `main` at `d17105b`)
 - Baseline date: 2026-12-31
@@ -511,7 +511,65 @@ All three passed on their first robot attempt after the schema fixes below; circ
 
 - Full live app/API prompt QA across all Phase 6B core and edge prompts (including live browser edits/failures) is intentionally deferred to Phase 6B; the three live candidates above were executed through the route with mocked billing adapters and injected into the dev lab for the browser physics check.
 - Generated circuits commonly use generic `servo` components and board 5V power with ground symbols; generic servo power resolution now matches SG90/MG996R behavior for ground-symbol returns, while external-supply voltage checks for generic servos remain the legacy board-rail fallback.
-- Gates 0–5 were approved; Gate 6 awaits review before Phase 6B.
+- Gates 0–5 were approved; Gate 6 was approved before Phase 6B.
+
+## Phase 6B — Live prompt QA and hardening
+
+### Method
+
+- Live prompts ran through the real app UI (`/lab/studio`, dev harness) with the `/api/ai/generate` NDJSON route, real Firebase owner session (temporary dev-only login helper minted an owner session cookie, then removed), real Gemini `gemini-3.5-flash-lite` calls, and the real circuit/sketch simulator + MuJoCo validation pipeline.
+- The dev lab intentionally keeps projects in local browser cache; cloud-save attempts therefore show expected 401s in the dev harness console/network (owner billing is real and unlimited; no cloud projects were modified). All other console errors were checked as zero.
+- Captured projects, analysis JSON, headless probe/motion results, and screenshots live under `work/robotics-verification/phase6b-live/` (gitignored). A temporary capture route and local-token/fault helpers were removed before final verification.
+- For each prompt: inspected exact components/wiring/pins/power/ground, sketch compile/simulation diagnostics, robot schema + bindings, physical masses/inertias, deterministic validation + 400-step MuJoCo probe, headless pot-driven motion, browser 3D tab/joint panel/warnings/schematic agreement, console, and screenshot.
+
+### Core prompt results
+
+| Prompt | Circuit / sketch | Robot | Motion / verification | Evidence |
+|---|---|---|---|---|
+| Create a new 3-DOF robot arm with 3 servos, with one potentiometer controlling each servo. | 8 components (Uno, 3 pots, 3 generic servos, ground), 19 wires; all servos SIG→D9–D11, VCC→5V, GND→board GND + ground symbol; sketch compiles/runs with zero diagnostics, 3 servos attached at 90° | 4 links / 3 joints (`waist`, `shoulder`, `elbow`) bound `servo1..3`, generic; 1 end-link gripper; validation pass; probe 400 steps pass; total mass 1.482 kg, all finite | Headless: all bindings active; pots 20/80% → waist 53°, shoulder −54°, elbow 140°; simulated joints track within 0.22° with 0 contacts. Browser: 3D ready, bindings Active, home hold, pot 50→80% moved waist to 53.0° | `core-01-arm-3dof*.png`, `analysis-core-01-arm-3dof.json` |
+| Build a 2-DOF pan-tilt mount with two servos and two potentiometers. | 6 components (Uno, 2 pots, 2 generic servos, ground), 12 wires; servo SIG→D9/D10, VCC→5V, GND→board GND; sketch compiles/runs with zero diagnostics | 3 links / 2 joints (`yaw`, `tilt`) bound `servo1..2`; 0 grippers (rule optional); validation pass; probe 400 steps pass; total mass 0.948 kg | Headless: active; pots 20/80% → yaw 53°, tilt −54°; joints track exactly with 0 contacts. Browser: Active; Potentiometer 1 50→80% moved Yaw to 53.0°; circuit warning shown in assistant meta | `core-02-pan-tilt-yaw-moved.png`, `analysis-core-02-pan-tilt.json` |
+| Create a 4-DOF robot arm with 4 servos and a gripper. | 6 components (Uno, 4 generic servos, ground), 12 wires; SIG→D3/D5/D6/D9, VCC→5V, GND→ground symbol; static home sketch compiles/runs with zero diagnostics and 4 servos attached | 5 links / 4 joints (`waist`, `shoulder`, `elbow`, `wrist_roll`) bound `servo1..4`; 1 gripper; validation pass; probe 400 steps pass; total mass 0.987 kg | Headless: active home hold; no pots in this prompt. Browser: 3D ready with Active bindings and gripper visible; editing sketch writes 135/60/120/90 → Waist 45°, Shoulder −30°, Elbow 120.2°, Wrist 0° (all Active) | `core-03-arm-4dof-gripper-home.png`, `core-03-arm-4dof-sketch-moved.png` |
+
+### Edge-case results
+
+| # | Scenario | Result |
+|---|---|---|
+| 4 | Robot prompt with no servos: “Create a robot-themed LED blinker with one LED and one resistor, with no servos or motors.” | After the negative-constraint fix, circuit has only Uno + resistor + LED (3 wires), no robot, no 3D Robot tab; assistant meta shows “No servo components are in the generated circuit, so no 3D robot model was generated. Add at least one servo component to generate a robot.” Circuit runs with zero diagnostics. |
+| 5 | Arm prompt explicitly saying no gripper: “Create a 2-DOF robot arm with 2 servos and 2 potentiometers, with no gripper.” | 6 components / 12 wires; 3 links / 2 joints bound `servo1..2`; gripper count 0 (rule forbidden); validation + 400-step probe pass; active; headless and browser pot 50→80% moved waist to 53.0° with 0 contacts; no gripper visible in 3D. |
+| 6 | Edit removing a bound servo: “Remove the elbow servo and its potentiometer from the circuit, update the sketch to control the remaining two servos, and regenerate the robot arm without that joint.” | First live attempt failed validation because the model removed `servo3` then redundantly asked to remove its auto-deleted wires (`operations[2..5].connectionId`). Fixed (see bugs below); retry succeeded: `servo3`/`pot3` removed, sketch updated, robot regenerated as 2-DOF arm (3 links, 2 joints bound `servo1`/`servo2`, 1 gripper); validation + probe pass; Active; pot 50→80% moved waist 53.0°. |
+| 7 | Unrelated edit: “Edit the open circuit: increase the loop delay from 15 ms to 25 ms in the sketch.” | Sketch `delay(15)`→`delay(25)`; robot JSON byte-identical to the original core-01 robot; circuit validates; validation + probe pass; no robot provider call/warning; browser 3D Active, pot 50→80% moved waist 53.0°. |
+| 8 | Robot provider 503 during robot stage | Real route harness with real Gemini circuit generation + forced robot-design 503: HTTP 200, 8-component circuit valid/runs, no `robotics` saved, warning “3D robot not generated: The 3D robot design service was temporarily unavailable.” plus `robot` progress event. Browser loaded the resulting circuit cleanly with no 3D tab and 0 problems; warning rendering itself was also verified live on core-02/03 and edge-04/09. |
+| 9 | Impossible prompt: “Create an 11-DOF robot arm with 11 servos and no gripper.” | Circuit succeeds with 11 servos on D2–D12 (13 components, 34 wires, runs with zero diagnostics); robot stage exhausts 3 repairs because robot limits allow at most 10 joints; no robot saved, no 3D tab, assistant meta shows “3D robot not generated: The 3D robot design did not pass validation after 3 repair attempts.” Screenshot recorded. |
+
+### Schematic agreement check
+
+On core-01 in the browser, after pot 1 changed to 80%: schematic pot badge `80%`, slider `aria-valuenow="80"`, waist servo `--symbol-servo-angle: 53deg` (command 143° − 90° horn offset = 53°), matching 3D Waist Joint 53.0° and the active binding target. Before the generic-servo schematic fix the horn remained at 0° while 3D moved.
+
+### Bugs found and fixed during Phase 6B
+
+1. **Negative part constraints were ignored** (`no servos or motors`, `do not add any servo`): the model still received `servo` in the catalog and requirement counts, so edge-04 generated a servo + robot instead of skipping. Added `lib/circuit/negation.ts` (sentence/comma/parenthesis-aware negation clauses; ignores wiring-constraint verbs like “do not wire/connect X to Y” and parenthetical negation like “(not the bare-chip BME280)”), wired it into discovery + `requestedComponentCounts`, and preserved current project types in edit context so removing one instance does not hide remaining instances of that type. Regression tests cover negated servo/motor discovery/counts, mixed positive/negative requests, and existing complex/expansion prompt suites (27 tests).
+2. **Edit patch failed after `remove_component` + redundant `remove_connection`** (edge-06 first attempt): `remove_component` already deletes attached wires, so the model’s extra wire removals failed with `connectionId does not identify a current wire` and the route exhausted repairs. `applyCircuitEditOperations` now treats a wire already auto-removed in the same patch as a harmless no-op (unknown ids still fail), the edit prompt contract states that `remove_component` removes its wires, and repair guidance explicitly tells the model to omit those removals/copy exact ids. Regression test added.
+3. **Generic servo schematic horn stayed frozen**: `servoCommandActive` required `electricalState?.powered`, but generic `servo` has no simulator componentState, so schematic horns did not follow sketch commands while 3D moved. Studio now falls back to `resolveServoPowered(project, snapshot, component)` for generic servos (shared with the binding resolver); verified horn 53° at pot 80%. Updated `hardware-artwork.test.ts`.
+4. Regressions found while fixing negation: sentence boundaries lost during normalization (`not to an isolated ground symbol` leaked into the next sentence), comma boundaries (`without blocking, show ... OLED`), parenthetical negation leaking into following positive parts, and edit context dropping a type requested for removal. All are covered by the refined matcher, edit-context preservation, and the existing complex/expansion suites.
+
+### Phase 6B verification
+
+| Check | Result |
+|---|---|
+| `npx tsc --noEmit` | Pass |
+| `npm run lint` | Pass |
+| `npm run build` | Pass (after Next.js upgrade reminder retry) |
+| `npm test` | Pass — **820 tests, 0 failures** |
+| Live prompt QA | Pass — 3/3 core prompts, 6/6 edge cases (route-level provider-failure simulation for #8) |
+| Browser UX | Pass — generated robots open 3D tab with working MuJoCo physics, Active bindings, joint panel/schematic/warnings agree; no non-lab-auth console errors |
+| Cleanup | Temporary dev routes removed, dev server stopped, browser localStorage/session cleared |
+
+### Phase 6B notes
+
+- Generated circuits frequently use generic `servo` components powered from Uno 5V with ground-symbol returns and surface model warnings recommending an external supply; all worked in simulation and 3D, and warnings are surfaced in the assistant meta.
+- Core-03 has no pots in the prompt, so its generated sketch writes fixed 90° home angles; sketch-edited commands were used to verify button/sketch-driven joint motion.
+- The browser QA used the dev Studio lab with a real owner session and temporary local helpers (removed); no production cloud projects were written. Edge-08 provider failure was exercised through the real route implementation with a forced 503 on robot-design calls (the dev route runs in an isolated worker, so a browser-side fetch patch could not intercept it).
+- Next.js security upgrade recommendation remains pending user decision.
 
 ## Phase log
 
@@ -521,4 +579,5 @@ All three passed on their first robot attempt after the schema fixes below; circ
 - **Phase 3 — 2026-12-31:** static 3D Robot tab, procedural mechanical visuals, joint hardware, Studio view switch, dev fixture gallery, and browser/home-pose verification complete; 750 tests pass. Ready for Gate 3 review.
 - **Phase 4 — 2026-12-31:** live MuJoCo physics worker, pure servo controller, flat world-pose rendering, physics/joint controls, mass/torque editing with recompile+reset, lifecycle cleanup, production CSP WebAssembly support, and headless/browser/production-performance verification complete; 762 tests pass. Ready for Gate 4 review.
 - **Phase 5 — 2026-12-31:** binding resolver, demo 3-servo/3-pot project, shared circuit+physics lifecycle and playback speed, per-joint torque gating, silent live pot updates, schematic pot dial + 3D Inputs overlay fast paths, single-Undo/cancel behavior, layout and regression verification complete; 775 tests pass. Ready for Gate 5 review.
-- **Phase 6 — 2026-12-31:** AI robot decision rules, mechanical-only prompt + per-kind schema, deterministic validator + headless MuJoCo probe, 3-attempt repair loop, route integration with usage/retry/isolation, live 3-prompt candidate verification, Studio browser smoke, responsive/bindings fixes, and regression tests complete; 817 tests pass. Ready for Gate 6 review.
+- **Phase 6 — 2026-12-31:** AI robot decision rules, mechanical-only prompt + per-kind schema, deterministic validator + headless MuJoCo probe, 3-attempt repair loop, route integration with usage/retry/isolation, live 3-prompt candidate verification, Studio browser smoke, responsive/bindings fixes, and regression tests complete; 817 tests pass. Gate 6 approved.
+- **Phase 6B — 2026-12-31:** live prompt QA across 3 core prompts and 6 edge cases; fixed negative part constraints, redundant edit wire-removal handling, and generic-servo schematic horn sync; full browser/headless/screenshot evidence recorded; 820 tests pass. Ready for Gate 6B review / full MVP demo.
