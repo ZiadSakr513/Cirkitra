@@ -23,6 +23,23 @@ test("specific component models do not also require their embedded generic part"
   assert.equal(mixed.get("servo"), 1);
 });
 
+test("does not require components that the prompt explicitly negates", () => {
+  const ledOnly = requestedComponentCounts(
+    "Create a robot-themed LED blinker with one LED and one resistor, with no servos or motors.",
+    definitions,
+  );
+  assert.equal(ledOnly.get("led"), 1);
+  assert.equal(ledOnly.get("resistor"), 1);
+  for (const excluded of ["servo", "sg90-servo", "mg996r-servo", "dc-motor"]) {
+    assert.equal(ledOnly.has(excluded), false, `${excluded} must not be required`);
+  }
+  const mixed = requestedComponentCounts("Use two SG90 servos and one potentiometer, but do not add any MG996R servo.", definitions);
+  assert.equal(mixed.get("sg90-servo"), 2);
+  assert.equal(mixed.get("potentiometer"), 1);
+  assert.equal(mixed.has("mg996r-servo"), false);
+  assert.equal(mixed.has("servo"), false, "generic servo must not be required for negated or specific requests");
+});
+
 test("counts explicit part quantities without treating board model numbers as quantities", () => {
   const counts = requestedComponentCounts("Use an Arduino Mega 2560, two LEDs, and one BME280 sensor.", definitions);
   assert.equal(counts.get("led"), 2);

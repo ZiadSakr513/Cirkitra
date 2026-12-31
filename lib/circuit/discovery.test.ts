@@ -56,6 +56,23 @@ test("robot-arm discovery does not add potentiometers unless explicitly requeste
   assert.ok(requested.has("potentiometer"));
 });
 
+test("negated servo and motor requests exclude all servo variants and motors", () => {
+  for (const prompt of [
+    "Create a robot-themed LED blinker with one LED and one resistor, with no servos or motors.",
+    "Create a robot-themed LED blinker using only an Arduino Uno, one LED, and one resistor. Do not add any servo.",
+    "Create a robot status LED blinker using one LED and one resistor; do not include any servo or motor.",
+  ]) {
+    const ids = new Set(selectGenerationComponents(prompt, "simulation").map(part => part.id));
+    assert.ok(ids.has("led"), prompt);
+    assert.ok(ids.has("resistor"), prompt);
+    for (const excluded of ["servo", "sg90-servo", "mg996r-servo", "dc-motor"]) {
+      assert.ok(!ids.has(excluded), `${excluded} must be excluded: ${prompt}`);
+    }
+  }
+  const positive = new Set(selectGenerationComponents("Create a robot arm with two SG90 servos and no gripper.", "simulation").map(part => part.id));
+  assert.ok(positive.has("sg90-servo"));
+});
+
 test("discovers capacitors written with spaced or Unicode microfarad units", () => {
   for (const prompt of ["Use a 1 uF capacitor for timing.", "Use a 1 µF capacitor for timing."]) {
     const selected = new Set(selectGenerationComponents(prompt, "simulation").map(part => part.id));

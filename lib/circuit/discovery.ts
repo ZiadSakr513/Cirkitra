@@ -1,5 +1,6 @@
 import { COMPONENT_CATALOG, componentMatchesSearch, simulationCapability, type ComponentDefinition } from "./catalog.ts";
 import { BOARD_IDS, isBoardType } from "./boards.ts";
+import { negatesPartName } from "./negation.ts";
 
 export type GenerationTarget = "simulation";
 const essentials = ["arduino-uno", "ground", "resistor", "led"];
@@ -28,12 +29,24 @@ function containsPhrase(prompt: string, value: string): boolean {
   return new RegExp(`(?:^|\\s)${phrase}(?:s)?(?=\\s|$)`).test(prompt);
 }
 function negatesPhrase(prompt: string, value: string): boolean {
-  const normalized = normalize(value);
-  if (!normalized) return false;
-  const phrase = escapeRegex(normalized).replace(/\s+/g, "\\s+");
-  const namedPart = `(?:a|an|the|any)?\\s*${phrase}(?:s)?(?=\\s|$)`;
-  return new RegExp(`(?:^|\\s)(?:do\\s+not|dont|never)\\s+(?:(?:add|include|use|select|want|need|require)\\s+)?${namedPart}`).test(prompt)
-    || new RegExp(`(?:^|\\s)(?:avoid|exclude|omit|without|not)\\s+${namedPart}`).test(prompt);
+  return negatesPartName(prompt, value);
+}
+
+function partNames(part: ComponentDefinition): string[] {
+  const names = [part.id, part.displayName, ...(part.requestAliases ?? []), ...(part.metadata?.aliases ?? [])]
+    .map(normalize)
+    .filter((name) => name.length >= 4);
+  // Variant-specific models (for example MG996R Servo) must also honor a
+  // negated generic kind ("no servos" / "no motors"), not only their exact
+  // model name.
+  const combined = names.join(" ");
+  if (/\bservos?\b/.test(combined)) names.push("servo");
+  if (/\bmotors?\b/.test(combined)) names.push("motor");
+  return [...new Set(names)];
+}
+
+function isPartNegated(requestedPrompt: string, part: ComponentDefinition): boolean {
+  return partNames(part).some((name) => negatesPhrase(requestedPrompt, name));
 }
 /** Retrieve a bounded catalog slice; exact requested parts and current parts win. */
 export function selectGenerationComponents(prompt: string, target: GenerationTarget, currentTypes: string[] = []): ComponentDefinition[] {
@@ -52,9 +65,7 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
     const names = isBoardType(part.id)
       ? boardRequestAliases[part.id] ?? []
       : [part.id, part.displayName, ...(part.requestAliases ?? []).filter(alias => !genericAliases.has(normalize(alias))), ...(part.metadata?.aliases ?? []).filter(alias => !genericAliases.has(normalize(alias)))];
-    const specificNames = [part.id, part.displayName, ...(part.requestAliases ?? []), ...(part.metadata?.aliases ?? [])]
-      .filter(name => normalize(name).length >= 4);
-    if (specificNames.some(name => negatesPhrase(requested, name))) continue;
+    if (isPartNegated(prompt, part)) continue;
     if (names.some(name => containsPhrase(requested, name))) {
       explicitlyRequested.add(part.id);
       ids.add(part.id);
@@ -78,7 +89,9 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
     const explicit = group.filter(id => explicitlyRequested.has(id));
     const exactExplicit = group.filter(id => {
       const part = COMPONENT_CATALOG[id];
-      return part && [id, part.displayName].some(name => containsPhrase(requested, name));
+      return part
+        && !isPartNegated(prompt, part)
+        && [id, part.displayName].some(name => containsPhrase(requested, name));
     });
     const existing = group.filter(id => currentTypes.includes(id));
     // A user can explicitly request multiple sibling variants in one build
@@ -239,7 +252,11 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
   const explicitlyNamedHardware = [...explicitlyRequested].filter(id => !essentials.includes(id));
   // Keep broad discovery for open-ended prompts, but when a user names actual
   // parts, avoid sending unrelated catalog entries and their APIs to Gemini.
-  if (explicitlyNamedHardware.length === 0 && currentTypes.length === 0) scored.slice(0, 16).forEach(({ part }) => ids.add(part.id));
+  if (explicitlyNamedHardware.length === 0 && currentTypes.length === 0) {
+    scored.slice(0, 16).forEach(({ part }) => {
+      if (!isPartNegated(prompt, part)) ids.add(part.id);
+    });
+  }
   const requestsDcMotion = explicitlyRequested.has("dc-motor") || /\b(?:dc|brushed|gear)\s+motors?\b|\bfans?\b|\bcars?\b|\brovers?\b/.test(normalizedPrompt);
   const requestsDcBridge = /\b(?:motor\s+driver|h\s+bridge|bridge)\b/.test(normalizedPrompt);
   if (!robotArmPrompt && !stepperRequested && (requestsDcMotion || requestsDcBridge)) {
@@ -265,7 +282,12 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
   if (/\blcd\b|\bdisplay\b/.test(normalizedPrompt) && !hasSpecificDisplay) ids.add("lcd-16x2");
   if (/button|mute/i.test(prompt)) ids.add("push-button");
   if (/temperature/i.test(normalizedPrompt) && ![...explicitlyRequested, ...currentTypes].some(id => ["bme280", "bme280-gy-bme-p280", "bmp280", "sht31-dis", "dht11", "dht22", "ds18b20", "ds18b20-waterproof", "ntc-thermistor-10k", "temperature-sensor"].includes(id))) ids.add("temperature-sensor");
-  return [...ids].map(id => COMPONENT_CATALOG[id]).filter(part => part && (simulationCapability(part) !== "unavailable"));
+  return [...ids]
+    .map(id => COMPONENT_CATALOG[id])
+    // Keep types already present in an edited project available to validation
+    // even when the prompt asks to remove one instance of that type; other
+    // instances may remain and must still be recognized by the final check.
+    .filter(part => part && simulationCapability(part) !== "unavailable" && (currentTypes.includes(part.id) || !isPartNegated(prompt, part)));
 }
 
 /** Import metadata as review candidates only; never publish libraries as parts. */

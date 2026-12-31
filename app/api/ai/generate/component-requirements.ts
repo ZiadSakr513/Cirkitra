@@ -1,5 +1,6 @@
 import { isBoardType } from "../../../../lib/circuit/boards.ts";
 import type { ComponentDefinition } from "../../../../lib/circuit/catalog.ts";
+import { negatesPartName } from "../../../../lib/circuit/negation.ts";
 
 const GENERIC_ALIASES = new Set([
   "sensor", "sensors", "pressure", "temperature", "humidity", "mux", "multiplexer",
@@ -51,6 +52,10 @@ export function requestedComponentCounts(prompt: string, definitions: readonly C
   const counts = new Map<string, number>();
   for (const definition of definitions) {
     if (isBoardType(definition.id)) continue;
+    const definitionNames = [definition.id, definition.displayName, ...(definition.requestAliases ?? []), ...(definition.metadata?.aliases ?? [])]
+      .map(normalize)
+      .filter((name) => name.length > 2);
+    if (definitionNames.some((name) => negatesPartName(prompt, name))) continue;
     if (definition.id === "bme280" && explicitlyNamesBme280Breakout) continue;
     if (definition.id === "n-mosfet-2n7000" && explicitlyNamesIdealMosfet && !explicitlyNames2n7000) continue;
     if (definition.id === "ideal-mosfet" && explicitlyNames2n7000 && !explicitlyNamesIdealMosfet) continue;
