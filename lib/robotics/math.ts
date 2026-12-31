@@ -165,6 +165,16 @@ export function mat3FromQuat(quat: Quat): Mat3 {
   ];
 }
 
+/** Convert a [w, x, y, z] quaternion to URDF fixed-axis XYZ (roll, pitch, yaw) radians. */
+export function rpyRadFromQuat(quat: Quat): Vec3 {
+  const m = mat3FromQuat(quat);
+  const pitch = Math.asin(-clampNumber(m[6], -1, 1));
+  if (Math.abs(m[6]) < 0.9999999) {
+    return [Math.atan2(m[7], m[8]), pitch, Math.atan2(m[3], m[0])];
+  }
+  return [Math.atan2(-m[5], m[4]), pitch, 0];
+}
+
 /** Hamilton product a * b (apply b first, then a). */
 export function quatMul(a: Quat, b: Quat): Quat {
   const [aw, ax, ay, az] = a;
