@@ -13,6 +13,8 @@ import { greenhouseExample, greenhousePrompt } from "../../../../tests/fixtures/
 import { ArduinoSimulator } from "../../../../lib/simulator/index.ts";
 import { MultiBoardSimulator } from "../../../../lib/simulator/index.ts";
 import { validationCandidateWithBoardPrograms } from "./implementation.ts";
+import { createRoboticsArmDemoProject, ROBOTICS_ARM_DEMO_SKETCH } from "../../../../lib/robotics/demo-project.ts";
+import { ARM_3DOF, PAN_TILT_2DOF } from "../../../../lib/robotics/fixtures.ts";
 
 let testReservationId = 0;
 let testAiReservations = 0;
@@ -4629,4 +4631,370 @@ test("inserts NeoPixel begin() once before output when a generated setup omitted
   assert.match(repaired.code, /void setup\(\) \{\s*\n\s*pixels\.begin\(\);\s*\n\s*pixels\.setBrightness/);
   assert.deepEqual(repairMissingNeoPixelBegin(repaired.code).initialized, []);
   assert.equal(repairMissingNeoPixelBegin(input.replace("pixels.setBrightness(40);", "pixels.begin();\n  pixels.setBrightness(40);")).initialized.length, 0);
+});
+
+function mg996rArmCircuit() {
+  const project = createRoboticsArmDemoProject();
+  delete project.robotics;
+  for (const component of project.components) {
+    if (component.id === "servo_waist") component.type = "mg996r-servo";
+  }
+  return project;
+}
+
+function mg996rArmRobot() {
+  const robot = structuredClone(ARM_3DOF);
+  for (const joint of robot.joints) joint.actuator!.servoModel = "mg996r";
+  return robot;
+}
+
+function mg996rPanTiltRobot() {
+  const robot = structuredClone(PAN_TILT_2DOF);
+  robot.joints[0]!.actuator!.componentId = "servo_waist";
+  robot.joints[0]!.actuator!.servoModel = "mg996r";
+  robot.joints[1]!.actuator!.componentId = "servo_shoulder";
+  robot.joints[1]!.actuator!.servoModel = "mg996r";
+  return robot;
+}
+
+function isRobotDesignRequest(init?: RequestInit): boolean {
+  try {
+    const body = JSON.parse(String(init?.body)) as { systemInstruction?: { parts?: Array<{ text?: string }> } };
+    return (body.systemInstruction?.parts?.[0]?.text ?? "").includes("mechanical robot-design engine");
+  } catch {
+    return false;
+  }
+}
+
+function parseGenerationBody(init?: RequestInit): Record<string, unknown> {
+  const body = JSON.parse(String(init?.body)) as { contents?: Array<{ parts?: Array<{ text?: string }> }> };
+  return JSON.parse(body.contents?.[0]?.parts?.[0]?.text ?? "{}") as Record<string, unknown>;
+}
+
+const ROBOT_PROMPT_SUPPLY = "Create a 3-DOF robot arm with three MG996R servos, three potentiometers, and a 5V power supply.";
+
+test("streamed Build generates a circuit and a bound 3-DOF robot, reports robot progress, and accounts for both provider stages", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  const circuitRequests: Record<string, unknown>[] = [];
+  const robotRequests: Array<{ body: Record<string, unknown>; data: Record<string, unknown> }> = [];
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (isRobotDesignRequest(init)) {
+      robotRequests.push({ body, data: parseGenerationBody(init) });
+      return modelResponse(JSON.stringify({
+        robot: mg996rArmRobot(),
+        explanation: "A three-joint mechanical arm.",
+        warnings: ["Robot note"],
+      }), "STOP", { promptTokenCount: 50, candidatesTokenCount: 100 });
+    }
+    circuitRequests.push(body);
+    return modelResponse(JSON.stringify({
+      project: mg996rArmCircuit(),
+      explanation: "Built the arm circuit.",
+      assumptions: [],
+      warnings: ["Circuit note"],
+    }), "STOP", { promptTokenCount: 200, candidatesTokenCount: 300 });
+  };
+
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/x-ndjson" },
+    body: JSON.stringify({ prompt: ROBOT_PROMPT_SUPPLY }),
+  }));
+  assert.equal(response.status, 200);
+  const events = (await response.text()).trim().split("\n").map(line => JSON.parse(line));
+  const complete = events.find(event => event.type === "complete");
+  assert.ok(complete, JSON.stringify(events));
+  const result = complete.result;
+  assert.equal(result.model, "gemini-3.5-flash-lite");
+  assert.equal(result.generationMode, "create");
+  assert.deepEqual(result.project.robotics, mg996rArmRobot());
+  assert.equal(result.explanation, "Built the arm circuit.");
+  assert.ok(result.warnings.includes("Circuit note"));
+  assert.ok(result.warnings.includes("Robot note"));
+  assert.equal(circuitRequests.length, 1);
+  assert.equal(robotRequests.length, 1);
+  const robotBody = robotRequests[0]!.body as {
+    systemInstruction: { parts: Array<{ text: string }> };
+    generationConfig: { maxOutputTokens: number; responseMimeType: string; responseJsonSchema: Record<string, unknown> };
+  };
+  assert.match(robotBody.systemInstruction.parts[0]!.text, /mechanical robot-design engine/);
+  assert.equal(robotBody.generationConfig.maxOutputTokens, 24_576);
+  assert.equal(robotBody.generationConfig.responseMimeType, "application/json");
+  for (const kind of ["servo", "motor", "pcb", "led", "wire"]) {
+    assert.equal(JSON.stringify(robotBody.generationConfig.responseJsonSchema).includes(`"enum":["plate","disc","link","bracket","gripper","fastener","${kind}"`), false);
+  }
+  assert.deepEqual(robotRequests[0]!.data.servoComponents, [
+    { componentId: "servo_waist", label: "Waist servo", type: "mg996r-servo", requiredServoModel: "mg996r" },
+    { componentId: "servo_shoulder", label: "Shoulder servo", type: "mg996r-servo", requiredServoModel: "mg996r" },
+    { componentId: "servo_elbow", label: "Elbow servo", type: "mg996r-servo", requiredServoModel: "mg996r" },
+  ]);
+  assert.equal(robotRequests[0]!.data.request, ROBOT_PROMPT_SUPPLY);
+  const robotProgress = events.filter(event => event.type === "progress" && event.stage === "robot");
+  assert.ok(robotProgress.length >= 1, "stream must include robot design progress");
+  assert.ok(robotProgress.some(event => /3D robot/i.test(String(event.detail))));
+  assert.equal(events.filter(event => event.type === "complete").length, 1);
+  const finalization = testAiFinalizations.at(-1)!;
+  assert.equal(finalization.succeeded, true);
+  assert.equal(finalization.inputTokens, 250, "circuit and robot prompt tokens are both accounted");
+  assert.equal(finalization.outputTokens, 400, "circuit and robot output tokens are both accounted");
+});
+
+test("a rejected robot design is repaired once and the repaired robot is validated with real MuJoCo", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  const robotBodies: Array<{ data: Record<string, unknown>; maxOutputTokens: number }> = [];
+  let circuitCalls = 0;
+  globalThis.fetch = async (_input, init) => {
+    if (isRobotDesignRequest(init)) {
+      const body = JSON.parse(String(init?.body)) as { generationConfig: { maxOutputTokens: number } };
+      robotBodies.push({ data: parseGenerationBody(init), maxOutputTokens: body.generationConfig.maxOutputTokens });
+      if (robotBodies.length === 1) {
+        const broken = mg996rArmRobot();
+        broken.joints[2]!.actuator!.offsetDeg += 20;
+        return modelResponse(JSON.stringify({ robot: broken, explanation: "Broken offset.", warnings: [] }));
+      }
+      return modelResponse(JSON.stringify({ robot: mg996rArmRobot(), explanation: "Fixed arm.", warnings: [] }));
+    }
+    circuitCalls += 1;
+    return modelResponse(JSON.stringify({
+      project: mg996rArmCircuit(),
+      explanation: "Built the arm circuit.",
+      assumptions: [],
+      warnings: [],
+    }));
+  };
+
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: ROBOT_PROMPT_SUPPLY }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(circuitCalls, 1, "repairs stay isolated to the robot stage");
+  assert.equal(robotBodies.length, 2);
+  assert.equal(robotBodies[0]!.data.repairAttempt, undefined);
+  assert.equal(robotBodies[1]!.data.repairAttempt, 1);
+  assert.equal(robotBodies[1]!.data.maxRepairAttempts, 3);
+  assert.ok((robotBodies[1]!.data.validationIssues as string[]).some((issue) => /offsetDeg is 20 but must be 0/.test(issue)));
+  assert.ok((robotBodies[1]!.data.repairInstructions as string[]).some((line) => /Binding repair:/.test(line)));
+  assert.ok(String(robotBodies[1]!.data.rejectedResponse).includes("Broken offset"));
+  assert.deepEqual(body.project.robotics, mg996rArmRobot());
+});
+
+test("robot provider failure after transient retries keeps the validated circuit and adds a warning", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const originalWarn = console.warn;
+  const warnings: string[] = [];
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    console.warn = originalWarn;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+  let circuitCalls = 0;
+  const robotCalls: string[] = [];
+  globalThis.fetch = async (_input, init) => {
+    if (isRobotDesignRequest(init)) {
+      robotCalls.push("robot");
+      return Response.json({ error: { status: "UNAVAILABLE", message: "temporarily unavailable" } }, { status: 503, headers: { "retry-after": "0" } });
+    }
+    circuitCalls += 1;
+    return modelResponse(JSON.stringify({
+      project: mg996rArmCircuit(),
+      explanation: "Built the arm circuit.",
+      assumptions: [],
+      warnings: [],
+    }), "STOP", { promptTokenCount: 111, candidatesTokenCount: 222 });
+  };
+
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: ROBOT_PROMPT_SUPPLY }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(circuitCalls, 1);
+  assert.equal(robotCalls.length, 3, "robot provider stage keeps the bounded transient retries");
+  assert.equal(body.project.robotics, undefined, "no broken robot is saved");
+  assert.ok(body.project.components.some((component: { id: string }) => component.id === "servo_waist"));
+  assert.ok(body.warnings.some((warning: string) => /3D robot not generated: The 3D robot design service was temporarily unavailable\./.test(warning)), JSON.stringify(body.warnings));
+  const finalization = testAiFinalizations.at(-1)!;
+  assert.equal(finalization.succeeded, true);
+  assert.equal(finalization.inputTokens, 111, "failed robot stage adds no usage tokens");
+  assert.equal(finalization.outputTokens, 222);
+  assert.ok(warnings.some((line) => line.includes("[ai-robot-generation-failed]")));
+  assert.doesNotMatch(warnings.join("\n"), /test-secret/);
+});
+
+test("robot prompt without servo components skips the robot stage with a clear warning", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  let calls = 0;
+  let robotCalls = 0;
+  globalThis.fetch = async (_input, init) => {
+    calls += 1;
+    if (isRobotDesignRequest(init)) robotCalls += 1;
+    return modelResponse(JSON.stringify({
+      project: createDefaultBlinkProject(),
+      explanation: "Built the blink circuit.",
+      assumptions: [],
+      warnings: [],
+    }));
+  };
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "Create a 3-DOF robot arm" }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(calls, 1, "no robot provider request is made without servos");
+  assert.equal(robotCalls, 0);
+  assert.equal(body.project.robotics, undefined);
+  assert.ok(body.warnings.some((warning: string) => /No servo components are in the generated circuit, so no 3D robot model was generated/.test(warning)), JSON.stringify(body.warnings));
+});
+
+test("an unrelated edit keeps the existing robot without calling the robot provider", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  const currentProject = createRoboticsArmDemoProject();
+  let calls = 0;
+  let robotCalls = 0;
+  globalThis.fetch = async (_input, init) => {
+    calls += 1;
+    if (isRobotDesignRequest(init)) robotCalls += 1;
+    return modelResponse(JSON.stringify({
+      operations: [{ type: "update_component", componentId: "pot_elbow", changes: { label: "Elbow control" } }],
+      explanation: "Renamed the elbow pot label.",
+      assumptions: [],
+      warnings: [],
+    }));
+  };
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      prompt: "Rename the elbow pot label to Elbow control",
+      currentProject,
+      generationModeOverride: "edit",
+    }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(calls, 1);
+  assert.equal(robotCalls, 0);
+  assert.equal(body.generationMode, "edit");
+  assert.equal(body.project.components.find((component: { id: string }) => component.id === "pot_elbow").label, "Elbow control");
+  assert.deepEqual(body.project.robotics, ARM_3DOF, "the existing robot is preserved exactly");
+  assert.equal(body.warnings.some((warning: string) => /3D robot/.test(warning)), false);
+});
+
+test("an edit that removes a bound servo regenerates the robot from the previous model with the remaining servos", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  const currentProject = mg996rArmCircuit();
+  currentProject.robotics = mg996rArmRobot();
+  const twoServoSketch = `#include <Servo.h>
+Servo waistServo;
+Servo shoulderServo;
+
+void setup() {
+  waistServo.attach(9);
+  shoulderServo.attach(10);
+  pinMode(A0, INPUT);
+  pinMode(A1, INPUT);
+}
+
+void loop() {
+  int waistValue = analogRead(A0);
+  int shoulderValue = analogRead(A1);
+  waistServo.write(map(waistValue, 0, 1023, 0, 180));
+  shoulderServo.write(map(shoulderValue, 0, 1023, 0, 180));
+  delay(20);
+}
+`;
+  assert.notEqual(twoServoSketch, ROBOTICS_ARM_DEMO_SKETCH);
+  const robotRequests: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input, init) => {
+    if (isRobotDesignRequest(init)) {
+      robotRequests.push(parseGenerationBody(init));
+      return modelResponse(JSON.stringify({
+        robot: mg996rPanTiltRobot(),
+        explanation: "Repaired the robot for two servos.",
+        warnings: [],
+      }));
+    }
+    return modelResponse(JSON.stringify({
+      operations: [
+        { type: "remove_component", componentId: "servo_elbow" },
+        { type: "remove_component", componentId: "pot_elbow" },
+        { type: "set_program", code: twoServoSketch },
+      ],
+      explanation: "Removed the elbow servo and its pot.",
+      assumptions: [],
+      warnings: [],
+    }));
+  };
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      prompt: "Remove the elbow MG996R servo and its potentiometer",
+      currentProject,
+      generationModeOverride: "edit",
+    }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(robotRequests.length, 1);
+  assert.equal(robotRequests[0]!.mode, "edit");
+  assert.equal(robotRequests[0]!.reason, "explicit-robot-edit");
+  assert.equal(robotRequests[0]!.gripperRule, "optional");
+  assert.deepEqual(robotRequests[0]!.previousRobot, mg996rArmRobot());
+  assert.equal("servo_elbow" in Object.fromEntries((body.project.components as Array<{ id: string }>).map((component) => [component.id, component])), false);
+  assert.equal("pot_elbow" in Object.fromEntries((body.project.components as Array<{ id: string }>).map((component) => [component.id, component])), false);
+  assert.ok(body.project.code.includes("shoulderServo"));
+  assert.equal(body.project.robotics.joints.length, 2);
+  assert.deepEqual(
+    body.project.robotics.joints.map((joint: { actuator: { componentId: string; servoModel: string } }) => [joint.actuator.componentId, joint.actuator.servoModel]),
+    [["servo_waist", "mg996r"], ["servo_shoulder", "mg996r"]],
+  );
+  assert.ok(!body.warnings.some((warning: string) => /3D robot/.test(warning)), JSON.stringify(body.warnings));
 });

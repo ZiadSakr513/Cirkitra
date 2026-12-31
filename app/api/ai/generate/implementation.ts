@@ -27,6 +27,17 @@ import { AI_CHAT_REQUESTS_PER_MINUTE, reserveAiChatRequest } from "../../../../l
 import { AI_GENERATION_REQUESTS_PER_MINUTE, reserveAiGenerationAttempt } from "../../../../lib/billing/ai-generation-rate-limit.ts";
 import { readBoundedJson } from "../../../../lib/http/bounded-json.ts";
 import { CIRKITRA_PLANS, formatMonthlyPrice } from "../../../../lib/billing/plans.ts";
+import {
+  decideRoboticsStage,
+  robotBindingsCompatible,
+  type RoboticsStageDecision,
+} from "../../../../lib/robotics/ai/decision.ts";
+import {
+  generateRobotForCircuit,
+  type RobotGenerationResult,
+  type RobotJsonProviderResult,
+} from "../../../../lib/robotics/ai/generate.ts";
+import type { RoboticsProject } from "../../../../lib/robotics/schema.ts";
 
 type GenerationContext = { target: GenerationTarget; prompt: string; components: ReturnType<typeof selectGenerationComponents>; multipleBoards: boolean; projectId: string };
 const WIRING_GUIDANCE: Record<string, string> = {
@@ -1304,6 +1315,7 @@ type GeneratedEnvelope = {
     code: string;
     programs?: Record<string, string>;
     activeBoardId?: string;
+    robotics?: RoboticsProject;
   };
   explanation: string;
   assumptions: string[];
@@ -1940,7 +1952,7 @@ type RawGenerationAttemptResult =
   | { kind: "truncated" }
   | { kind: "terminal"; response: Response };
 
-type GenerationProgressStage = "planning" | "classifying" | "generating" | "assembling" | "validating" | "repairing" | "retry-wait";
+type GenerationProgressStage = "planning" | "classifying" | "generating" | "assembling" | "validating" | "repairing" | "robot" | "retry-wait";
 type GenerationProgress = (stage: GenerationProgressStage, detail?: string, progress?: { completed: number; total: number }) => void;
 
 function jsonResponse(body: unknown, status = 200, responseHeaders?: HeadersInit) {
@@ -5245,6 +5257,165 @@ function summarizeCircuitForChat(project: unknown): string | undefined {
   return lines.join("\n").slice(0, MAX_CHAT_CIRCUIT_CONTEXT_LENGTH) || undefined;
 }
 
+export interface RoboticsGenerationStageResult {
+  action: RoboticsStageDecision["action"];
+  reason: RoboticsStageDecision["reason"];
+  robotics?: RoboticsProject;
+  warnings: string[];
+}
+
+/**
+ * Run the Phase 6 robot stage after a validated circuit exists. Every failure
+ * becomes a warning so the circuit response is always published.
+ */
+export async function runRoboticsGenerationStage(options: {
+  apiKey: string;
+  model: GeminiModel;
+  prompt: string;
+  mode: GenerationMode;
+  circuitProject: SharedCircuitProject;
+  currentProject?: unknown;
+  deadline: number;
+  signal?: AbortSignal;
+  onProgress?: GenerationProgress;
+  onProviderUsage?: (inputTokens: number, outputTokens: number) => void;
+  maxRepairAttempts?: number;
+}): Promise<RoboticsGenerationStageResult> {
+  let decision: RoboticsStageDecision;
+  try {
+    decision = decideRoboticsStage({
+      prompt: options.prompt,
+      mode: options.mode,
+      circuitProject: options.circuitProject,
+      currentProject: options.currentProject,
+    });
+  } catch (error) {
+    console.error("[ai-robot-stage-decision-failed]", error instanceof Error ? error.message : "unknown error");
+    return {
+      action: "skip",
+      reason: "not-robot-request",
+      warnings: ["The 3D robot stage could not inspect this request, so the circuit was returned without a 3D robot model."],
+    };
+  }
+
+  if (decision.action === "skip" || decision.action === "remove") {
+    return {
+      action: decision.action,
+      reason: decision.reason,
+      warnings: decision.warning ? [decision.warning] : [],
+    };
+  }
+  if (decision.action === "keep") {
+    return {
+      action: decision.action,
+      reason: decision.reason,
+      ...(decision.previousRobot ? { robotics: decision.previousRobot } : {}),
+      warnings: [],
+    };
+  }
+
+  const previousRobot = decision.previousRobot;
+  let result: RobotGenerationResult;
+  try {
+    result = await generateRobotForCircuit({
+      prompt: options.prompt,
+      circuitProject: options.circuitProject,
+      action: decision.action,
+      reason: decision.reason,
+      gripperRequirement: decision.gripperRequirement,
+      servoComponents: decision.servoComponents,
+      ...(previousRobot ? { previousRobot } : {}),
+      ...(options.maxRepairAttempts !== undefined ? { maxRepairAttempts: options.maxRepairAttempts } : {}),
+      provider: async (request): Promise<RobotJsonProviderResult> => {
+        const raw = await generateJsonContent({
+          apiKey: options.apiKey,
+          model: options.model,
+          systemInstruction: request.systemInstruction,
+          userContent: request.userContent,
+          responseSchema: request.responseSchema,
+          maxOutputTokens: request.maxOutputTokens,
+          deadline: options.deadline,
+          stageLabel: request.stageLabel,
+          repairAttempt: request.repairAttempt,
+          onProgress: (stage, detail) => {
+            const fallback = stage === "retry-wait"
+              ? "Waiting before retrying the 3D robot design."
+              : "Working on the 3D robot design.";
+            options.onProgress?.("robot", detail ?? fallback);
+          },
+          onProviderUsage: options.onProviderUsage,
+          signal: options.signal,
+        });
+        if (raw.kind === "content") return { kind: "content", content: raw.content };
+        if (raw.kind === "truncated") return { kind: "truncated" };
+        let message = "The 3D robot design service was unavailable.";
+        let details: string[] | undefined;
+        try {
+          const body = await raw.response.clone().json() as {
+            error?: { code?: string; message?: string; details?: string[] };
+          };
+          const error = body?.error;
+          if (error?.code === "AI_TIMEOUT") {
+            message = "The 3D robot design timed out before it could be completed.";
+          } else if (error?.code === "AI_REFUSED") {
+            message = "The AI service could not generate the 3D robot design for this request.";
+          } else if (error?.code === "AI_UNAVAILABLE" || raw.response.status === 503) {
+            message = "The 3D robot design service was temporarily unavailable.";
+          } else if (typeof error?.message === "string" && error.message.trim()) {
+            message = error.message.trim().slice(0, 400);
+          }
+          if (Array.isArray(error?.details)) {
+            details = error.details.filter((item): item is string => typeof item === "string").slice(0, 8);
+          }
+        } catch {
+          // Keep the generic robot provider failure message.
+        }
+        return { kind: "failed", message, details };
+      },
+      onProgress: (_stage, detail) => {
+        options.onProgress?.("robot", detail);
+      },
+    });
+  } catch (error) {
+    console.error("[ai-robot-generation-failed]", error instanceof Error ? error.message : "unknown error");
+    return {
+      action: decision.action,
+      reason: decision.reason,
+      ...(previousRobot && robotBindingsCompatible(previousRobot, options.circuitProject) ? { robotics: previousRobot } : {}),
+      warnings: ["The 3D robot design could not be generated because of an unexpected error, so the circuit was kept."],
+    };
+  }
+
+  if (result.ok) {
+    return {
+      action: decision.action,
+      reason: decision.reason,
+      robotics: result.robot,
+      warnings: result.warnings,
+    };
+  }
+
+  console.warn("[ai-robot-generation-failed]", JSON.stringify({
+    model: options.model,
+    action: decision.action,
+    reason: decision.reason,
+    failure: result.reason,
+    attempts: result.attempts,
+    issues: result.issues.slice(0, 8),
+  }));
+  const keepPrevious = Boolean(previousRobot && robotBindingsCompatible(previousRobot, options.circuitProject));
+  return {
+    action: decision.action,
+    reason: decision.reason,
+    ...(keepPrevious && previousRobot ? { robotics: previousRobot } : {}),
+    warnings: [
+      keepPrevious
+        ? `3D robot update failed: ${result.message} The previous 3D robot model was kept.`
+        : `3D robot not generated: ${result.message}`,
+    ],
+  };
+}
+
 async function processGenerationRequest(request: Request, onProgress?: GenerationProgress, signal?: AbortSignal): Promise<Response> {
   const parsed = await readBoundedJson(request, MAX_REQUEST_BYTES, { requireContentType: false });
   if (!parsed.ok) {
@@ -5515,8 +5686,37 @@ async function processGenerationRequest(request: Request, onProgress?: Generatio
         }
         finalEnvelope = finalValidation.value;
       }
+      let robotStage: RoboticsGenerationStageResult;
+      try {
+        robotStage = await runRoboticsGenerationStage({
+          apiKey,
+          model,
+          prompt,
+          mode,
+          circuitProject: finalEnvelope.project as unknown as SharedCircuitProject,
+          ...(currentProject ? { currentProject } : {}),
+          deadline,
+          signal,
+          onProgress,
+          onProviderUsage: collectUsage,
+        });
+      } catch (error) {
+        console.error("[ai-robot-stage-failed]", error instanceof Error ? error.message : "unknown error");
+        robotStage = {
+          action: "skip",
+          reason: "not-robot-request",
+          warnings: ["The 3D robot stage failed unexpectedly, so the circuit was returned without a 3D robot model."],
+        };
+      }
+      const projectWithRobotics: GeneratedEnvelope["project"] = { ...finalEnvelope.project };
+      if (robotStage.robotics) projectWithRobotics.robotics = robotStage.robotics;
+      const responseEnvelope: GeneratedEnvelope = {
+        ...finalEnvelope,
+        project: projectWithRobotics,
+        warnings: [...new Set([...finalEnvelope.warnings, ...robotStage.warnings])].slice(0, 16),
+      };
       succeeded = true;
-      return jsonResponse({ ...finalEnvelope, model, target, generationMode: mode });
+      return jsonResponse({ ...responseEnvelope, model, target, generationMode: mode });
     }
     if (result.kind === "truncated") return errorResponse(
       502,
