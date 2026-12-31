@@ -2,7 +2,7 @@
 
 ## Current status
 
-Phases 0–7 are implemented and verified: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, circuit/firmware-coupled robot control with live potentiometers, AI robot generation with deterministic validation + headless MuJoCo probing, live prompt QA/hardening, engineering inspector + exports/URDF import + deterministic headless runner. Gate 7 review is next.
+Phases 0-8 are implemented and verified: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, circuit/firmware-coupled robot control with live potentiometers, AI robot generation with deterministic validation + headless MuJoCo probing, live prompt QA/hardening, engineering inspector + exports/URDF import + deterministic headless runner, and electrical-mechanical realism (voltage-dependent servos, supply droop, brownout, stall/over-current warnings, live charts, and AS5600 closed-loop joint feedback). Gate 8 review is next.
 
 - Working branch: `feat/mujoco-robotics` (created from GitHub `main` at `d17105b`)
 - Baseline date: 2026-12-31
@@ -648,6 +648,83 @@ Sequence JSON accepts `{ steps, targets?, enabled?, servoPower?, sampleSteps?, i
 - The dev-lab browser session shows expected `/api/ai/usage` and cloud-save 401 noise only (no right-side Supabase auth in the local harness); no robotics or inspector errors occurred.
 - Next.js `16.4.0` security upgrade recommendation remains pending user decision.
 
+## Phase 8 - Electrical-mechanical realism
+
+### Files
+
+- `lib/robotics/electrical.ts` + `electrical.test.ts` - pure servo electrical model plus multi-joint monitor: voltage scaling, brownout taper/holdoff, load-dependent current, stall candidate/duration, over-current threshold, warnings, and `ServoSupplyLoad` output.
+- `lib/simulator/servo-loads.ts` - shared simulator load type (`currentA`, status flags, `availableTorqueNm`).
+- `lib/simulator/power.ts` - Thevenin source model for supply resistance (`outputResistance` on `dc-supply`/`battery-9v`, `internalResistance`/`outputResistance` on `battery-cell`; non-zero resistance inserts an internal source node + series resistor, zero stays ideal) and servo current branches between `VCC` and `GND`.
+- `lib/simulator/devices.ts` - smooths servo current demand (80 ms time constant) before each DC solve, publishes servo component-state readings (`voltage`, `current`, `availableTorque`, `angle`, `signal`) and statuses (`Weak supply`, `Brownout`, `Over-current`, `Stalled`), and supports legacy generic `servo` parts as well as SG90/MG996R screenshot components. Servo supply presence is wiring-based; voltage magnitude drives torque/speed scaling.
+- `lib/simulator/engine.ts`, `lib/simulator/multi-board.ts` - live `setRobotServoLoads(loads)` path to every board runtime without resetting the simulation.
+- `lib/circuit/simulation-properties.ts`, `lib/circuit/screenshot-components.ts` - editable `outputResistance`/`internalResistance` properties (defaults `0`, preserving ideal-source behavior unless configured).
+- `lib/robotics/simulation.ts`, `app/robot-physics-protocol.ts` - per-drive `torqueScale`/`speedScale` inputs applied to servo torque and no-load speed limits; joint telemetry buffer extended to 5 floats with `angularVelocityRadPerSec`; snapshot exposes angular velocity.
+- `lib/robotics/schema.ts` - optional `sensors?: RobotSensorBinding[]` (`{ componentId, jointId }`) with strict validation (unique component/joint, known joint, id limits).
+- `lib/robotics/sensors.ts` + `sensors.test.ts` - AS5600 joint-angle mapping (`normalizeSensorAngleDeg` wraps physical angles into `[0, 360)`), `resolveRobotSensorReadings`, and immutable `applyRobotSensorFeedback` live project overrides.
+- `lib/robotics/inspector.ts` - `commitAddSensor` / `commitRemoveSensor` validated one-Undo edits.
+- `lib/robotics/demo-project.ts` - `createRoboticsClosedLoopDemoProject()` (AS5600 on the elbow, `OUT -> A0`, proportional feedback sketch with 75° setpoint) and `createRoboticsElectricalDemoProject("weak" | "strong" | "stall" | "closed-loop")`.
+- `app/studio.tsx` - electrical feedback loop: viewport telemetry (~20 Hz feedback throttle) -> `resolveRobotElectricalSupplies` + `evaluateRobotElectrical` -> `robotDrives` with voltage scales + `simulator.setRobotServoLoads` -> circuit DC solve; sensor readings feed `simulator.updateProjectLive` (never committed to history); electrical warnings join `circuitMessages`/Problems; cleanup clears loads and restores the base project when leaving the 3D tab or recompiling; dev debug API adds `getElectricalState()` and `getSensorReadings()`.
+- `app/robot-viewport.tsx` - telemetry now includes angular velocity and calls `onTelemetry`; warnings list (`Electrical warnings`), per-joint electrical metrics/status, sensor feedback labels, rolling SVG chart (72 points; angle, target, torque, current, voltage) with joint tabs, `data-*` attributes for electrical state; keeps 100 ms display throttle and 50 ms feedback throttle separately.
+- `app/robot-inspector.tsx` - Feedback section: bind a joint to an AS5600 component in the circuit, remove bindings, and see current mappings; props accept `sensorComponents`.
+- `app/globals.css` - warning list, sensor feedback labels, inspector sensor rows, electrical joint lines, chart tabs/SVG/legend, internal joint-list scrolling so the chart stays visible; compact two-column inspector fields.
+- `app/lab/phase8/page.tsx` - dev-only Phase 8 lab (`?scenario=weak|strong|stall|closed-loop`).
+- `tests/studio-components.test.mjs` - Phase 8 source regression test; new test files registered in `npm test`.
+
+### Servo electrical model
+
+- **Voltage scaling:** `nominalRatio = clamp(V / nominalVoltageV, 0, 1.25)`; below `minVoltageV`, a linear brownout ramp (`floor = max(0, minVoltageV - 0.8 V)`) multiplies torque and speed; at/below the floor torque/speed are zero and brownout is reported. `availableTorque = ratedTorque * torqueScale`, `availableSpeed = ratedNoLoadSpeed * speedScale`.
+- **Current draw:** `max(holdingCurrentA, min(stallCurrentA, noLoadCurrentA * speedFraction + stallCurrentA * torqueLoadFraction))` where torque fraction uses rated stall torque and speed fraction uses available no-load speed. At rest with no load the servo draws holding current; free-running draws no-load current; a saturated blocked servo draws stall current.
+- **Stall detection:** candidate when torque reaches ≥98% of available torque, speed is ≤8°/s, and position error remains ≥5°; the monitor accumulates time and reports stalled after ≥0.25 s. Over-current is flagged at ≥80% of rated stall current.
+- **Brownout holdoff:** once brownout occurs, torque stays off for a 0.25 s simulated-time holdoff to avoid chatter; if supply voltage recovers above the floor the servo retries after the holdoff. Brownout removes torque and current draw; weak supply reports the reduced percentage.
+- **Warnings:** `ROBOT_WEAK_SUPPLY`, `ROBOT_SERVO_BROWNOUT`, `ROBOT_SERVO_OVERCURRENT`, `ROBOT_SERVO_STALL` are shown both in the viewport warning list and Problem diagnostics.
+
+### Circuit integration
+
+- `dc-supply` and `battery-9v` accept `outputResistance` (Ω); `battery-cell` accepts `internalResistance` (Ω). Any non-zero value solves as an ideal source behind a series resistor, so terminal voltage drops with total load current (including existing motor loads and servo demand) and multiple sources share current naturally. Resistance `0` keeps the existing ideal behavior and source-conflict diagnostics unchanged.
+- Servo current demand enters the DC solve as a current branch; `DeviceRuntime` low-pass filters current changes (80 ms) so droop/brownout recovery is stable. Existing motor/driver and battery behavior is unchanged.
+- `DeviceRuntime` reports actual terminal voltage/current and status on SG90/MG996R and legacy `servo` components; the selected-component Simulation State panel shows the live readings.
+
+### Sensor feedback
+
+- An AS5600 magnetic encoder component can be bound to any robot joint (`sensors` in the robot model). The live physical joint angle (normalized to `[0, 360)`) is written to the component's `angleDeg` property through a silent live project override; the existing AS5600 model exposes it as analog `OUT` (`angle/360`) and I2C angle registers. No history entries or saves are created for live changes.
+- Wire the AS5600 `VCC` to a 3.3 V rail, `GND` to ground, and `OUT` to an analog input (or wire I2C with pull-ups) and read the real joint angle in the sketch. Closed-loop demo: elbow encoder on `A0`, 75° setpoint; the sketch commands `75 + (75 - measured)/2`, relying on the physical angle feedback to settle (a stuck 90° sensor would settle near 60° instead).
+- The Robot Inspector Feedback section adds/removes bindings as one validated Undo step; sensor labels and current bindings appear in the 3D physics panel.
+
+### Demo lab and reproducible scenarios
+
+Dev route `http://localhost:3100/lab/phase8?scenario=<name>` (dev only; production returns 404):
+
+| Scenario | Setup | Expected |
+|---|---|---|
+| `weak` | 3-DOF lift sketch, 4.5 V supply with 1.2 Ω output resistance | Voltage sags, warnings show weak supply then brownout (torque removed), arm sags; repeated warning state changes |
+| `strong` | Same lift sketch, 6 V supply with 0.05 Ω | Reaches 20° elbow / 0° shoulder with no warnings, supply ~5.98 V |
+| `stall` | 4 kg forearm load, 6 V supply | Shoulder and elbow saturate at ~1.06 N·m, draw 2.5 A, sag supply to ~5.75 V, show over-current + stall warnings after 0.25 s |
+| `closed-loop` | AS5600 on elbow, feedback sketch | Elbow converges to 75.3°; sensor angle mirrors live joint; analog output ≈0.209; firmware feedback loop closes |
+
+### Phase 8 verification (2026-12-31)
+
+| Check | Result |
+|---|---|
+| `npx tsc --noEmit` | Pass |
+| `npm run lint` | Pass |
+| `npm run build` | Pass (after Next.js upgrade-reminder retry) |
+| `npm test` | Pass - **857 tests, 0 failures** |
+| Pure electrical tests | Pass - voltage scaling, weak taper, brownout floor, no-load/holding/stall current, stall duration + release, brownout latch/recovery, over-current, supply resolution, immutable tracker |
+| Headless MuJoCo + circuit integration tests (`electrical-sim.test.ts`) | Pass - all four gate scenarios with real MuJoCo + `MultiBoardSimulator` stepping, plus torque/speed drive scaling and servo power-off current zeroing |
+| Browser QA (Chromium 826x670, four `/lab/phase8` scenarios) | Pass - weak: brownout warnings + chart; strong: reaches 20.1°, 0 warnings, 5.98 V; stall: shoulder/elbow stalled at 2.50 A, 4 warnings, 5.75 V; closed-loop: elbow 75.3°, AS5600 75.3°, analog 0.2092, feedback label shown |
+| Sensor binding UI | Pass - removed and re-bound Elbow to Elbow angle sensor through inspector; one-Undo enabled; rerun converged again to 75.3°; notice text shown |
+| Layout / cleanup | Pass - no horizontal overflow (`body 826=826`, physics panel 127=127, inspector 109=109, joint panel 139=139, chart 123=123); no localStorage writes during live sensor run; leaving the 3D tab clears electrical state/debug API, restores sensor property to 90°, and leaves no robot DOM |
+| Network / console | Expected dev-lab only: `/api/ai/usage` 401, Supabase project save 401, `/api/compile`, Next.js chunks; no unexpected endpoints or robot errors |
+| Evidence | `work/robotics-verification/phase8-electrical/` - 6 screenshots and `browser-qa.json` (gitignored) |
+
+### Phase 8 notes and limits
+
+- The electrical model is a deterministic lumped model, not a motor datasheet simulation: voltage scales torque/speed linearly with a brownout taper; current uses rated no-load/holding/stall values; no temperature, inductance, back-EMF transients, or battery chemistry beyond the existing cell model.
+- Supply resistance defaults to `0` on existing components for backward compatibility; set `outputResistance`/`internalResistance` (or use the Phase 8 lab) to model weak battery/regulator supplies.
+- Only AS5600 magnetic encoders are supported as robot feedback sensors today; I2C angle reads require the existing I2C pull-up wiring, while analog `OUT` needs only power, ground, and one analog pin.
+- Changing robot model bindings commits to history and can pause/reset the circuit/robot simulation (existing commit behavior); press Run simulation again after re-binding.
+- Next.js `16.4.0` security upgrade recommendation remains pending user decision.
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
@@ -658,4 +735,5 @@ Sequence JSON accepts `{ steps, targets?, enabled?, servoPower?, sampleSteps?, i
 - **Phase 5 — 2026-12-31:** binding resolver, demo 3-servo/3-pot project, shared circuit+physics lifecycle and playback speed, per-joint torque gating, silent live pot updates, schematic pot dial + 3D Inputs overlay fast paths, single-Undo/cancel behavior, layout and regression verification complete; 775 tests pass. Ready for Gate 5 review.
 - **Phase 6 — 2026-12-31:** AI robot decision rules, mechanical-only prompt + per-kind schema, deterministic validator + headless MuJoCo probe, 3-attempt repair loop, route integration with usage/retry/isolation, live 3-prompt candidate verification, Studio browser smoke, responsive/bindings fixes, and regression tests complete; 817 tests pass. Gate 6 approved.
 - **Phase 6B — 2026-12-31:** live prompt QA across 3 core prompts and 6 edge cases; fixed negative part constraints, redundant edit wire-removal handling, and generic-servo schematic horn sync; full browser/headless/screenshot evidence recorded; 820 tests pass. Gate 6B approved.
-- **Phase 7 — 2026-12-31:** robot inspector (material/mass/friction, limits/home/damping, servo model/torque/speed with one-Undo commits), MJCF/URDF+mesh/ROS 2 package exports with valid structure, size-limited URDF zip import with clear unsupported-construct errors, deterministic headless MuJoCo CLI, and documentation/browser/independent verification complete; 840 tests pass. Ready for Gate 7 review.
+- **Phase 7 — 2026-12-31:** robot inspector (material/mass/friction, limits/home/damping, servo model/torque/speed with one-Undo commits), MJCF/URDF+mesh/ROS 2 package exports with valid structure, size-limited URDF zip import with clear unsupported-construct errors, deterministic headless MuJoCo CLI, and documentation/browser/independent verification complete; 840 tests pass. Gate 7 approved.
+- **Phase 8 — 2026-12-31:** voltage-dependent servo torque/speed, load-dependent current, Thevenin supply droop, brownout holdoff, stall/over-current detection and warnings, live angle/target/torque/current/voltage chart, AS5600 joint feedback bindings + closed-loop sketch, four reproducible scenarios, and headless/browser verification complete; 857 tests pass. Ready for Gate 8 review.
