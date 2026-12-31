@@ -1,6 +1,18 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  turbopack: {
+    resolveAlias: {
+      // @mujoco/mujoco's Emscripten loader mentions Node builtins inside dead
+      // Node-only branches. Map them to an empty browser module so the WASM
+      // loader can be bundled for the Web Worker.
+      module: { browser: "./lib/empty-browser-module.ts" },
+      fs: { browser: "./lib/empty-browser-module.ts" },
+      path: { browser: "./lib/empty-browser-module.ts" },
+      url: { browser: "./lib/empty-browser-module.ts" },
+      crypto: { browser: "./lib/empty-browser-module.ts" },
+    },
+  },
   async headers() {
     const headers = [
       { key: "X-Content-Type-Options", value: "nosniff" },

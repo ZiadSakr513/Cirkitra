@@ -1,0 +1,291 @@
+.page {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: #070c12;
+  color: #dbe5ee;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 22px;
+  border-bottom: 1px solid #1a2735;
+  background: #0a1118;
+}
+
+.header h1 {
+  margin: 2px 0 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: #f1f6fb;
+}
+
+.eyebrow {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #5eead4;
+}
+
+.statusPill {
+  flex: none;
+  padding: 7px 11px;
+  border: 1px solid #26384a;
+  border-radius: 999px;
+  background: #0d1722;
+  font-size: 11px;
+  font-weight: 600;
+  color: #9fb0c2;
+}
+
+.status_loading {
+  color: #f6c177;
+  border-color: #4a3a20;
+}
+
+.status_ready {
+  color: #7fe3cf;
+  border-color: #1e4d47;
+}
+
+.status_error {
+  color: #ff9b9b;
+  border-color: #5a2a2a;
+}
+
+.workspace {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  min-height: 0;
+}
+
+.stageWrap {
+  position: relative;
+  min-height: 560px;
+  background:
+    radial-gradient(ellipse at 50% 42%, #132131 0%, #0a1118 55%, #070c12 100%);
+  overflow: hidden;
+}
+
+.stage {
+  position: absolute;
+  inset: 0;
+}
+
+.canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  outline: none;
+}
+
+.overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  background: rgba(7, 12, 18, 0.72);
+  backdrop-filter: blur(4px);
+  pointer-events: none;
+}
+
+.overlay strong {
+  font-size: 15px;
+  color: #f1f6fb;
+}
+
+.overlay span {
+  max-width: 420px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #92a4b6;
+}
+
+.overlayError strong {
+  color: #ff9b9b;
+}
+
+.stageHint {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(7, 12, 18, 0.72);
+  font-size: 10px;
+  color: #7f91a3;
+  pointer-events: none;
+}
+
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px;
+  overflow: auto;
+  border-left: 1px solid #1a2735;
+  background: #0a1118;
+}
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid #1c2b3a;
+  border-radius: 10px;
+  background: #0d1620;
+}
+
+.section h2 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #93a4b6;
+}
+
+.sliderRow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: #c8d4e0;
+}
+
+.sliderRow > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.sliderRow output {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #5eead4;
+}
+
+.sliderRow input[type="range"] {
+  width: 100%;
+  accent-color: #2dd4bf;
+  cursor: pointer;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+.checkboxRow {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: #c8d4e0;
+  cursor: pointer;
+}
+
+.checkboxRow input {
+  accent-color: #2dd4bf;
+}
+
+.resetButton {
+  padding: 7px 11px;
+  border: 1px solid #2a3f54;
+  border-radius: 7px;
+  background: #122131;
+  color: #dbe7f2;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.resetButton:hover {
+  border-color: #3f6284;
+  background: #172b3e;
+}
+
+.resetButton:focus-visible {
+  outline: 2px solid #2dd4bf;
+  outline-offset: 2px;
+}
+
+.note {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: #788b9e;
+}
+
+.note strong {
+  color: #b6c5d3;
+  font-weight: 600;
+}
+
+.telemetryGrid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 0;
+}
+
+.telemetryGrid > div {
+  padding: 8px 9px;
+  border: 1px solid #1a2938;
+  border-radius: 7px;
+  background: #0a121b;
+}
+
+.telemetryGrid dt {
+  margin-bottom: 3px;
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #718497;
+}
+
+.telemetryGrid dd {
+  margin: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: #e3edf6;
+}
+
+.footnote {
+  margin: 0;
+  font-size: 10px;
+  line-height: 1.55;
+  color: #617384;
+}
+
+@media (max-width: 900px) {
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .stageWrap {
+    min-height: 54vh;
+  }
+
+  .panel {
+    border-left: 0;
+    border-top: 1px solid #1a2735;
+  }
+}
