@@ -442,7 +442,7 @@ test("Phase 5 couples the circuit simulator, shared lifecycle, and robot drives 
 
   // Studio wires the circuit-driven lifecycle, bindings, and pot overlays into the viewport.
   assert.match(studio, /resolveRobotJointDrives\(robotModel, circuitProject, snapshot\)/);
-  assert.match(studio, /<RobotViewport[\s\S]*?lifecycle=\{robotLifecycle\}[\s\S]*?drives=\{robotBindings\?\.drives\}[\s\S]*?bindings=\{robotBindings\?\.joints\}[\s\S]*?potentiometers=\{robotPotentiometers\}[\s\S]*?potHandlers=\{robotPotHandlers\}/);
+  assert.match(studio, /<RobotViewport[\s\S]*?lifecycle=\{robotLifecycle\}[\s\S]*?drives=\{robotDrives\}[\s\S]*?bindings=\{robotBindings\?\.joints\}[\s\S]*?electrical=\{robotElectrical\}[\s\S]*?onTelemetry=\{handleRobotTelemetry\}[\s\S]*?sensorComponents=\{robotSensorComponents\}[\s\S]*?potentiometers=\{robotPotentiometers\}[\s\S]*?potHandlers=\{robotPotHandlers\}/);
   assert.match(studio, /running: snapshot\.status === "running" && buildState !== "error"/);
   assert.match(studio, /const resetSimulation = \(\) => \{[\s\S]*?simulator\.reset\(\);[\s\S]*?setRobotResetToken\(\(value\) => value \+ 1\)/);
   assert.match(studio, /onClick=\{resetSimulation\} title="Reset circuit and robot"/);
@@ -505,7 +505,7 @@ test("Phase 5 couples the circuit simulator, shared lifecycle, and robot drives 
   // Viewport circuit mode: shared lifecycle sync, drive sync, playback speed, input overlay, mutual collapse.
   assert.match(viewport, /export interface RobotViewportLifecycle/);
   assert.match(viewport, /lifecycle\?: RobotViewportLifecycle/);
-  assert.match(viewport, /drives\?: Record<string, \{ targetDeg: number; enabled: boolean \}>/);
+  assert.match(viewport, /drives\?: Record<string, RobotViewportDrive>/);
   assert.match(viewport, /bindings\?: Record<string, RobotJointBinding>/);
   assert.match(viewport, /data-robot-control-mode=\{controlled \? "circuit" : "manual"\}/);
   assert.match(viewport, /type: "setJointDrives", drives/);
@@ -733,4 +733,186 @@ test("Phase 7 adds the robot inspector, engineering exports, URDF import, and de
     assert.ok(parsedPackage.scripts.test.includes(`lib/robotics/${name}.test.ts`), `${name} tests registered`);
   }
   assert.match(parsedPackage.scripts["robot:simulate"], /scripts\/robot-simulate\.ts/);
+});
+
+test("Phase 8 couples servo electrical loads, supply droop, warnings, charts, and closed-loop joint sensors", async () => {
+  const [
+    studio,
+    viewport,
+    inspectorComponent,
+    inspectorLib,
+    electricalLib,
+    electricalSimTest,
+    sensorsLib,
+    sensorsTest,
+    schema,
+    demoProject,
+    simulation,
+    protocol,
+    worker,
+    power,
+    devices,
+    engine,
+    multiBoard,
+    styles,
+    phase8LabPage,
+    packageJson,
+  ] = await Promise.all([
+    readFile(new URL("../app/studio.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-inspector.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/inspector.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/electrical.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/electrical-sim.test.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/sensors.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/sensors.test.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/schema.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/demo-project.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/simulation.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-physics-protocol.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-physics.worker.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/simulator/power.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/simulator/devices.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/simulator/engine.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/simulator/multi-board.ts", import.meta.url), "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(new URL("../app/lab/phase8/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  // Single-servo model: voltage-scaled torque/speed, load-dependent current, stall and brownout.
+  assert.match(electricalLib, /SERVO_ELECTRICAL_DEFAULTS/);
+  assert.match(electricalLib, /export function brownoutFloorFor/);
+  assert.match(electricalLib, /export function evaluateServoElectrical/);
+  assert.match(electricalLib, /export function evaluateRobotElectrical/);
+  assert.match(electricalLib, /export function resolveRobotElectricalSupplies/);
+  assert.match(electricalLib, /ROBOT_WEAK_SUPPLY/);
+  assert.match(electricalLib, /ROBOT_SERVO_BROWNOUT/);
+  assert.match(electricalLib, /ROBOT_SERVO_OVERCURRENT/);
+  assert.match(electricalLib, /ROBOT_SERVO_STALL/);
+  assert.match(electricalLib, /brownoutHoldoffSec/);
+  assert.match(electricalLib, /stallDurationSec/);
+  assert.match(electricalLib, /availableTorqueNm = spec\.maxTorqueNm \* torqueScale/);
+  assert.match(electricalLib, /spec\.noLoadCurrentA \* speedFraction \+ spec\.stallCurrentA \* torqueLoadFraction/);
+
+  // Circuit DC solver: source series resistance (Thevenin) and servo current branches.
+  assert.match(power, /function sourceResistance/);
+  assert.match(power, /__source_internal:/);
+  assert.match(power, /const SERVO_TYPES = new Set/);
+  assert.match(power, /servoLoads: readonly ServoSupplyLoad\[\] = \[\]/);
+  assert.match(power, /servo:\$\{servo\.id\}/);
+  assert.match(devices, /private smoothServoLoads/);
+  assert.match(devices, /private applyServoState/);
+  assert.match(devices, /private tickLegacyServos/);
+  assert.match(devices, /"Brownout"/);
+  assert.match(devices, /"Stalled"/);
+  assert.match(devices, /"Over-current"/);
+  assert.match(devices, /"Weak supply"/);
+  assert.match(devices, /activeServoLoads/);
+  assert.match(engine, /setRobotServoLoads\(loads: readonly ServoSupplyLoad\[\] = \[\]\)/);
+  assert.match(engine, /this\.robotServoLoads/);
+  assert.match(multiBoard, /setRobotServoLoads\(loads: readonly ServoSupplyLoad\[\] = \[\]\): void/);
+
+  // Physics worker: per-drive voltage scaling and angular velocity telemetry.
+  assert.match(simulation, /torqueScale\?: number/);
+  assert.match(simulation, /speedScale\?: number/);
+  assert.match(simulation, /ROBOT_STATE_FLOATS_PER_JOINT = 5/);
+  assert.match(simulation, /angularVelocityRadPerSec: jointBuffer\[out \+ 4\]/);
+  assert.match(simulation, /actuator\.servo\.maxTorqueNm \* torqueScale/);
+  assert.match(simulation, /actuator\.servo\.noLoadSpeedDegPerSec \* speedScale/);
+  assert.match(protocol, /angularVelocityRadPerSec/);
+  assert.match(worker, /post\(message, \[bodyPoseBuffer\.buffer, jointStateBuffer\.buffer\]\)/);
+
+  // Sensor schema, inspector binds, and live project override helpers.
+  assert.match(schema, /export interface RobotSensorBinding/);
+  assert.match(schema, /sensors\?: RobotSensorBinding\[\]/);
+  assert.match(schema, /Sensor component "\$\{componentId\}" is already bound/);
+  assert.match(sensorsLib, /ROBOT_ANGLE_SENSOR_TYPES = \["as5600-magnetic-encoder"\]/);
+  assert.match(sensorsLib, /export function normalizeSensorAngleDeg/);
+  assert.match(sensorsLib, /export function resolveRobotSensorReadings/);
+  assert.match(sensorsLib, /export function applyRobotSensorFeedback/);
+  assert.match(sensorsLib, /angleDeg === undefined \|\| component\.properties\?\.angleDeg === angleDeg/);
+  assert.match(inspectorLib, /export function commitAddSensor/);
+  assert.match(inspectorLib, /export function commitRemoveSensor/);
+  assert.match(inspectorComponent, /aria-label="Feedback joint"/);
+  assert.match(inspectorComponent, /aria-label="Feedback sensor"/);
+  assert.match(inspectorComponent, /Bind sensor/);
+  assert.match(inspectorComponent, /commitAddSensor\(model, effectiveSensorJoint, effectiveSensorComponent\)/);
+  assert.match(inspectorComponent, /commitRemoveSensor\(model, binding\.jointId\)/);
+  assert.match(inspectorComponent, /sensorComponents\?: readonly RobotSensorComponentOption\[\]/);
+  assert.match(inspectorComponent, /Add an AS5600 magnetic encoder in the schematic/);
+
+  // Studio electrical feedback loop: telemetry -> evaluation -> loads -> circuit, sensors -> live project.
+  assert.match(studio, /const robotElectrical = showRobotView/);
+  assert.match(studio, /const robotDrives = useMemo/);
+  assert.match(studio, /torqueScale: reading\.torqueScale, speedScale: reading\.speedScale/);
+  assert.match(studio, /resolveRobotElectricalSupplies\(robotModel, baseProject, snapshot, robotBindings\?\.joints\)/);
+  assert.match(studio, /evaluateRobotElectrical\(\{/);
+  assert.match(studio, /simulator\.setRobotServoLoads\(result\.loads\)/);
+  assert.match(studio, /applyRobotSensorFeedback\(baseProject, robotModel, jointAngles\)/);
+  assert.match(studio, /if \(liveProject !== baseProject\) simulator\.updateProjectLive\(liveProject\)/);
+  assert.match(studio, /for \(const warning of robotElectrical\?\.warnings \?\? \[\]\)/);
+  assert.match(studio, /getElectricalState: \(\) => robotElectricalRef\.current/);
+  assert.match(studio, /getSensorReadings: \(\) => robotSensorStateRef\.current/);
+  assert.match(studio, /simulator\.setRobotServoLoads\(\[\]\)/);
+  assert.match(studio, /sensorComponents=\{robotSensorComponents\}/);
+
+  // Viewport: warnings, live electrical overlays, and rolling chart; inspector gets sensor options.
+  assert.match(viewport, /onTelemetryRef\.current\?\.\(parsed\)/);
+  assert.match(viewport, /angularVelocityRadPerSec: message\.jointStateBuffer\[offset \+ 4\]/);
+  assert.match(viewport, /\(drive\.torqueScale \?\? 1\)\.toFixed\(3\)/);
+  assert.match(viewport, /\(drive\.speedScale \?\? 1\)\.toFixed\(3\)/);
+  assert.match(viewport, /aria-label="Electrical warnings"/);
+  assert.match(viewport, /data-warning-code=\{warning\.code\}/);
+  assert.match(viewport, /data-electrical-warnings=\{String\(electricalWarnings\.length\)\}/);
+  assert.match(viewport, /data-joint-current=\{reading \? formatDisplay\(reading\.currentA, 3\) : ""\}/);
+  assert.match(viewport, /data-joint-voltage=\{reading \? formatDisplay\(reading\.supplyVoltageV, 3\) : ""\}/);
+  assert.match(viewport, /data-electrical-status=\{reading\?\.status \?\? ""\}/);
+  assert.match(viewport, /data-sensor-feedback=/);
+  assert.match(viewport, /data-feedback-joint=\{binding\.jointId\}/);
+  assert.match(viewport, /aria-label="Electrical chart joint"/);
+  assert.match(viewport, /className="robot-chart-svg"/);
+  assert.match(viewport, /className="robot-chart-line is-target"/);
+  assert.match(viewport, /className="robot-chart-line is-angle"/);
+  assert.match(viewport, /className="robot-chart-line is-torque"/);
+  assert.match(viewport, /className="robot-chart-line is-current"/);
+  assert.match(viewport, /className="robot-chart-line is-voltage"/);
+  assert.match(viewport, /data-electrical-chart="true"/);
+  assert.match(viewport, /sensorComponents=\{sensorComponents\}/);
+  assert.match(viewport, /CHART_MAX_POINTS = 72/);
+
+  // CSS keeps warning, sensor, electrical rows, and chart compact in the existing panels.
+  assert.match(styles, /\.robot-warning-list \{/);
+  assert.match(styles, /\.robot-warning-list li\[data-warning-code="ROBOT_SERVO_BROWNOUT"\]/);
+  assert.match(styles, /\.robot-sensor-feedback-list \{/);
+  assert.match(styles, /\.robot-sensor-row \{/);
+  assert.match(styles, /\.robot-joint-electrical \{/);
+  assert.match(styles, /\.robot-electrical-chart \{/);
+  assert.match(styles, /\.robot-chart-tabs \{/);
+  assert.match(styles, /\.robot-chart-svg \{/);
+  assert.match(styles, /\.robot-chart-line\.is-voltage \{/);
+
+  // Reproducible Phase 8 scenarios and dev lab.
+  assert.match(demoProject, /export function createRoboticsClosedLoopDemoProject/);
+  assert.match(demoProject, /export function createRoboticsElectricalDemoProject/);
+  assert.match(demoProject, /ROBOTICS_CLOSED_LOOP_SKETCH/);
+  assert.match(demoProject, /as5600-magnetic-encoder/);
+  assert.match(demoProject, /elbow_sensor/);
+  assert.match(demoProject, /robot\.sensors = \[\{ componentId: "elbow_sensor", jointId: "elbow" \}\]/);
+  assert.match(demoProject, /outputResistance: strong \? 0\.05 : 1\.2/);
+  assert.match(phase8LabPage, /createRoboticsElectricalDemoProject\(scenario\)/);
+  assert.match(phase8LabPage, /\["weak", "strong", "stall", "closed-loop"\]/);
+
+  // Integration tests cover all four gate scenarios with real MuJoCo + circuit stepping.
+  assert.match(electricalSimTest, /weak supply browns out while lifting/);
+  assert.match(electricalSimTest, /stronger supply fixes the same lift command/);
+  assert.match(electricalSimTest, /stalled servo draws high current/);
+  assert.match(electricalSimTest, /closed-loop sketch reads the AS5600 joint feedback/);
+  assert.match(electricalSimTest, /new RobotPhysicsSession\(runtime, robot\)/);
+  assert.match(sensorsTest, /inspector helpers add and remove feedback sensors/);
+
+  const parsedPackage = JSON.parse(packageJson);
+  for (const name of ["electrical", "sensors", "electrical-sim"]) {
+    assert.ok(parsedPackage.scripts.test.includes(`lib/robotics/${name}.test.ts`), `${name} tests registered`);
+  }
 });

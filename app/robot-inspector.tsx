@@ -5,12 +5,14 @@ import { useRef, useState, type ChangeEvent, type FocusEvent } from "react";
 import { compileRobotToMjcf } from "../lib/robotics/compiler.ts";
 import type { InspectorChangeResult } from "../lib/robotics/inspector.ts";
 import {
+  commitAddSensor,
   commitJointDamping,
   commitJointHome,
   commitJointLimits,
   commitLinkFriction,
   commitLinkMass,
   commitLinkMaterial,
+  commitRemoveSensor,
   commitServoMaxSpeed,
   commitServoMaxTorque,
   commitServoModel,
@@ -27,12 +29,19 @@ import { SERVO_MODEL_IDS, SERVO_SPECS } from "../lib/robotics/servos.ts";
 import { exportRobotUrdfZip, exportRos2Package, robotSlug } from "../lib/robotics/urdf.ts";
 import { importUrdfZip, MAX_URDF_ZIP_BYTES } from "../lib/robotics/urdf-import.ts";
 
+export interface RobotSensorComponentOption {
+  id: string;
+  label: string;
+}
+
 export interface RobotInspectorProps {
   model: RoboticsProject;
   onModelCommit?: (next: RoboticsProject) => void;
   /** Lifted to RobotViewport so import notices survive physics recompilation. */
   notice: string | null;
   onNotice: (notice: string | null) => void;
+  /** Angle-sensor components available in the current circuit (AS5600). */
+  sensorComponents?: readonly RobotSensorComponentOption[];
 }
 
 function formatNumber(value: number): string {
@@ -60,11 +69,22 @@ function bytesForDownload(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-export function RobotInspector({ model, onModelCommit, notice, onNotice }: RobotInspectorProps) {
+export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorComponents = [] }: RobotInspectorProps) {
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [selectedSensorJoint, setSelectedSensorJoint] = useState("");
+  const [selectedSensorComponent, setSelectedSensorComponent] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const setNotice = onNotice;
+  const sensorBindings = model.sensors ?? [];
+  const availableSensorJoints = model.joints.filter((joint) => !sensorBindings.some((sensor) => sensor.jointId === joint.id));
+  const availableSensorComponents = sensorComponents.filter((component) => !sensorBindings.some((sensor) => sensor.componentId === component.id));
+  const effectiveSensorJoint = availableSensorJoints.some((joint) => joint.id === selectedSensorJoint)
+    ? selectedSensorJoint
+    : availableSensorJoints[0]?.id ?? "";
+  const effectiveSensorComponent = availableSensorComponents.some((component) => component.id === selectedSensorComponent)
+    ? selectedSensorComponent
+    : availableSensorComponents[0]?.id ?? "";
 
   const applyChange = (result: InspectorChangeResult): boolean => {
     if (!result.ok) {
@@ -397,6 +417,86 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice }: Robot
             </div>
           );
         })}
+      </section>
+
+      <section className="robot-inspector-section" aria-label="Joint feedback sensors">
+        <p className="robot-settings-heading">Feedback</p>
+        {sensorBindings.length === 0 && (
+          <p className="robot-settings-note">No joint sensors bound. Add an AS5600 encoder in the schematic, then map it here for closed-loop sketches.</p>
+        )}
+        {sensorBindings.map((binding) => {
+          const joint = model.joints.find((candidate) => candidate.id === binding.jointId);
+          const sensor = sensorComponents.find((candidate) => candidate.id === binding.componentId);
+          return (
+            <div key={binding.jointId} className="robot-sensor-row" data-sensor-binding={binding.jointId}>
+              <span title={`${joint?.name ?? binding.jointId} is read by ${sensor?.label ?? binding.componentId}`}>
+                <strong>{joint?.name ?? binding.jointId}</strong>
+                <small>{sensor?.label ?? binding.componentId}</small>
+              </span>
+              <button
+                type="button"
+                className="robot-inspector-action"
+                disabled={!editable}
+                aria-label={`Remove sensor from ${joint?.name ?? binding.jointId}`}
+                onClick={() => {
+                  const result = commitRemoveSensor(model, binding.jointId);
+                  if (applyChange(result)) setNotice(`Removed feedback sensor from ${joint?.name ?? binding.jointId}.`);
+                }}
+              >
+                Remove
+              </button>
+            </div>
+          );
+        })}
+        {editable && availableSensorJoints.length > 0 && (
+          <div className="robot-inspector-grid">
+            <label className="robot-inspector-field">
+              <span>Joint</span>
+              <select
+                aria-label="Feedback joint"
+                value={effectiveSensorJoint}
+                onChange={(event) => setSelectedSensorJoint(event.currentTarget.value)}
+              >
+                {availableSensorJoints.map((joint) => (
+                  <option key={joint.id} value={joint.id}>{joint.name}</option>
+                ))}
+              </select>
+            </label>
+            <label className="robot-inspector-field">
+              <span>Sensor</span>
+              <select
+                aria-label="Feedback sensor"
+                value={effectiveSensorComponent}
+                disabled={availableSensorComponents.length === 0}
+                onChange={(event) => setSelectedSensorComponent(event.currentTarget.value)}
+              >
+                {availableSensorComponents.length === 0 && <option value="">No AS5600</option>}
+                {availableSensorComponents.map((component) => (
+                  <option key={component.id} value={component.id}>{component.label}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
+        {editable && availableSensorJoints.length > 0 && (
+          <button
+            type="button"
+            className="robot-inspector-action"
+            disabled={!effectiveSensorJoint || !effectiveSensorComponent}
+            onClick={() => {
+              const result = commitAddSensor(model, effectiveSensorJoint, effectiveSensorComponent);
+              if (!applyChange(result)) return;
+              const joint = model.joints.find((candidate) => candidate.id === effectiveSensorJoint);
+              const sensor = sensorComponents.find((candidate) => candidate.id === effectiveSensorComponent);
+              setNotice(`Bound ${joint?.name ?? effectiveSensorJoint} to ${sensor?.label ?? effectiveSensorComponent}.`);
+            }}
+          >
+            Bind sensor
+          </button>
+        )}
+        {editable && sensorComponents.length === 0 && (
+          <p className="robot-settings-note">Add an AS5600 magnetic encoder in the schematic and wire its OUT (or I2C) pins to the board first.</p>
+        )}
       </section>
 
       <section className="robot-inspector-section" aria-label="Robot export and import">

@@ -5,6 +5,7 @@ import {
   type CircuitProject,
 } from "../circuit/types.ts";
 import { ARM_3DOF } from "./fixtures.ts";
+import type { RoboticsProject } from "./schema.ts";
 
 export const ROBOTICS_ARM_DEMO_SKETCH = `#include <Servo.h>
 Servo waistServo;
@@ -90,4 +91,148 @@ export function createRoboticsArmDemoProject(): CircuitProject {
     code: ROBOTICS_ARM_DEMO_SKETCH,
     robotics: structuredClone(ARM_3DOF),
   };
+}
+
+export const ROBOTICS_CLOSED_LOOP_SKETCH = `#include <Servo.h>
+Servo waistServo;
+Servo shoulderServo;
+Servo elbowServo;
+
+void setup() {
+  waistServo.attach(9);
+  shoulderServo.attach(10);
+  elbowServo.attach(11);
+  pinMode(A0, INPUT);
+  waistServo.write(90);
+  shoulderServo.write(90);
+}
+
+void loop() {
+  int raw = analogRead(A0);
+  int measured = (raw * 360) / 1023;
+  if (measured > 180) measured -= 360;
+  int error = 75 - measured;
+  int command = 75 + (error / 2);
+  if (command > 140) command = 140;
+  if (command < 0) command = 0;
+  elbowServo.write(command);
+  delay(20);
+}
+`;
+
+export const ROBOTICS_LIFT_DEMO_SKETCH = `#include <Servo.h>
+Servo waistServo;
+Servo shoulderServo;
+Servo elbowServo;
+
+void setup() {
+  waistServo.attach(9);
+  shoulderServo.attach(10);
+  elbowServo.attach(11);
+  waistServo.write(90);
+  shoulderServo.write(90);
+  elbowServo.write(20);
+}
+
+void loop() {
+  delay(20);
+}
+`;
+
+function addSensorWire(
+  project: CircuitProject,
+  id: string,
+  from: { componentId: string; pin: string },
+  to: { componentId: string; pin: string },
+  color: string,
+): void {
+  project.connections.push({ id, from, to, color });
+}
+
+/**
+ * Closed-loop feedback demo: an AS5600 magnetic encoder is mounted on the
+ * elbow. Its analog OUT feeds A0 and the sketch reads the real MuJoCo joint
+ * angle to drive the elbow servo toward 75°.
+ */
+export function createRoboticsClosedLoopDemoProject(): CircuitProject {
+  const base = createRoboticsArmDemoProject();
+  // Keep the three servos and supply, replace the three input pots with the
+  // joint feedback encoder wired to the Uno 3V3 rail and analog input A0.
+  const components = base.components.filter((component) =>
+    !["pot_waist", "pot_shoulder", "pot_elbow"].includes(component.id));
+  const connections = base.connections.filter((connection) =>
+    !connection.id.startsWith("wire-pot-"));
+  base.connections = connections;
+  base.components = [
+    ...components.map((component) => {
+      if (component.id === "supply") {
+        return { ...component, label: "5.2 V servo supply", properties: { ...component.properties, voltage: 5.2, outputResistance: 0.15 } };
+      }
+      return component;
+    }),
+    {
+      id: "elbow_sensor",
+      type: "as5600-magnetic-encoder",
+      label: "Elbow angle sensor",
+      x: 400,
+      y: 320,
+      properties: { angleDeg: 90 },
+    },
+  ];
+  addSensorWire(base, "wire-sensor-vcc", { componentId: "elbow_sensor", pin: "VCC" }, { componentId: "uno", pin: "3V3" }, "#ff6b6b");
+  addSensorWire(base, "wire-sensor-gnd", { componentId: "elbow_sensor", pin: "GND" }, { componentId: "gnd", pin: "GND" }, "#334155");
+  addSensorWire(base, "wire-sensor-out", { componentId: "elbow_sensor", pin: "OUT" }, { componentId: "uno", pin: "A0" }, "#42d7bd");
+  const robot = structuredClone(ARM_3DOF);
+  robot.name = "Closed-Loop Elbow Arm";
+  robot.sensors = [{ componentId: "elbow_sensor", jointId: "elbow" }];
+  return {
+    ...base,
+    id: "robotics-closed-loop-demo",
+    name: "Closed-Loop Elbow Arm (AS5600)",
+    description:
+      "Arduino Uno reads an AS5600 magnetic encoder on A0 that mirrors the real MuJoCo elbow angle and closes the loop on the elbow servo.",
+    components: base.components,
+    connections: base.connections,
+    code: ROBOTICS_CLOSED_LOOP_SKETCH,
+    robotics: robot,
+  };
+}
+
+export type RoboticsElectricalDemoScenario = "weak" | "strong" | "stall" | "closed-loop";
+
+/**
+ * Reproducible Phase 8 scenarios for dev-lab and automated verification.
+ * "weak" and "strong" run the same lift command with different supplies;
+ * "stall" overloads the forearm; "closed-loop" uses encoder feedback.
+ */
+export function createRoboticsElectricalDemoProject(
+  scenario: RoboticsElectricalDemoScenario,
+): CircuitProject {
+  if (scenario === "closed-loop") return createRoboticsClosedLoopDemoProject();
+  const project = createRoboticsArmDemoProject();
+  const supply = project.components.find((component) => component.id === "supply")!;
+  const strong = scenario === "strong" || scenario === "stall";
+  supply.properties = {
+    ...supply.properties,
+    voltage: strong ? 6 : 4.5,
+    outputResistance: strong ? 0.05 : 1.2,
+    enabled: true,
+  };
+  supply.label = strong ? "Strong 6 V servo supply" : "Weak 4.5 V servo supply";
+  project.code = ROBOTICS_LIFT_DEMO_SKETCH;
+  if (scenario === "stall") {
+    const robot = project.robotics as RoboticsProject;
+    const forearm = robot.links.find((link) => link.id === "forearm");
+    if (forearm) {
+      forearm.massKg = 4;
+      forearm.centerOfMass = [0, 0, 0.09];
+    }
+  }
+  project.id = `robotics-electrical-${scenario}`;
+  project.name = scenario === "weak"
+    ? "Weak Supply Lift (Phase 8)"
+    : scenario === "strong"
+      ? "Strong Supply Lift (Phase 8)"
+      : "Stalled Lift (Phase 8)";
+  return project;
 }

@@ -6,13 +6,17 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 
 import type { RobotCompilationMetadata } from "../lib/robotics/compiler.ts";
+import type {
+  RobotElectricalReading,
+  RobotElectricalWarning,
+} from "../lib/robotics/electrical.ts";
 import { clampNumber, radiansToDegrees } from "../lib/robotics/math.ts";
 import {
   ROBOT_BINDING_STATUS_LABELS,
   type RobotJointBinding,
 } from "../lib/robotics/bindings.ts";
 import type { RoboticsProject, RobotJoint, Vec3 } from "../lib/robotics/schema.ts";
-import { RobotInspector } from "./robot-inspector";
+import { RobotInspector, type RobotSensorComponentOption } from "./robot-inspector";
 import {
   ROBOT_STATE_FLOATS_PER_BODY,
   ROBOT_STATE_FLOATS_PER_JOINT,
@@ -40,6 +44,9 @@ const JOINT_PANEL_STORAGE_KEY = "cirkitra.robot-joint-panel-collapsed.v1";
 const PHYSICS_PANEL_STORAGE_KEY = "cirkitra.robot-physics-panel-collapsed.v1";
 const LINK_PALETTE = ["#60a5fa", "#f59e0b", "#34d399", "#a78bfa", "#f472b6", "#94a3b8", "#38bdf8", "#fb7185"];
 const TELEMETRY_INTERVAL_MS = 100;
+const FEEDBACK_INTERVAL_MS = 50;
+const CHART_SAMPLE_INTERVAL_MS = 90;
+const CHART_MAX_POINTS = 72;
 
 export interface RobotViewportLifecycle {
   running: boolean;
@@ -50,6 +57,20 @@ export interface RobotViewportLifecycle {
   onResetPose: () => void;
 }
 
+export interface RobotViewportDrive {
+  targetDeg: number;
+  enabled: boolean;
+  torqueScale?: number;
+  speedScale?: number;
+}
+
+export interface RobotViewportElectrical {
+  readings: Readonly<Record<string, RobotElectricalReading>>;
+  warnings: readonly RobotElectricalWarning[];
+  totalCurrentA: number;
+  minSupplyVoltageV: number | null;
+}
+
 export interface RobotViewportProps {
   model: RoboticsProject;
   onViewportStatus?: (status: RobotViewportStatus) => void;
@@ -57,10 +78,16 @@ export interface RobotViewportProps {
   onModelCommit?: (next: RoboticsProject) => void;
   /** Shared circuit+physics lifecycle. Omit for standalone manual mode (Phase 4 lab). */
   lifecycle?: RobotViewportLifecycle;
-  /** Circuit-resolved joint drives (targets + per-joint torque enable). */
-  drives?: Record<string, { targetDeg: number; enabled: boolean }>;
+  /** Circuit-resolved joint drives (targets, torque enable, voltage scaling). */
+  drives?: Record<string, RobotViewportDrive>;
   /** Circuit binding statuses used for read-only joint status rows. */
   bindings?: Record<string, RobotJointBinding>;
+  /** Live electrical model output (supply voltage, current, warnings). */
+  electrical?: RobotViewportElectrical | null;
+  /** Raw physics telemetry callback for circuit/electrical feedback (throttled ~20 Hz). */
+  onTelemetry?: (telemetry: RobotViewportTelemetry) => void;
+  /** Angle-sensor components available for joint feedback bindings. */
+  sensorComponents?: readonly RobotSensorComponentOption[];
   /** Potentiometer components rendered in the 3D Inputs overlay. */
   potentiometers?: readonly RobotPotentiometerItem[];
   potHandlers?: RobotPotInputHandlers;
@@ -80,9 +107,10 @@ interface JointTelemetry {
   targetDeg: number;
   torqueNm: number;
   enabled: boolean;
+  angularVelocityRadPerSec: number;
 }
 
-interface RobotTelemetry {
+export interface RobotViewportTelemetry {
   simTimeSec: number;
   contacts: number;
   stepsPerSecond: number;
@@ -90,6 +118,15 @@ interface RobotTelemetry {
   running: boolean;
   servoPower: boolean;
   joints: Record<string, JointTelemetry>;
+}
+
+interface ChartPoint {
+  t: number;
+  angle: number;
+  target: number;
+  torque: number;
+  current: number;
+  voltage: number;
 }
 
 function publishRobotViewportDebug(api: RobotViewportDebugApi): void {
@@ -111,6 +148,16 @@ function normalizeAxis(axis: Vec3): THREE.Vector3 {
 
 function buildHomeTargets(model: RoboticsProject): Record<string, number> {
   return Object.fromEntries(model.joints.map((joint) => [joint.id, joint.homeDeg]));
+}
+
+function defaultChartJointId(model: RoboticsProject): string {
+  return model.joints.find((joint) => joint.actuator)?.id ?? model.joints[0]?.id ?? "";
+}
+
+function formatDisplay(value: number | undefined, digits = 1): string {
+  const numeric = value ?? 0;
+  const normalized = Math.abs(numeric) < 0.5 * 10 ** -digits ? 0 : numeric;
+  return normalized.toFixed(digits);
 }
 
 function clampTargetsForModel(
@@ -151,6 +198,9 @@ export function RobotViewport({
   lifecycle,
   drives,
   bindings,
+  electrical,
+  onTelemetry,
+  sensorComponents,
   potentiometers,
   potHandlers,
 }: RobotViewportProps) {
@@ -161,13 +211,17 @@ export function RobotViewport({
   const metadataRef = useRef<RobotCompilationMetadata | null>(null);
   const latestStateRef = useRef<RobotPhysicsStateMessage | null>(null);
   const lastTelemetryAtRef = useRef(0);
+  const lastFeedbackAtRef = useRef(0);
   const lastTelemetryFlagsRef = useRef<{ running: boolean; servoPower: boolean } | null>(null);
   const onStatusRef = useRef(onViewportStatus);
+  const onTelemetryRef = useRef(onTelemetry);
   const targetsRef = useRef<Record<string, number>>(buildHomeTargets(model));
   const runningRef = useRef(true);
   const servoPowerRef = useRef(true);
   const lifecycleRef = useRef(lifecycle);
   const drivesRef = useRef(drives);
+  const electricalRef = useRef(electrical);
+  const lastChartSampleRef = useRef({ simTime: -Infinity, wall: 0 });
   const lastSyncRef = useRef<{
     running?: boolean;
     playbackSpeed?: number;
@@ -193,13 +247,25 @@ export function RobotViewport({
   const [running, setRunning] = useState(true);
   const [servoPower, setServoPower] = useState(true);
   const [targets, setTargets] = useState<Record<string, number>>(() => buildHomeTargets(model));
-  const [telemetry, setTelemetry] = useState<RobotTelemetry | null>(null);
+  const [telemetry, setTelemetry] = useState<RobotViewportTelemetry | null>(null);
+  const [chartState, setChartState] = useState<{
+    model: RoboticsProject;
+    jointId: string;
+    history: Record<string, ChartPoint[]>;
+  }>(() => ({ model, jointId: defaultChartJointId(model), history: {} }));
+  const chartJointId = chartState.model === model && model.joints.some((joint) => joint.id === chartState.jointId)
+    ? chartState.jointId
+    : defaultChartJointId(model);
+  const chartHistory = chartState.model === model ? chartState.history : {};
 
   const effectiveRunning = lifecycle ? lifecycle.running : running;
   const drivesSignature = drives
     ? Object.keys(drives)
       .sort()
-      .map((jointId) => `${jointId}:${drives[jointId].enabled ? 1 : 0}:${drives[jointId].targetDeg.toFixed(3)}`)
+      .map((jointId) => {
+        const drive = drives[jointId];
+        return `${jointId}:${drive.enabled ? 1 : 0}:${drive.targetDeg.toFixed(3)}:${(drive.torqueScale ?? 1).toFixed(3)}:${(drive.speedScale ?? 1).toFixed(3)}`;
+      })
       .join("|")
     : "";
 
@@ -208,8 +274,17 @@ export function RobotViewport({
   }, [onViewportStatus]);
 
   useEffect(() => {
+    onTelemetryRef.current = onTelemetry;
+  }, [onTelemetry]);
+
+  useEffect(() => {
+    electricalRef.current = electrical;
+  }, [electrical]);
+
+  useEffect(() => {
     lifecycleRef.current = lifecycle;
     drivesRef.current = drives;
+    electricalRef.current = electrical;
   });
 
   const toggleJointsCollapsed = () => {
@@ -513,7 +588,7 @@ export function RobotViewport({
     const parseTelemetry = (
       message: RobotPhysicsStateMessage,
       metadata: RobotCompilationMetadata,
-    ): RobotTelemetry => {
+    ): RobotViewportTelemetry => {
       const joints: Record<string, JointTelemetry> = {};
       for (let index = 0; index < metadata.joints.length; index += 1) {
         const joint = metadata.joints[index];
@@ -523,6 +598,7 @@ export function RobotViewport({
           targetDeg: radiansToDegrees(message.jointStateBuffer[offset + 1]),
           torqueNm: message.jointStateBuffer[offset + 2],
           enabled: message.jointStateBuffer[offset + 3] === 1,
+          angularVelocityRadPerSec: message.jointStateBuffer[offset + 4],
         };
       }
       return {
@@ -556,6 +632,7 @@ export function RobotViewport({
     metadataRef.current = null;
     latestStateRef.current = null;
     lastTelemetryAtRef.current = 0;
+    lastFeedbackAtRef.current = 0;
     lastTelemetryFlagsRef.current = null;
 
     worker.onmessage = (event: MessageEvent<RobotPhysicsWorkerMessage>) => {
@@ -584,10 +661,19 @@ export function RobotViewport({
       const flags = lastTelemetryFlagsRef.current;
       const flagsChanged = !flags || flags.running !== message.running || flags.servoPower !== message.servoPower;
       const now = performance.now();
-      if (message.forceUpdate === true || flagsChanged || now - lastTelemetryAtRef.current >= TELEMETRY_INTERVAL_MS) {
-        lastTelemetryAtRef.current = now;
-        lastTelemetryFlagsRef.current = { running: message.running, servoPower: message.servoPower };
-        setTelemetry(parseTelemetry(message, metadata));
+      const displayDue = message.forceUpdate === true || flagsChanged || now - lastTelemetryAtRef.current >= TELEMETRY_INTERVAL_MS;
+      const feedbackDue = message.forceUpdate === true || flagsChanged || now - lastFeedbackAtRef.current >= FEEDBACK_INTERVAL_MS;
+      if (displayDue || feedbackDue) {
+        const parsed = parseTelemetry(message, metadata);
+        if (displayDue) {
+          lastTelemetryAtRef.current = now;
+          lastTelemetryFlagsRef.current = { running: message.running, servoPower: message.servoPower };
+          setTelemetry(parsed);
+        }
+        if (feedbackDue) {
+          lastFeedbackAtRef.current = now;
+          onTelemetryRef.current?.(parsed);
+        }
       }
     };
     worker.onerror = (event) => {
@@ -684,8 +770,63 @@ export function RobotViewport({
     };
   }, [model]);
 
+  useEffect(() => {
+    if (!telemetry) return;
+    const simTime = telemetry.simTimeSec;
+    const now = performance.now();
+    const previousSample = lastChartSampleRef.current;
+    const reset = simTime < previousSample.simTime - 0.05;
+    if (!reset && now - previousSample.wall < CHART_SAMPLE_INTERVAL_MS) return;
+    lastChartSampleRef.current = { simTime, wall: now };
+    const electricalReadings = electricalRef.current?.readings;
+    setChartState((previous) => {
+      const modelChanged = previous.model !== model;
+      const clear = reset || modelChanged;
+      const jointId = modelChanged ? defaultChartJointId(model) : previous.jointId;
+      const next: Record<string, ChartPoint[]> = clear ? {} : { ...previous.history };
+      for (const [jointId, jointTelemetry] of Object.entries(telemetry.joints)) {
+        const reading = electricalReadings?.[jointId];
+        const point: ChartPoint = {
+          t: simTime,
+          angle: jointTelemetry.angleDeg,
+          target: jointTelemetry.targetDeg,
+          torque: jointTelemetry.torqueNm,
+          current: reading?.currentA ?? 0,
+          voltage: reading?.supplyVoltageV ?? 0,
+        };
+        const series = [...(clear ? [] : previous.history[jointId] ?? []), point];
+        if (series.length > CHART_MAX_POINTS) series.splice(0, series.length - CHART_MAX_POINTS);
+        next[jointId] = series;
+      }
+      return { model, jointId, history: next };
+    });
+  }, [telemetry, model]);
+
   const actuatedJoints: RobotJoint[] = model.joints.filter((joint) => Boolean(joint.actuator));
   const liveJointTelemetry = telemetry?.joints;
+  const electricalReadings = electrical?.readings;
+  const electricalWarnings = electrical?.warnings ?? [];
+  const chartJoint = model.joints.find((joint) => joint.id === chartJointId) ?? model.joints[0];
+  const chartPoints = chartJoint ? chartHistory[chartJoint.id] ?? [] : [];
+  const chartReading = chartJoint ? electricalReadings?.[chartJoint.id] : undefined;
+  const chartLatest = chartPoints[chartPoints.length - 1];
+  const chartMinAngle = chartJoint?.limits.minDeg ?? -180;
+  const chartMaxAngle = chartJoint?.limits.maxDeg ?? 180;
+  const chartAngleSpan = Math.max(1e-6, chartMaxAngle - chartMinAngle);
+  const chartMaxTorque = Math.max(0.001, (chartReading?.spec.maxTorqueNm ?? 1) * 1.25);
+  const chartMaxCurrent = Math.max(0.001, chartReading?.spec.stallCurrentA ?? 1);
+  const chartMaxVoltage = Math.max(6, (chartReading?.spec.maxVoltageV ?? 6) + 1);
+  const chartX = (index: number, length: number) => 2 + (length <= 1 ? 0 : (index / (length - 1)) * 220);
+  const chartY = (value: number) => 4 + (1 - clampNumber(value, 0, 1)) * 66;
+  const polyline = (pick: (point: ChartPoint) => number) =>
+    chartPoints.map((point, index) => `${chartX(index, chartPoints.length).toFixed(2)},${chartY(pick(point)).toFixed(2)}`).join(" ");
+  const chartLines = chartPoints.length > 0 ? {
+    angle: polyline((point) => (point.angle - chartMinAngle) / chartAngleSpan),
+    target: polyline((point) => (point.target - chartMinAngle) / chartAngleSpan),
+    torque: polyline((point) => (clampNumber(point.torque, -chartMaxTorque, chartMaxTorque) + chartMaxTorque) / (2 * chartMaxTorque)),
+    current: polyline((point) => point.current / chartMaxCurrent),
+    voltage: polyline((point) => point.voltage / chartMaxVoltage),
+  } : null;
 
   return (
     <div
@@ -701,6 +842,10 @@ export function RobotViewport({
       data-sim-time={telemetry ? telemetry.simTimeSec.toFixed(3) : ""}
       data-contacts={telemetry ? String(telemetry.contacts) : ""}
       data-steps-per-second={telemetry ? telemetry.stepsPerSecond.toFixed(0) : ""}
+      data-electrical-warnings={String(electricalWarnings.length)}
+      data-total-current={electrical ? electrical.totalCurrentA.toFixed(3) : ""}
+      data-min-supply-voltage={electrical?.minSupplyVoltageV !== null && electrical?.minSupplyVoltageV !== undefined ? electrical.minSupplyVoltageV.toFixed(3) : ""}
+      data-sensor-feedback={(model.sensors ?? []).map((sensor) => `${sensor.jointId}:${sensor.componentId}`).join(",")}
     >
       <div ref={stageRef} className="robot-stage" />
       {status === "ready" && (
@@ -763,6 +908,20 @@ export function RobotViewport({
                   </label>
                 </div>
 
+                {electricalWarnings.length > 0 && (
+                  <ul className="robot-warning-list" aria-label="Electrical warnings">
+                    {electricalWarnings.map((warning) => (
+                      <li
+                        key={`${warning.code}:${warning.jointId}`}
+                        data-warning-code={warning.code}
+                        data-warning-joint={warning.jointId}
+                      >
+                        {warning.message}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
                 {lifecycle ? (
                   <div className="robot-drive-list" aria-label="Joint drive status">
                     {actuatedJoints.length === 0 ? (
@@ -820,6 +979,25 @@ export function RobotViewport({
                   </div>
                 )}
 
+                {(model.sensors?.length ?? 0) > 0 && (
+                  <div className="robot-sensor-feedback-list" aria-label="Joint feedback sensors">
+                    {model.sensors!.map((binding) => {
+                      const joint = model.joints.find((candidate) => candidate.id === binding.jointId);
+                      const sensor = sensorComponents?.find((candidate) => candidate.id === binding.componentId);
+                      return (
+                        <span
+                          key={binding.jointId}
+                          data-feedback-joint={binding.jointId}
+                          data-feedback-sensor={binding.componentId}
+                          data-feedback-present={sensor ? "true" : "false"}
+                        >
+                          {joint?.name ?? binding.jointId} ← {sensor ? sensor.label : `${binding.componentId} (missing)`}
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   className="robot-settings-toggle"
@@ -834,6 +1012,7 @@ export function RobotViewport({
                     onModelCommit={onModelCommit}
                     notice={inspectorNotice}
                     onNotice={setInspectorNotice}
+                    sensorComponents={sensorComponents}
                   />
                 )}
               </div>
@@ -873,47 +1052,123 @@ export function RobotViewport({
                 </span>
               </button>
               {!jointsCollapsed && (
-                <ul id="robot-joint-list">
-                  {model.joints.map((joint) => {
-                    const childIndex = model.links.findIndex((link) => link.id === joint.childLinkId);
-                    const dotColor = LINK_PALETTE[(childIndex >= 0 ? childIndex : 0) % LINK_PALETTE.length];
-                    const live = liveJointTelemetry?.[joint.id];
-                    const binding = lifecycle ? bindings?.[joint.id] : undefined;
-                    const bindingStatus = binding?.status ?? (lifecycle && joint.actuator ? "unbound" : null);
-                    const angle = live ? live.angleDeg : joint.homeDeg;
-                    const target = clampNumber(
-                      lifecycle ? binding?.targetDeg ?? joint.homeDeg : targets[joint.id] ?? joint.homeDeg,
-                      joint.limits.minDeg,
-                      joint.limits.maxDeg,
-                    );
-                    const statusText = !joint.actuator
-                      ? "Passive joint"
-                      : bindingStatus
-                        ? bindingStatus === "active"
-                          ? servoPower
-                            ? `Active · ${(live?.torqueNm ?? 0).toFixed(2)} N·m`
-                            : "Servo power off"
-                          : ROBOT_BINDING_STATUS_LABELS[bindingStatus]
-                        : servoPower
-                          ? `→ ${target.toFixed(0)}° · ${(live?.torqueNm ?? 0).toFixed(2)} N·m`
-                          : "Servo power off";
-                    return (
-                      <li
-                        key={joint.id}
-                        data-joint-id={joint.id}
-                        data-joint-angle={angle.toFixed(2)}
-                        data-joint-target={target.toFixed(1)}
-                        data-joint-torque={live ? live.torqueNm.toFixed(3) : ""}
-                        data-binding-status={bindingStatus ?? ""}
-                      >
-                        <span className="robot-joint-dot" style={{ background: dotColor }} aria-hidden="true" />
-                        <span className="robot-joint-name" title={joint.name}>{joint.name}</span>
-                        <output className="robot-joint-angle">{angle.toFixed(1)}°</output>
-                        <small className="robot-joint-status">{statusText}</small>
-                      </li>
-                    );
-                  })}
-                </ul>
+                <>
+                  <ul id="robot-joint-list">
+                    {model.joints.map((joint) => {
+                      const childIndex = model.links.findIndex((link) => link.id === joint.childLinkId);
+                      const dotColor = LINK_PALETTE[(childIndex >= 0 ? childIndex : 0) % LINK_PALETTE.length];
+                      const live = liveJointTelemetry?.[joint.id];
+                      const reading = electricalReadings?.[joint.id];
+                      const binding = lifecycle ? bindings?.[joint.id] : undefined;
+                      const bindingStatus = binding?.status ?? (lifecycle && joint.actuator ? "unbound" : null);
+                      const angle = live ? live.angleDeg : joint.homeDeg;
+                      const target = clampNumber(
+                        lifecycle ? binding?.targetDeg ?? joint.homeDeg : targets[joint.id] ?? joint.homeDeg,
+                        joint.limits.minDeg,
+                        joint.limits.maxDeg,
+                      );
+                      const statusText = !joint.actuator
+                        ? "Passive joint"
+                        : bindingStatus
+                          ? bindingStatus === "active"
+                            ? servoPower
+                              ? reading?.flags.brownout
+                                ? "Brownout · torque removed"
+                                : reading?.flags.stalled
+                                  ? `Stalled · ${reading.currentA.toFixed(2)} A`
+                                  : reading?.flags.overCurrent
+                                    ? `Over-current · ${reading.currentA.toFixed(2)} A`
+                                    : reading?.flags.weakSupply
+                                      ? `Weak supply · ${reading.supplyVoltageV.toFixed(2)} V`
+                                      : `Active · ${formatDisplay(live?.torqueNm, 2)} N·m`
+                              : "Servo power off"
+                            : ROBOT_BINDING_STATUS_LABELS[bindingStatus]
+                          : servoPower
+                            ? `→ ${target.toFixed(0)}° · ${formatDisplay(live?.torqueNm, 2)} N·m`
+                            : "Servo power off";
+                      const electricalLine = lifecycle && joint.actuator
+                        ? `→ ${formatDisplay(target, 1)}° · ${formatDisplay(live?.torqueNm, 2)} N·m · ${formatDisplay(reading?.currentA, 2)} A · ${formatDisplay(reading?.supplyVoltageV, 2)} V`
+                        : null;
+                      const warningClass = reading?.flags.brownout
+                        ? " is-brownout"
+                        : reading?.flags.stalled || reading?.flags.overCurrent
+                          ? " is-overcurrent"
+                          : reading?.flags.weakSupply
+                            ? " is-weak"
+                            : "";
+                      return (
+                        <li
+                          key={joint.id}
+                          className={`${warningClass.trim()}`}
+                          data-joint-id={joint.id}
+                          data-joint-angle={formatDisplay(angle, 2)}
+                          data-joint-target={formatDisplay(target, 1)}
+                          data-joint-torque={live ? formatDisplay(live.torqueNm, 3) : ""}
+                          data-joint-velocity={live ? formatDisplay(live.angularVelocityRadPerSec, 3) : ""}
+                          data-joint-current={reading ? formatDisplay(reading.currentA, 3) : ""}
+                          data-joint-voltage={reading ? formatDisplay(reading.supplyVoltageV, 3) : ""}
+                          data-electrical-status={reading?.status ?? ""}
+                          data-binding-status={bindingStatus ?? ""}
+                        >
+                          <span className="robot-joint-dot" style={{ background: dotColor }} aria-hidden="true" />
+                          <span className="robot-joint-name" title={joint.name}>{joint.name}</span>
+                          <output className="robot-joint-angle">{formatDisplay(angle, 1)}°</output>
+                          <small className="robot-joint-status">{statusText}</small>
+                          {electricalLine && <small className="robot-joint-electrical">{electricalLine}</small>}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {model.joints.length > 0 && chartJoint && (
+                    <div className="robot-electrical-chart" data-electrical-chart="true" data-chart-joint={chartJoint.id}>
+                      <div className="robot-chart-tabs" role="group" aria-label="Electrical chart joint">
+                        {model.joints.map((joint) => (
+                          <button
+                            key={joint.id}
+                            type="button"
+                            className={chartJoint.id === joint.id ? "active" : ""}
+                            aria-pressed={chartJoint.id === joint.id}
+                            onClick={() => setChartState((previous) => ({
+                              model,
+                              jointId: joint.id,
+                              history: previous.model === model ? previous.history : {},
+                            }))}
+                          >
+                            {joint.name}
+                          </button>
+                        ))}
+                      </div>
+                      {chartLines && chartLatest ? (
+                        <>
+                          <svg
+                            className="robot-chart-svg"
+                            viewBox="0 0 224 74"
+                            preserveAspectRatio="none"
+                            role="img"
+                            aria-label={`${chartJoint.name} live angle, target, torque, current, and voltage chart`}
+                          >
+                            <line x1="2" y1="37" x2="222" y2="37" className="robot-chart-grid" />
+                            <line x1="2" y1="4" x2="222" y2="4" className="robot-chart-grid" />
+                            <line x1="2" y1="70" x2="222" y2="70" className="robot-chart-grid" />
+                            <polyline points={chartLines.target} className="robot-chart-line is-target" />
+                            <polyline points={chartLines.angle} className="robot-chart-line is-angle" />
+                            <polyline points={chartLines.torque} className="robot-chart-line is-torque" />
+                            <polyline points={chartLines.current} className="robot-chart-line is-current" />
+                            <polyline points={chartLines.voltage} className="robot-chart-line is-voltage" />
+                          </svg>
+                          <div className="robot-chart-legend" aria-label="Latest electrical values">
+                            <span className="is-angle">∠ {formatDisplay(chartLatest.angle, 1)}° / {formatDisplay(chartLatest.target, 1)}°</span>
+                            <span className="is-torque">τ {formatDisplay(chartLatest.torque, 2)} N·m</span>
+                            <span className="is-current">I {formatDisplay(chartLatest.current, 2)} A</span>
+                            <span className="is-voltage">V {formatDisplay(chartLatest.voltage, 2)} V</span>
+                          </div>
+                        </>
+                      ) : (
+                        <p className="robot-chart-empty">Waiting for telemetry…</p>
+                      )}
+                    </div>
+                  )}
+                </>
               )}
               {!jointsCollapsed && model.joints.length === 0 && (
                 <p className="robot-joint-empty">Static model — no articulated joints.</p>

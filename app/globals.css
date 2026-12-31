@@ -1466,10 +1466,12 @@ body.resizing-row * {
 .robot-joint-panel {
   position: relative;
   flex: none;
+  display: flex;
+  flex-direction: column;
   margin-left: auto;
   width: min(238px, 72%);
   max-height: 100%;
-  overflow: auto;
+  overflow: hidden;
   padding: 9px 10px;
   border: 1px solid var(--line-soft);
   border-radius: 8px;
@@ -1508,17 +1510,43 @@ body.resizing-row * {
 .robot-joint-head:hover .robot-joint-toggle { color: #fff; border-color: #35506a; }
 .robot-joint-panel.is-collapsed { width: auto; max-width: min(238px, 72%); overflow: hidden; padding: 8px 9px; }
 .robot-joint-panel.is-collapsed .robot-joint-head { margin-bottom: 0; }
-.robot-joint-panel ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.robot-joint-panel ul { flex: 0 1 auto; min-height: 0; max-height: 205px; overflow-y: auto; scrollbar-width: thin; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .robot-joint-panel li {
   display: grid;
   grid-template-columns: 8px minmax(0, 1fr) auto;
-  grid-template-areas: "dot name angle" "dot status status";
+  grid-template-areas: "dot name angle" "dot status status" "electrical electrical electrical";
   column-gap: 7px;
   row-gap: 1px;
   padding: 5px 6px;
   border-radius: 5px;
+  border-left: 2px solid transparent;
   background: #0f1722;
 }
+.robot-joint-panel li.is-weak { border-left-color: #f3cf7a; }
+.robot-joint-panel li.is-overcurrent { border-left-color: #ff9a6b; }
+.robot-joint-panel li.is-brownout { border-left-color: #ff6470; }
+.robot-joint-electrical { grid-area: electrical; min-width: 0; overflow-wrap: anywhere; font: 8px var(--font-mono); line-height: 1.45; color: #86aabc; }
+.robot-joint-panel.is-collapsed { display: block; }
+.robot-electrical-chart { flex: 0 0 auto; display: flex; flex-direction: column; gap: 4px; margin-top: 7px; padding-top: 6px; border-top: 1px solid var(--line-soft); min-width: 0; }
+.robot-chart-tabs { display: flex; flex-wrap: wrap; gap: 3px; min-width: 0; }
+.robot-chart-tabs button { padding: 2px 5px; border: 1px solid #263a4d; border-radius: 4px; background: #0d1824; color: #8ea5b8; font-size: 8px; line-height: 1.25; cursor: pointer; }
+.robot-chart-tabs button:hover { color: #d6f7ef; border-color: #3e6c65; }
+.robot-chart-tabs button.active { border-color: #2e9d8a; background: #12312d; color: #a6f2e2; }
+.robot-chart-tabs button:focus-visible { outline: 1px solid var(--teal); outline-offset: 1px; }
+.robot-chart-svg { display: block; width: 100%; height: 72px; border: 1px solid #1a2a38; border-radius: 4px; background: #081018; }
+.robot-chart-grid { stroke: #1f3141; stroke-width: .7; }
+.robot-chart-line { fill: none; stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+.robot-chart-line.is-target { stroke: #91b4c6; stroke-dasharray: 3 2; }
+.robot-chart-line.is-angle { stroke: #42d7bd; }
+.robot-chart-line.is-torque { stroke: #ffb547; }
+.robot-chart-line.is-current { stroke: #ff6470; }
+.robot-chart-line.is-voltage { stroke: #68a7ff; }
+.robot-chart-legend { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px 6px; font: 8px var(--font-mono); line-height: 1.35; }
+.robot-chart-legend .is-angle { color: #7fe8d8; }
+.robot-chart-legend .is-torque { color: #ffcf85; }
+.robot-chart-legend .is-current { color: #ff9ba3; }
+.robot-chart-legend .is-voltage { color: #9bc5ff; }
+.robot-chart-empty { margin: 0; color: #66788a; font-size: 8.5px; line-height: 1.4; }
 .robot-joint-dot { grid-area: dot; width: 7px; height: 7px; margin-top: 4px; border-radius: 50%; }
 .robot-joint-name { grid-area: name; font-size: 10px; font-weight: 600; color: #dbe5ee; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .robot-joint-angle { grid-area: angle; font: 10px var(--font-mono); color: var(--teal); }
@@ -1678,7 +1706,25 @@ body.resizing-row * {
 .robot-import-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .robot-inspector-status { margin: 0; color: #9fe3d3; font-size: 8.5px; line-height: 1.4; overflow-wrap: anywhere; }
 .robot-inspector-error { margin: 0; color: #ffb2a8; font-size: 8.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.robot-warning-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; max-height: 96px; overflow: auto; scrollbar-width: thin; }
+.robot-warning-list li { padding: 4px 5px; border-left: 2px solid #ffb547; border-radius: 3px; background: #2a1e12; color: #ffd8a4; font-size: 8px; line-height: 1.4; overflow-wrap: anywhere; }
+.robot-warning-list li[data-warning-code="ROBOT_SERVO_BROWNOUT"],
+.robot-warning-list li[data-warning-code="ROBOT_SERVO_STALL"],
+.robot-warning-list li[data-warning-code="ROBOT_SERVO_OVERCURRENT"] { border-left-color: #ff6470; background: #2a1518; color: #ffc4bf; }
+.robot-sensor-feedback-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.robot-sensor-feedback-list span { padding: 2px 5px; border-radius: 4px; background: #10202a; color: #9fe3d3; font-size: 8px; line-height: 1.35; overflow-wrap: anywhere; }
+.robot-sensor-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; padding: 4px 6px; border: 1px solid var(--line-soft); border-radius: 5px; background: #0b131c; }
+.robot-sensor-row > span { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.robot-sensor-row strong { color: #a9bac8; font-size: 9px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.robot-sensor-row small { color: #7e91a3; font-size: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.robot-sensor-row button { flex: none; }
 .robot-joint-status { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.robot-joint-panel li.is-weak .robot-joint-status { color: #f3cf7a; }
+.robot-joint-panel li.is-overcurrent .robot-joint-status { color: #ff9a6b; }
+.robot-joint-panel li.is-brownout .robot-joint-status { color: #ff8d94; }
+.robot-joint-panel li.is-weak .robot-joint-electrical,
+.robot-joint-panel li.is-overcurrent .robot-joint-electrical,
+.robot-joint-panel li.is-brownout .robot-joint-electrical { color: #ffd1c7; }
 
 @container schematic (max-width: 740px) {
   .canvas-toolbar { grid-template-columns: auto minmax(0, 1fr) auto; grid-template-areas: "tools title zoom"; column-gap: 6px; }

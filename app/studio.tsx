@@ -17,7 +17,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AssistantMarkdown } from "./assistant-markdown";
-import type { RobotViewportStatus } from "./robot-viewport";
+import type { RobotViewportStatus, RobotViewportTelemetry } from "./robot-viewport";
 import {
   COMPONENT_CATALOG,
   COMPONENT_CATEGORIES,
@@ -72,6 +72,13 @@ import { serializeJson } from "../lib/supabase/database.types";
 import { signOutFromCirkitra } from "../lib/firebase/session-client";
 import { ARM_4DOF_GRIPPER as DEV_ROBOT_FIXTURE } from "../lib/robotics/fixtures.ts";
 import { resolveRobotJointDrives, resolveServoPowered } from "../lib/robotics/bindings.ts";
+import {
+  createRobotElectricalTrackerState,
+  evaluateRobotElectrical,
+  resolveRobotElectricalSupplies,
+  type RobotElectricalResult,
+} from "../lib/robotics/electrical.ts";
+import { applyRobotSensorFeedback } from "../lib/robotics/sensors.ts";
 import { safeParseRoboticsProject, type RoboticsProject } from "../lib/robotics/schema.ts";
 import {
   POT_DEFAULT,
@@ -503,6 +510,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const [workspaceView, setWorkspaceView] = useState<"schematic" | "robot">("schematic");
   const [robotViewportStatus, setRobotViewportStatus] = useState<RobotViewportStatus>("loading");
   const [robotResetToken, setRobotResetToken] = useState(0);
+  const [robotElectricalState, setRobotElectricalState] = useState<{ model: RoboticsProject; result: RobotElectricalResult } | null>(null);
+  const robotElectricalTrackerRef = useRef(createRobotElectricalTrackerState());
+  const robotElectricalRef = useRef<RobotElectricalResult | null>(null);
+  const robotSensorStateRef = useRef<Array<{ componentId: string; jointId: string; componentState: unknown }>>([]);
   const potGestureRef = useRef<PotGesture | null>(null);
   const potOverridesRef = useRef<Record<string, number>>({});
   const potKeyGestureRef = useRef<string | null>(null);
@@ -517,6 +528,9 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   );
   const robotModel = parsedRobotics?.success ? parsedRobotics.data : devRobotPreview ? DEV_ROBOT_FIXTURE : null;
   const showRobotView = workspaceView === "robot" && robotModel !== null;
+  const robotElectrical = showRobotView && robotModel && robotElectricalState?.model === robotModel
+    ? robotElectricalState.result
+    : null;
 
   function applyPotDomValue(componentId: string, value: number): void {
     const root = viewportRef.current;
@@ -559,6 +573,17 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   }, [project]);
 
   useEffect(() => {
+    robotElectricalRef.current = robotElectrical;
+  }, [robotElectrical]);
+
+  useEffect(() => {
+    robotSensorStateRef.current = (robotModel?.sensors ?? []).map((sensor) => ({
+      ...sensor,
+      componentState: snapshot.componentStates[sensor.componentId] ?? null,
+    }));
+  }, [robotModel, snapshot]);
+
+  useEffect(() => {
     if (process.env.NODE_ENV === "production") return;
     const target = window as unknown as { __cirkitraRobot?: unknown };
     const api = {
@@ -571,6 +596,8 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
         joints: robotModel?.joints.length ?? 0,
         devPreview: devRobotPreview,
       }),
+      getElectricalState: () => robotElectricalRef.current,
+      getSensorReadings: () => robotSensorStateRef.current,
     };
     target.__cirkitraRobot = api;
     return () => {
@@ -1055,6 +1082,58 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     () => (robotModel ? resolveRobotJointDrives(robotModel, circuitProject, snapshot) : null),
     [robotModel, circuitProject, snapshot],
   );
+  const robotSensorComponents = useMemo(
+    () => project.components
+      .filter((component) => component.type === "as5600-magnetic-encoder")
+      .map((component) => ({ id: component.id, label: component.label })),
+    [project.components],
+  );
+  const robotDrives = useMemo(() => {
+    if (!robotBindings) return undefined;
+    if (!robotElectrical) return robotBindings.drives;
+    const next: Record<string, { targetDeg: number; enabled: boolean; torqueScale: number; speedScale: number }> = {};
+    for (const [jointId, drive] of Object.entries(robotBindings.drives)) {
+      const reading = robotElectrical.readings[jointId];
+      next[jointId] = reading
+        ? { ...drive, torqueScale: reading.torqueScale, speedScale: reading.speedScale }
+        : { ...drive, torqueScale: 1, speedScale: 1 };
+    }
+    return next;
+  }, [robotBindings, robotElectrical]);
+
+  const handleRobotTelemetry = (telemetry: RobotViewportTelemetry) => {
+    if (!robotModel) return;
+    const baseProject = projectRef.current;
+    const supplies = resolveRobotElectricalSupplies(robotModel, baseProject, snapshot, robotBindings?.joints);
+    const result = evaluateRobotElectrical({
+      robot: robotModel,
+      drives: robotBindings?.drives,
+      supplies,
+      telemetry: { simTimeSec: telemetry.simTimeSec, joints: telemetry.joints },
+      tracker: robotElectricalTrackerRef.current,
+    });
+    robotElectricalTrackerRef.current = result.tracker;
+    setRobotElectricalState({ model: robotModel, result });
+    simulator.setRobotServoLoads(result.loads);
+    const jointAngles = Object.fromEntries(
+      Object.entries(telemetry.joints).map(([jointId, joint]) => [jointId, joint.angleDeg]),
+    );
+    const liveProject = applyRobotSensorFeedback(baseProject, robotModel, jointAngles);
+    if (liveProject !== baseProject) simulator.updateProjectLive(liveProject);
+  };
+
+  useEffect(() => {
+    robotElectricalTrackerRef.current = createRobotElectricalTrackerState();
+    if (!showRobotView) {
+      simulator.setRobotServoLoads([]);
+      simulator.updateProjectLive(projectRef.current);
+    }
+    return () => {
+      simulator.setRobotServoLoads([]);
+      simulator.updateProjectLive(projectRef.current);
+    };
+  }, [showRobotView, robotModel, simulator]);
+
   const robotPotentiometers = useMemo(
     () => project.components
       .filter((component) => component.type === "potentiometer")
@@ -1070,11 +1149,17 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     const diagnostics = [...solveCircuit(circuitProject, snapshot).diagnostics, ...snapshot.diagnostics]
       .filter(item => !isUninitializedMotorControlWarning(circuitProject, snapshot, item));
     const uniqueDiagnostics = [...new Map(diagnostics.map(item => [`${item.code}:${item.line ?? 0}:${item.message}`, item])).values()];
-    return uniqueDiagnostics.map((item) => ({
+    const messages: CompileMessage[] = uniqueDiagnostics.map((item) => ({
       severity: item.severity, 
       message: item.message 
     }));
-  }, [circuitProject, snapshot]);
+    for (const warning of robotElectrical?.warnings ?? []) {
+      if (!messages.some((message) => message.message === warning.message)) {
+        messages.push({ severity: warning.severity, message: warning.message });
+      }
+    }
+    return messages;
+  }, [circuitProject, snapshot, robotElectrical]);
   
   const problemMessages = useMemo(() => [...compileMessages, ...circuitMessages], [compileMessages, circuitMessages]);
   const enableRepair = useMemo(() => connectFloatingMotorDriverEnables(circuitProject), [circuitProject]);
@@ -2060,8 +2145,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 onViewportStatus={setRobotViewportStatus}
                 onModelCommit={commitRobotModel}
                 lifecycle={robotLifecycle}
-                drives={robotBindings?.drives}
+                drives={robotDrives}
                 bindings={robotBindings?.joints}
+                electrical={robotElectrical}
+                onTelemetry={handleRobotTelemetry}
+                sensorComponents={robotSensorComponents}
                 potentiometers={robotPotentiometers}
                 potHandlers={robotPotHandlers}
               />
