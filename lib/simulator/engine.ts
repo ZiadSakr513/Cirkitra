@@ -43,6 +43,23 @@ function validSpeed(value: number | undefined): number {
     : 1;
 }
 
+function liveTopologySignature(project: CircuitProject): string {
+  return JSON.stringify([
+    project.board,
+    project.activeBoardId ?? null,
+    project.code,
+    project.programs ?? null,
+    project.components.map((component) => [component.id, component.type]),
+    project.connections.map((connection) => [
+      connection.id,
+      connection.from.componentId,
+      connection.from.pin,
+      connection.to.componentId,
+      connection.to.pin,
+    ]),
+  ]);
+}
+
 function freezeSnapshot(
   status: SimulatorStatus,
   phase: SimulatorPhase,
@@ -187,6 +204,21 @@ export class ArduinoSimulator {
     if (!this.devices) this.devices = new DeviceRuntime(project, this.compiled.source, this.boardId, this.boardComponentId);
     else this.devices.configure(project, this.boardId, this.boardComponentId);
     if (changed) this.reset(); else this.commit();
+  }
+
+  /**
+   * Apply live property edits (for example a running sketch's potentiometer
+   * value) without resetting or publishing. Any topology, program, or board
+   * change falls back to attachProject().
+   */
+  updateProjectLive(project: CircuitProject) {
+    if (project === this.project) return;
+    if (this.project && liveTopologySignature(this.project) !== liveTopologySignature(project)) {
+      this.attachProject(project);
+      return;
+    }
+    this.project = project;
+    this.devices?.configure(project, this.boardId, this.boardComponentId);
   }
 
   selectBoard(boardComponentId: string): SimulatorSnapshot {

@@ -385,12 +385,12 @@ test("live robot physics runs MuJoCo in a worker with typed-array telemetry and 
 
   // Viewport: explicit lifecycle, controls, live joint readouts and model settings.
   assert.match(viewport, /document\.addEventListener\("visibilitychange"/);
+  assert.match(viewport, /const desiredRunning = lifecycleRef\.current[\s\S]*?type: "setRunning", running: desiredRunning/);
   assert.match(viewport, /type: "setRunning", running: false/);
-  assert.match(viewport, /type: "setRunning", running: runningRef\.current/);
   assert.match(viewport, /worker\.onmessage = null/);
   assert.match(viewport, /worker\.terminate\(\)/);
   assert.match(viewport, /type: "shutdown"/);
-  assert.match(viewport, /\{running \? "Pause" : "Play"\}/);
+  assert.match(viewport, /\{effectiveRunning \? "Pause" : "Play"\}/);
   assert.match(viewport, /Reset pose/);
   assert.match(viewport, /aria-label=\{`\$\{joint\.name\} target angle`\}/);
   assert.match(viewport, /Model settings/);
@@ -409,4 +409,135 @@ test("live robot physics runs MuJoCo in a worker with typed-array telemetry and 
   const testScript = JSON.parse(packageJson).scripts.test;
   assert.match(testScript, /lib\/robotics\/servo-controller\.test\.ts/);
   assert.match(testScript, /lib\/robotics\/simulation\.test\.ts/);
+});
+
+test("Phase 5 couples the circuit simulator, shared lifecycle, and robot drives in Studio", async () => {
+  const [
+    studio,
+    viewport,
+    potInputs,
+    protocol,
+    worker,
+    simulation,
+    bindings,
+    demoProject,
+    viewerCss,
+    schematicCss,
+    labStudioPage,
+    packageJson,
+  ] = await Promise.all([
+    readFile(studioUrl, "utf8"),
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-pot-inputs.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-physics-protocol.ts", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-physics.worker.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/simulation.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/bindings.ts", import.meta.url), "utf8"),
+    readFile(new URL("../lib/robotics/demo-project.ts", import.meta.url), "utf8"),
+    readFile(globalStylesUrl, "utf8"),
+    readFile(symbolStylesUrl, "utf8"),
+    readFile(new URL("../app/lab/studio/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  // Studio wires the circuit-driven lifecycle, bindings, and pot overlays into the viewport.
+  assert.match(studio, /resolveRobotJointDrives\(robotModel, circuitProject, snapshot\)/);
+  assert.match(studio, /<RobotViewport[\s\S]*?lifecycle=\{robotLifecycle\}[\s\S]*?drives=\{robotBindings\?\.drives\}[\s\S]*?bindings=\{robotBindings\?\.joints\}[\s\S]*?potentiometers=\{robotPotentiometers\}[\s\S]*?potHandlers=\{robotPotHandlers\}/);
+  assert.match(studio, /running: snapshot\.status === "running" && buildState !== "error"/);
+  assert.match(studio, /const resetSimulation = \(\) => \{[\s\S]*?simulator\.reset\(\);[\s\S]*?setRobotResetToken\(\(value\) => value \+ 1\)/);
+  assert.match(studio, /onClick=\{resetSimulation\} title="Reset circuit and robot"/);
+  assert.match(studio, /const runOrPause = async[\s\S]*?simulator\.pause\(\);[\s\S]*?await build\(true\)[\s\S]*?simulator\.run\(\)/);
+  assert.match(studio, /restoreProjectSnapshot\(historyRef\.current\[index\], projectRef\.current\)/);
+  assert.match(studio, /Live MuJoCo physics/);
+  assert.doesNotMatch(studio, /Static mechanical preview/);
+  assert.match(labStudioPage, /createRoboticsArmDemoProject\(\)/);
+  assert.match(demoProject, /robotics: structuredClone\(ARM_3DOF\)/);
+  assert.match(demoProject, /id: "servo_waist"/);
+  assert.match(demoProject, /id: "pot_waist"/);
+
+  // Pot fast path: pure helpers, silent simulator update, refs-only drag, single commit/cancel.
+  assert.match(studio, /potGestureRef = useRef<PotGesture \| null>\(null\)/);
+  assert.match(studio, /potOverridesRef = useRef<Record<string, number>>\(\{\}\)/);
+  assert.match(studio, /simulator\.updateProjectLive\(applyPotOverrides\(gesture\.baseProject, potOverridesRef\.current\)\)/);
+  const updatePotDrag = studio.match(/const updatePotDrag = \(componentId: string, requestedValue: number\) => \{[\s\S]*?\n  \};/)?.[0];
+  assert.ok(updatePotDrag, "updatePotDrag implementation should be present");
+  assert.match(updatePotDrag, /potOverridesRef\.current = \{ \[componentId\]: next \}/);
+  assert.match(updatePotDrag, /simulator\.updateProjectLive\(applyPotOverrides/);
+  assert.match(updatePotDrag, /ensurePotSimulationRunning\(\)/);
+  assert.doesNotMatch(updatePotDrag, /setProject|commitProject|setSnapshot|setSelectedIds|routeWorkerRef/);
+  const commitPotDrag = studio.match(/const commitPotDrag = \(componentId: string\) => \{[\s\S]*?\n  \};/)?.[0];
+  assert.ok(commitPotDrag, "commitPotDrag implementation should be present");
+  assert.match(commitPotDrag, /commitProject\(nextProject\)/);
+  assert.equal((commitPotDrag.match(/commitProject\(/g) ?? []).length, 1, "one Undo commit per gesture");
+  const cancelPotDrag = studio.match(/const cancelPotDrag = \(componentId: string\) => \{[\s\S]*?\n  \};/)?.[0];
+  assert.ok(cancelPotDrag, "cancelPotDrag implementation should be present");
+  assert.doesNotMatch(cancelPotDrag, /commitProject|setProject/);
+  assert.match(cancelPotDrag, /simulator\.updateProjectLive\(gesture\.baseProject\)/);
+  assert.match(studio, /nativePotWheelHandlerRef/);
+  assert.match(studio, /addEventListener\("wheel", onWheel, \{ passive: false \}\)/);
+  assert.match(studio, /if \(signature === lastWireRouteSignatureRef\.current\) return;/);
+  // Schematic pot dial control: DOM-direct dial/badge updates + keyboard/wheel/pointer wiring.
+  assert.match(studio, /className="pot-dial-control"[\s\S]*?role="slider"[\s\S]*?data-pot-control=\{component\.id\}/);
+  assert.match(studio, /const symbol = article\.querySelector<HTMLElement>\("\.schematic-symbol--potentiometer"\)/);
+  assert.match(studio, /symbol\.style\.setProperty\("--symbol-pot-value", `\$\{clamped\}%`\)/);
+  assert.match(studio, /badge\.setAttribute\("data-value", `\$\{clamped\}%`\)/);
+  assert.match(studio, /potOverridesRef/);
+  assert.match(studio, /useLayoutEffect\(\(\) => \{[\s\S]*?applyPotDomValue\(componentId, overrides\[componentId\]\)/);
+  assert.match(studio, /potPointerAngleDeg\(event\.clientX, event\.clientY, centerX, centerY\)/);
+  assert.match(studio, /potAngleDeltaDeg\(drag\.lastAngle, angle\)/);
+  assert.match(studio, /onDoubleClick=\{\(event\) => handlePotDoubleClick\(event, component\.id\)\}/);
+  assert.match(schematicCss, /\.pot-dial-control \{/);
+  assert.match(schematicCss, /\.pot-live-badge::after \{ content: attr\(data-value\); \}/);
+
+  // 3D Inputs overlay: native range per pot, auto-start via callbacks, Escape/wheel/dblclick, persisted collapse.
+  assert.match(potInputs, /ROBOT_POT_INPUTS_STORAGE_KEY = "cirkitra.robot-pot-inputs-collapsed\.v1"/);
+  assert.match(potInputs, /type="range"[\s\S]*?min=\{POT_MIN\}[\s\S]*?max=\{POT_MAX\}[\s\S]*?defaultValue=\{pot\.value\}/);
+  assert.match(potInputs, /aria-label=\{`\$\{pot\.label\} potentiometer`\}/);
+  assert.match(potInputs, /input\.addEventListener\("wheel", handleWheel, \{ passive: false \}\)/);
+  assert.match(potInputs, /if \(event\.key === "Escape"\)/);
+  assert.match(potInputs, /clearWheelTimer\(gesture\)/);
+  assert.match(potInputs, /applyDisplayValue\(POT_DEFAULT\)/);
+  assert.match(potInputs, /badgeRef\.current\.setAttribute\("data-value"/);
+  assert.match(viewerCss, /\.robot-pot-value::after \{ content: attr\(data-value\); \}/);
+  assert.match(viewerCss, /\.robot-inputs-panel \{/);
+  assert.match(viewerCss, /\.robot-drive-row \{/);
+
+  // Viewport circuit mode: shared lifecycle sync, drive sync, playback speed, input overlay, mutual collapse.
+  assert.match(viewport, /export interface RobotViewportLifecycle/);
+  assert.match(viewport, /lifecycle\?: RobotViewportLifecycle/);
+  assert.match(viewport, /drives\?: Record<string, \{ targetDeg: number; enabled: boolean \}>/);
+  assert.match(viewport, /bindings\?: Record<string, RobotJointBinding>/);
+  assert.match(viewport, /data-robot-control-mode=\{controlled \? "circuit" : "manual"\}/);
+  assert.match(viewport, /type: "setJointDrives", drives/);
+  assert.match(viewport, /type: "setPlaybackSpeed", speed: lifecycle\.playbackSpeed/);
+  assert.match(viewport, /sync\.resetToken !== lifecycle\.resetToken/);
+  assert.match(viewport, /RobotPotInputs/);
+  assert.match(viewport, /if \(!next\) \{\s*setInputsCollapsed\(true\)/);
+  assert.match(viewport, /if \(!next\) \{\s*setJointsCollapsed\(true\)/);
+  assert.match(viewport, /data-drive-joint=\{joint\.id\}/);
+  assert.match(viewport, /data-binding-status=\{bindingStatus\}/);
+  assert.match(viewport, /data-binding-status=\{bindingStatus \?\? ""\}/);
+  assert.match(viewport, /message\.forceUpdate === true/);
+
+  // Protocol + worker + session: per-joint drives, playback speed, force-update state.
+  assert.match(protocol, /type: "setJointDrives"/);
+  assert.match(protocol, /type: "setPlaybackSpeed"/);
+  assert.match(protocol, /forceUpdate\?: boolean/);
+  assert.match(worker, /session\.setJointDrives\(message\.drives\)/);
+  assert.match(worker, /elapsedSeconds = [^\n]*\* playbackSpeed/);
+  assert.match(worker, /playbackSpeed = validPlaybackSpeed\(message\.speed\)/);
+  assert.match(worker, /publishState\(undefined, true\)/);
+  assert.match(simulation, /setJointDrives\(drives: Record<string, RobotJointDriveInput>\)/);
+  assert.match(simulation, /enabled: this\.isJointEnabled\(joint\.jointId\)/);
+  assert.match(simulation, /joint\.actuator && this\.isJointEnabled\(joint\.jointId\) \? 1 : 0/);
+  assert.match(bindings, /status: "unwired"/);
+  assert.match(bindings, /status: "not-attached"/);
+  assert.match(bindings, /resolveServoPowered\(project, snapshot, component\) \? "active" : "unpowered"/);
+  assert.match(bindings, /status: "unbound"/);
+  assert.match(bindings, /actuator\.offsetDeg \+ actuator\.direction \* servoAngleDeg/);
+
+  const testScript = JSON.parse(packageJson).scripts.test;
+  assert.match(testScript, /lib\/circuit\/potentiometer\.test\.ts/);
+  assert.match(testScript, /lib\/robotics\/bindings\.test\.ts/);
+  assert.match(testScript, /lib\/simulator\/live-project\.test\.ts/);
 });

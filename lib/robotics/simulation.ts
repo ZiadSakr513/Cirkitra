@@ -21,9 +21,16 @@ export interface MujocoRuntime {
   mjtObj: { mjOBJ_BODY: { value: number } };
 }
 
+export interface RobotJointDriveInput {
+  targetDeg?: number;
+  enabled?: boolean;
+}
+
 export interface RobotPhysicsSessionOptions {
   servoPower?: boolean;
   targets?: Record<string, number>;
+  /** Per-joint torque enable + target drives (inactive joints stay limp). */
+  drives?: Record<string, RobotJointDriveInput>;
 }
 
 export interface RobotPhysicsSnapshot {
@@ -51,6 +58,7 @@ export class RobotPhysicsSession {
   private readonly runtime: MujocoRuntime;
   private readonly bodyMuJoCoIds: number[];
   private readonly targets = new Map<string, number>();
+  private readonly jointEnabled = new Map<string, boolean>();
   private servoPowerEnabled: boolean;
   private disposed = false;
 
@@ -79,6 +87,7 @@ export class RobotPhysicsSession {
       this.servoPowerEnabled = options.servoPower !== false;
       this.reset(true);
       if (options.targets) this.setTargets(options.targets);
+      if (options.drives) this.setJointDrives(options.drives);
     } catch (error) {
       try {
         data?.delete();
@@ -111,6 +120,32 @@ export class RobotPhysicsSession {
 
   setTarget(jointId: string, targetDeg: number): void {
     this.setTargets({ [jointId]: targetDeg });
+  }
+
+  /**
+   * Apply circuit/coupled joint drives. Each joint's torque is enabled only
+   * while its drive is active; joints omitted from the map keep their state.
+   */
+  setJointDrives(drives: Record<string, RobotJointDriveInput>): void {
+    this.assertAlive();
+    for (const joint of this.metadata.joints) {
+      if (!joint.actuator) continue;
+      const drive = drives[joint.jointId];
+      if (!drive) continue;
+      if (typeof drive.targetDeg === "number" && Number.isFinite(drive.targetDeg)) {
+        this.targets.set(
+          joint.jointId,
+          clampNumber(drive.targetDeg, joint.limitsDeg.minDeg, joint.limitsDeg.maxDeg),
+        );
+      }
+      if (typeof drive.enabled === "boolean") {
+        this.jointEnabled.set(joint.jointId, drive.enabled);
+      }
+    }
+  }
+
+  isJointEnabled(jointId: string): boolean {
+    return this.servoPowerEnabled && (this.jointEnabled.get(jointId) ?? true);
   }
 
   setServoPower(enabled: boolean): void {
@@ -158,7 +193,7 @@ export class RobotPhysicsSession {
         targetDeg,
         maxTorqueNm: actuator.servo.maxTorqueNm,
         noLoadSpeedDegPerSec: actuator.servo.noLoadSpeedDegPerSec,
-        enabled: this.servoPowerEnabled,
+        enabled: this.isJointEnabled(joint.jointId),
       });
     }
     this.runtime.mj_step(this.model, this.data);
@@ -198,7 +233,7 @@ export class RobotPhysicsSession {
       buffer[out] = this.data.qpos[joint.qposIndex];
       buffer[out + 1] = degreesToRadians(targetDeg);
       buffer[out + 2] = joint.actuator ? this.data.ctrl[joint.actuator.actuatorIndex] : 0;
-      buffer[out + 3] = joint.actuator && this.servoPowerEnabled ? 1 : 0;
+      buffer[out + 3] = joint.actuator && this.isJointEnabled(joint.jointId) ? 1 : 0;
     }
   }
 

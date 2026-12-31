@@ -574,6 +574,37 @@
 .hardware-board-artwork { position:absolute; inset:0; width:100%; height:100%; overflow:visible; pointer-events:none; }
 .hardware-part-artwork--preview { position:relative; inset:auto; display:block; width:100%; height:100%; }
 .hardware-part-artwork--running .hardware-artwork__rotor.is-energized { animation-play-state:running; }
+.pot-dial-control {
+  position: absolute;
+  z-index: 10;
+  top: 16px;
+  left: 22px;
+  width: 62px;
+  height: 62px;
+  border-radius: 50%;
+  outline: none;
+  cursor: grab;
+  touch-action: none;
+}
+.pot-dial-control:active { cursor: grabbing; }
+.pot-dial-control:focus-visible { box-shadow: 0 0 0 2px #42d7bd99; }
+.pot-live-badge {
+  position: absolute;
+  bottom: -13px;
+  left: 50%;
+  padding: 1px 5px;
+  border: 1px solid #2e4256;
+  border-radius: 4px;
+  background: #0b1118e8;
+  color: var(--teal);
+  font: 8px/1.25 var(--font-mono);
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translateX(-50%);
+}
+.pot-live-badge::after { content: attr(data-value); }
+.pot-dial-control:focus-visible .pot-live-badge { border-color: var(--teal); color: #e6fffb; }
+
 .schematic-pin-layer { position:absolute; z-index:8; inset:0; pointer-events:none; }
 .schematic-pin-layer .schematic-pin { pointer-events:auto; }
 .schematic-pin-group.has-hardware-artwork .schematic-pin { z-index:9; }

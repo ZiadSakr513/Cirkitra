@@ -236,6 +236,49 @@ test("unactuated passive joints receive no torque and still step finitely", () =
   }
 });
 
+test("joint drives disable torque per joint and re-enable toward their targets", () => {
+  const session = new RobotPhysicsSession(runtime, ARM_3DOF);
+  try {
+    stepFor(session, 0.2);
+    const initial = session.getSnapshot();
+    assert.equal(initial.joints.shoulder.enabled, true);
+    assert.equal(initial.joints.elbow.enabled, true);
+
+    session.setJointDrives({
+      shoulder: { targetDeg: 0, enabled: false },
+      elbow: { targetDeg: 90, enabled: false },
+    });
+    stepFor(session, 0.3);
+    const limp = session.getSnapshot();
+    assert.equal(limp.servoPower, true, "master power stays on while individual joints are inactive");
+    assert.equal(session.isJointEnabled("shoulder"), false);
+    assert.equal(session.isJointEnabled("waist"), true);
+    assert.equal(limp.joints.shoulder.enabled, false);
+    assert.equal(limp.joints.shoulder.torqueNm, 0);
+    assert.equal(limp.joints.elbow.enabled, false);
+    assert.equal(limp.joints.elbow.torqueNm, 0);
+    assert.equal(limp.joints.waist.enabled, true);
+    assert.ok(Math.abs(limp.joints.shoulder.angleDeg) > 5, "inactive shoulder should sag under gravity");
+
+    session.setJointDrives({
+      shoulder: { targetDeg: 0, enabled: true },
+      elbow: { targetDeg: 90, enabled: true },
+    });
+    stepFor(session, 1.2);
+    const recovered = session.getSnapshot();
+    assert.equal(recovered.joints.shoulder.enabled, true);
+    assert.equal(recovered.joints.elbow.enabled, true);
+    assert.ok(Math.abs(recovered.joints.shoulder.angleDeg) < 5, `shoulder should hold again, got ${recovered.joints.shoulder.angleDeg}`);
+    assert.ok(Number.isFinite(recovered.joints.shoulder.torqueNm));
+    assert.ok(Math.abs(recovered.joints.shoulder.torqueNm) > 0);
+
+    session.setJointDrives({ shoulder: { targetDeg: 999 } });
+    assert.equal(session.getTarget("shoulder"), 100, "drive targets still clamp to joint limits");
+  } finally {
+    session.dispose();
+  }
+});
+
 test("targets clamp to joint limits, buffers are size-checked, and disposal is guarded", () => {
   const session = new RobotPhysicsSession(runtime, ARM_3DOF, {
     targets: { shoulder: 999, elbow: -999 },

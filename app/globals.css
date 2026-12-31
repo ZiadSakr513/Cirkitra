@@ -1573,6 +1573,58 @@ body.resizing-row * {
 .robot-target-row output { font: 9px var(--font-mono); color: var(--teal); }
 .robot-target-row input[type="range"] { display: block; width: 100%; min-width: 0; height: 12px; margin: 0; accent-color: var(--teal); cursor: pointer; }
 .robot-physics-empty { margin: 0; color: var(--muted); font-size: 10px; line-height: 1.45; }
+.robot-drive-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.robot-drive-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #0f1722;
+  color: #b9c7d4;
+  font-size: 9px;
+  line-height: 1.3;
+}
+.robot-drive-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.robot-drive-status { flex: none; font-size: 8px; font-weight: 650; letter-spacing: .02em; white-space: nowrap; }
+.robot-drive-status.active { color: #7fe3cf; }
+.robot-drive-status.unpowered,
+.robot-drive-status.unbound { color: #f6a37a; }
+.robot-drive-status.unwired,
+.robot-drive-status.not-attached { color: #f3cf7a; }
+.robot-inputs-panel {
+  position: absolute;
+  z-index: 3;
+  top: 62px;
+  right: 12px;
+  display: flex;
+  flex-direction: column;
+  width: min(178px, 46%);
+  min-width: 0;
+  min-height: 0;
+  max-height: calc(100% - 112px);
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 7px 9px;
+  border: 1px solid var(--line-soft);
+  border-radius: 8px;
+  background: #0b1118e0;
+  backdrop-filter: blur(4px);
+}
+.robot-inputs-panel.is-collapsed { top: 44px; width: auto; max-width: min(190px, 52%); overflow: hidden; padding: 7px 8px; }
+.robot-inputs-head { margin-bottom: 5px; }
+.robot-inputs-panel.is-collapsed .robot-inputs-head { margin-bottom: 0; }
+.robot-inputs-head .robot-joint-summary { flex: 1; }
+.robot-pot-list { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.robot-pot-row { display: flex; flex-direction: column; gap: 0; min-width: 0; cursor: pointer; }
+.robot-pot-row-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; color: #b9c7d4; font-size: 9px; line-height: 1.2; }
+.robot-pot-row-head > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.robot-pot-value { font: 9px var(--font-mono); color: var(--teal); }
+.robot-pot-value::after { content: attr(data-value); }
+.robot-pot-row input[type="range"] { display: block; width: 100%; min-width: 0; height: 12px; margin: 0; accent-color: var(--teal); cursor: pointer; touch-action: none; }
 .robot-settings-toggle {
   align-self: flex-start;
   padding: 0;
@@ -1618,6 +1670,8 @@ body.resizing-row * {
   .robot-joint-panel.is-collapsed { width: auto; max-width: min(210px, 56%); }
   .robot-physics-panel { top: 62px; left: 10px; width: min(190px, 46%); max-height: calc(100% - 116px); }
   .robot-physics-panel.is-collapsed { width: auto; max-width: min(190px, 46%); }
+  .robot-inputs-panel { top: 62px; right: 10px; width: min(170px, 44%); max-height: calc(100% - 112px); }
+  .robot-inputs-panel.is-collapsed { width: auto; max-width: min(180px, 52%); }
   .robot-setting-row { grid-template-columns: minmax(0, 1fr) 64px; }
 }
 @container schematic (max-width: 540px) {
@@ -1627,6 +1681,8 @@ body.resizing-row * {
   .robot-caption span { font-size: 8px; }
   .robot-physics-panel { width: min(184px, 44%); }
   .robot-physics-panel.is-collapsed { max-width: min(184px, 44%); }
+  .robot-inputs-panel { width: min(160px, 44%); }
+  .robot-inputs-panel.is-collapsed { max-width: min(170px, 52%); }
   .robot-joint-panel { width: min(186px, 48%); }
   .robot-joint-panel.is-collapsed { max-width: min(210px, 56%); }
 }
@@ -1643,4 +1699,6 @@ body.resizing-row * {
   .robot-joint-panel.is-collapsed { width: auto; max-width: min(210px, 56%); }
   .robot-physics-panel { width: min(184px, 44%); }
   .robot-physics-panel.is-collapsed { width: auto; max-width: min(184px, 44%); }
+  .robot-inputs-panel { width: min(160px, 44%); }
+  .robot-inputs-panel.is-collapsed { width: auto; max-width: min(170px, 52%); }
 }

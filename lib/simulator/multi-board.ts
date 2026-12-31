@@ -6,6 +6,23 @@ import { DeviceWiring } from "./device-wiring.ts";
 import { ArduinoSimulator } from "./engine.ts";
 import type { ArduinoSimulatorOptions, SimulatorDiagnostic, SimulatorListener, SimulatorSnapshot } from "./types.ts";
 
+function liveTopologySignature(project: CircuitProject): string {
+  return JSON.stringify([
+    project.board,
+    project.activeBoardId ?? null,
+    project.code,
+    project.programs ?? null,
+    project.components.map((component) => [component.id, component.type]),
+    project.connections.map((connection) => [
+      connection.id,
+      connection.from.componentId,
+      connection.from.pin,
+      connection.to.componentId,
+      connection.to.pin,
+    ]),
+  ]);
+}
+
 /** Runs each placed controller on its own interpreter while sharing circuit wiring. */
 export class MultiBoardSimulator {
   private project?: CircuitProject;
@@ -49,6 +66,21 @@ export class MultiBoardSimulator {
     this.syncI2cPeers();
     this.reconcileNetwork();
     this.publish();
+  }
+
+  /**
+   * Silent live property update used by interactive controls while dragging:
+   * no reset and no listener publish. Topology/program changes fall back to
+   * attachProject().
+   */
+  updateProjectLive(project: CircuitProject) {
+    if (project === this.project) return;
+    if (!this.project || liveTopologySignature(this.project) !== liveTopologySignature(project)) {
+      this.attachProject(project);
+      return;
+    }
+    this.project = project;
+    for (const runtime of this.runtimes.values()) runtime.updateProjectLive(project);
   }
 
   selectBoard(boardComponentId: string): SimulatorSnapshot {

@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from "react";
@@ -70,7 +71,21 @@ import { createClient as createSupabaseClient } from "../lib/supabase/client";
 import { serializeJson } from "../lib/supabase/database.types";
 import { signOutFromCirkitra } from "../lib/firebase/session-client";
 import { ARM_4DOF_GRIPPER as DEV_ROBOT_FIXTURE } from "../lib/robotics/fixtures.ts";
+import { resolveRobotJointDrives } from "../lib/robotics/bindings.ts";
 import { safeParseRoboticsProject, type RoboticsProject } from "../lib/robotics/schema.ts";
+import {
+  POT_DEFAULT,
+  applyPotOverrides,
+  clampPotValue,
+  effectivePotValue,
+  potAngleDeltaDeg,
+  potKeyAbsolute,
+  potKeyDelta,
+  potPointerAngleDeg,
+  potValueFromAngleDrag,
+  potWheelDelta,
+  setPotValue,
+} from "../lib/circuit/potentiometer.ts";
 
 const RobotViewport = dynamic(() => import("./robot-viewport"), {
   ssr: false,
@@ -105,6 +120,22 @@ type PanelResizeState = {
 };
 type CanvasTool = "select" | "pan";
 type MobilePanel = "library" | "assistant" | null;
+type PotGesture = {
+  componentId: string;
+  baseProject: CircuitProject;
+  originalValue: number;
+  value: number;
+  autoStarted: boolean;
+};
+type SchematicPotDrag = {
+  componentId: string;
+  pointerId: number;
+  centerX: number;
+  centerY: number;
+  lastAngle: number;
+  accumulatedDelta: number;
+  moved: boolean;
+};
 type GenerationProgress = { stage: string; detail?: string; progress?: { completed: number; total: number } };
 type GenerationEnvelope = { kind?: "chat" | "mode-clarification"; reply?: string; message?: string; options?: string[]; project?: unknown; explanation?: string; assumptions?: string[]; warnings?: string[]; generationMode?: "create" | "edit"; model?: unknown; error?: { code?: string; message?: string; retryable?: boolean; details?: string[] } };
 type MarqueeState = {
@@ -282,6 +313,21 @@ function deepClone(project: CircuitProject): CircuitProject {
   return JSON.parse(JSON.stringify(project)) as CircuitProject;
 }
 
+function restoreProjectSnapshot(target: CircuitProject, current: CircuitProject): CircuitProject {
+  const restored = deepClone(target);
+  // Preserve the robot model identity across sketch/circuit undo-redo so the
+  // 3D worker keeps its live physics state; a robot geometry change still
+  // recompiles and resets physics.
+  if (
+    restored.robotics &&
+    current.robotics &&
+    JSON.stringify(restored.robotics) === JSON.stringify(current.robotics)
+  ) {
+    restored.robotics = current.robotics;
+  }
+  return restored;
+}
+
 function statusLabel(snapshot: SimulatorSnapshot) {
   if (snapshot.status === "running") return "Simulation running";
   if (snapshot.status === "paused") return "Simulation paused";
@@ -456,6 +502,14 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const [snapshot, setSnapshot] = useState<SimulatorSnapshot>(() => simulator.getSnapshot());
   const [workspaceView, setWorkspaceView] = useState<"schematic" | "robot">("schematic");
   const [robotViewportStatus, setRobotViewportStatus] = useState<RobotViewportStatus>("loading");
+  const [robotResetToken, setRobotResetToken] = useState(0);
+  const potGestureRef = useRef<PotGesture | null>(null);
+  const potOverridesRef = useRef<Record<string, number>>({});
+  const potKeyGestureRef = useRef<string | null>(null);
+  const schematicPotDragRef = useRef<SchematicPotDrag | null>(null);
+  const schematicPotWheelRef = useRef<{ componentId: string; timer: number } | null>(null);
+  const nativePotWheelHandlerRef = useRef<((event: { deltaY: number; shiftKey: boolean }, componentId: string) => void) | null>(null);
+  const lastWireRouteSignatureRef = useRef("");
   const devRobotPreview = process.env.NEXT_PUBLIC_ROBOTICS_DEV_PREVIEW === "1" && process.env.NODE_ENV !== "production";
   const parsedRobotics = useMemo(
     () => (project.robotics ? safeParseRoboticsProject(project.robotics) : null),
@@ -463,6 +517,42 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   );
   const robotModel = parsedRobotics?.success ? parsedRobotics.data : devRobotPreview ? DEV_ROBOT_FIXTURE : null;
   const showRobotView = workspaceView === "robot" && robotModel !== null;
+
+  function applyPotDomValue(componentId: string, value: number): void {
+    const root = viewportRef.current;
+    if (!root) return;
+    const escaped = componentId.replace(/["\\]/g, "\\$&");
+    const article = root.querySelector<HTMLElement>(`[data-pot-component-id="${escaped}"]`);
+    if (!article) return;
+    const clamped = clampPotValue(value);
+    const symbol = article.querySelector<HTMLElement>(".schematic-symbol--potentiometer");
+    if (symbol) symbol.style.setProperty("--symbol-pot-value", `${clamped}%`);
+    const badge = article.querySelector<HTMLElement>("[data-pot-badge]");
+    if (badge) badge.setAttribute("data-value", `${clamped}%`);
+    const control = article.querySelector<HTMLElement>("[data-pot-control]");
+    if (control) control.setAttribute("aria-valuenow", String(clamped));
+  }
+
+  // Keeps direct-DOM live pot values in place when a simulator snapshot
+  // re-renders the schematic mid-drag (React would otherwise restore the
+  // committed property value).
+  useLayoutEffect(() => {
+    const overrides = potOverridesRef.current;
+    for (const componentId of Object.keys(overrides)) {
+      applyPotDomValue(componentId, overrides[componentId]);
+    }
+  });
+
+  useEffect(() => () => {
+    const wheel = schematicPotWheelRef.current;
+    if (wheel) window.clearTimeout(wheel.timer);
+    const gesture = potGestureRef.current;
+    if (gesture) {
+      potGestureRef.current = null;
+      potOverridesRef.current = {};
+      simulator.updateProjectLive(gesture.baseProject);
+    }
+  }, [simulator]);
 
   useEffect(() => {
     projectRef.current = project;
@@ -871,14 +961,14 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     if (historyIndex <= 0) return;
     const index = historyIndex - 1;
     setHistoryIndex(index);
-    setProject(deepClone(historyRef.current[index]));
+    setProject(restoreProjectSnapshot(historyRef.current[index], projectRef.current));
   }, [historyIndex]);
 
   const redo = useCallback(() => {
     if (historyIndex >= historyLength - 1) return;
     const index = historyIndex + 1;
     setHistoryIndex(index);
-    setProject(deepClone(historyRef.current[index]));
+    setProject(restoreProjectSnapshot(historyRef.current[index], projectRef.current));
   }, [historyIndex, historyLength]);
 
   const removeComponent = useCallback((componentId: string) => {
@@ -961,6 +1051,20 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     () => resolveBuzzerCircuitBindings(circuitProject),
     [circuitProject],
   );
+  const robotBindings = useMemo(
+    () => (robotModel ? resolveRobotJointDrives(robotModel, circuitProject, snapshot) : null),
+    [robotModel, circuitProject, snapshot],
+  );
+  const robotPotentiometers = useMemo(
+    () => project.components
+      .filter((component) => component.type === "potentiometer")
+      .map((component) => ({
+        id: component.id,
+        label: component.label,
+        value: effectivePotValue(component),
+      })),
+    [project.components],
+  );
   
   const circuitMessages = useMemo<CompileMessage[]>(() => {
     const diagnostics = [...solveCircuit(circuitProject, snapshot).diagnostics, ...snapshot.diagnostics]
@@ -1024,11 +1128,14 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   useLayoutEffect(() => {
     const request = { wires: wireRouteInputs, components: wireRouteComponents };
     latestWireRequestRef.current = request;
+    const signature = JSON.stringify(request);
+    if (signature === lastWireRouteSignatureRef.current) return;
     const worker = routeWorkerRef.current;
-    const requestId = ++routeRequestIdRef.current;
     if (!worker) return;
+    const requestId = ++routeRequestIdRef.current;
     try {
       worker.postMessage({ requestId, ...request });
+      lastWireRouteSignatureRef.current = signature;
     } catch (error) {
       console.error("Could not send the wire-routing request.", error);
       window.setTimeout(() => setWireRoutingError("Wire routes could not refresh. Refresh to retry."), 0);
@@ -1071,6 +1178,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       const requestId = ++routeRequestIdRef.current;
       try {
         worker.postMessage({ requestId, ...request });
+        lastWireRouteSignatureRef.current = JSON.stringify(request);
       } catch (error) {
         console.error("Could not send the wire-routing request.", error);
         window.setTimeout(() => setWireRoutingError("Wire routes could not refresh. Refresh to retry."), 0);
@@ -1352,6 +1460,269 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     else simulator.run();
   };
 
+  const resetSimulation = () => {
+    simulator.reset();
+    setRobotResetToken((value) => value + 1);
+  };
+
+  const ensurePotSimulationRunning = () => {
+    const status = simulator.getSnapshot().status;
+    if (status !== "idle") return;
+    if (buildState === "error") return;
+    if (buildState === "ready" && simulator.getSource() === projectRef.current.code) {
+      simulator.run();
+    } else {
+      void build(true);
+    }
+  };
+
+  const beginPotDrag = (componentId: string): number | null => {
+    const existing = potGestureRef.current;
+    if (existing) {
+      if (existing.componentId === componentId) return existing.originalValue;
+      const wheel = schematicPotWheelRef.current;
+      if (wheel) window.clearTimeout(wheel.timer);
+      schematicPotWheelRef.current = null;
+      potKeyGestureRef.current = null;
+      potGestureRef.current = null;
+      potOverridesRef.current = {};
+      simulator.updateProjectLive(existing.baseProject);
+    }
+    const baseProject = projectRef.current;
+    const component = baseProject.components.find((candidate) =>
+      candidate.id === componentId && candidate.type === "potentiometer");
+    if (!component) return null;
+    const originalValue = clampPotValue(component.properties?.value, POT_DEFAULT);
+    potGestureRef.current = {
+      componentId,
+      baseProject,
+      originalValue,
+      value: originalValue,
+      autoStarted: false,
+    };
+    potOverridesRef.current = { [componentId]: originalValue };
+    return originalValue;
+  };
+
+  const updatePotDrag = (componentId: string, requestedValue: number) => {
+    const gesture = potGestureRef.current;
+    if (!gesture || gesture.componentId !== componentId) return;
+    const next = setPotValue(gesture.value, requestedValue);
+    if (next === gesture.value) return;
+    gesture.value = next;
+    potOverridesRef.current = { [componentId]: next };
+    simulator.updateProjectLive(applyPotOverrides(gesture.baseProject, potOverridesRef.current));
+    if (!gesture.autoStarted) {
+      gesture.autoStarted = true;
+      ensurePotSimulationRunning();
+    }
+    applyPotDomValue(componentId, next);
+  };
+
+  const commitPotDrag = (componentId: string) => {
+    const gesture = potGestureRef.current;
+    if (!gesture || gesture.componentId !== componentId) return;
+    const wheel = schematicPotWheelRef.current;
+    if (wheel && wheel.componentId === componentId) window.clearTimeout(wheel.timer);
+    schematicPotWheelRef.current = null;
+    if (potKeyGestureRef.current === componentId) potKeyGestureRef.current = null;
+    potGestureRef.current = null;
+    potOverridesRef.current = {};
+    if (gesture.value === gesture.originalValue) {
+      simulator.updateProjectLive(gesture.baseProject);
+      return;
+    }
+    const nextProject = applyPotOverrides(gesture.baseProject, { [componentId]: gesture.value });
+    simulator.updateProjectLive(nextProject);
+    commitProject(nextProject);
+  };
+
+  const cancelPotDrag = (componentId: string) => {
+    const gesture = potGestureRef.current;
+    if (!gesture || gesture.componentId !== componentId) return;
+    const wheel = schematicPotWheelRef.current;
+    if (wheel && wheel.componentId === componentId) window.clearTimeout(wheel.timer);
+    schematicPotWheelRef.current = null;
+    if (potKeyGestureRef.current === componentId) potKeyGestureRef.current = null;
+    potGestureRef.current = null;
+    potOverridesRef.current = {};
+    simulator.updateProjectLive(gesture.baseProject);
+    applyPotDomValue(componentId, gesture.originalValue);
+  };
+
+  const handlePotKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>, componentId: string) => {
+    if (event.key === "Escape") {
+      const active = potGestureRef.current?.componentId === componentId
+        || schematicPotWheelRef.current?.componentId === componentId
+        || potKeyGestureRef.current === componentId
+        || schematicPotDragRef.current?.componentId === componentId;
+      if (active) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (schematicPotDragRef.current?.componentId === componentId) {
+          schematicPotDragRef.current = null;
+        }
+        cancelPotDrag(componentId);
+      }
+      return;
+    }
+    const absolute = potKeyAbsolute(event.key);
+    const delta = potKeyDelta(event.key, event.shiftKey);
+    if (absolute === null && delta === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!potGestureRef.current || potGestureRef.current.componentId !== componentId) {
+      if (beginPotDrag(componentId) === null) return;
+    }
+    const wheel = schematicPotWheelRef.current;
+    if (wheel && wheel.componentId === componentId) {
+      window.clearTimeout(wheel.timer);
+      schematicPotWheelRef.current = null;
+    }
+    const gesture = potGestureRef.current;
+    if (!gesture) return;
+    potKeyGestureRef.current = componentId;
+    const next = absolute !== null ? setPotValue(gesture.value, absolute) : setPotValue(gesture.value, gesture.value + delta!);
+    updatePotDrag(componentId, next);
+  };
+
+  const handlePotKeyUp = (event: ReactKeyboardEvent<HTMLDivElement>, componentId: string) => {
+    if (potKeyAbsolute(event.key) === null && potKeyDelta(event.key, event.shiftKey) === null) return;
+    if (potKeyGestureRef.current !== componentId) return;
+    commitPotDrag(componentId);
+  };
+
+  const handlePotBlur = (componentId: string) => {
+    if (potKeyGestureRef.current !== componentId) return;
+    commitPotDrag(componentId);
+  };
+
+  const handlePotWheel = (event: { deltaY: number; shiftKey: boolean }, componentId: string) => {
+    if (event.deltaY === 0) return;
+    if (!potGestureRef.current || potGestureRef.current.componentId !== componentId) {
+      if (beginPotDrag(componentId) === null) return;
+    }
+    const gesture = potGestureRef.current;
+    if (!gesture) return;
+    const next = setPotValue(gesture.value, gesture.value + potWheelDelta(event.deltaY, event.shiftKey));
+    if (next !== gesture.value) updatePotDrag(componentId, next);
+    const existing = schematicPotWheelRef.current;
+    if (existing) window.clearTimeout(existing.timer);
+    const timer = window.setTimeout(() => {
+      const active = schematicPotWheelRef.current;
+      if (active?.componentId === componentId) schematicPotWheelRef.current = null;
+      if (potKeyGestureRef.current === componentId) return;
+      commitPotDrag(componentId);
+    }, 260);
+    schematicPotWheelRef.current = { componentId, timer };
+  };
+
+  const handlePotPointerDown = (event: ReactPointerEvent<HTMLDivElement>, componentId: string) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (beginPotDrag(componentId) === null) return;
+    const control = event.currentTarget;
+    control.focus({ preventScroll: true });
+    const wheel = schematicPotWheelRef.current;
+    if (wheel && wheel.componentId === componentId) {
+      window.clearTimeout(wheel.timer);
+      schematicPotWheelRef.current = null;
+    }
+    const dial = control.closest("article")?.querySelector<HTMLElement>(".symbol-pot__case") ?? control;
+    const rect = dial.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    schematicPotDragRef.current = {
+      componentId,
+      pointerId: event.pointerId,
+      centerX,
+      centerY,
+      lastAngle: potPointerAngleDeg(event.clientX, event.clientY, centerX, centerY),
+      accumulatedDelta: 0,
+      moved: false,
+    };
+    try {
+      control.setPointerCapture?.(event.pointerId);
+    } catch {
+      // synthetic or already-released pointers cannot be captured
+    }
+  };
+
+  const handlePotPointerMove = (event: ReactPointerEvent<HTMLDivElement>, componentId: string) => {
+    const drag = schematicPotDragRef.current;
+    if (!drag || drag.componentId !== componentId || drag.pointerId !== event.pointerId) return;
+    const gesture = potGestureRef.current;
+    if (!gesture || gesture.componentId !== componentId) return;
+    const angle = potPointerAngleDeg(event.clientX, event.clientY, drag.centerX, drag.centerY);
+    const delta = potAngleDeltaDeg(drag.lastAngle, angle);
+    drag.lastAngle = angle;
+    drag.accumulatedDelta += delta;
+    const next = potValueFromAngleDrag(gesture.originalValue, drag.accumulatedDelta);
+    if (next !== gesture.value) {
+      drag.moved = true;
+      updatePotDrag(componentId, next);
+    }
+  };
+
+  const handlePotPointerEnd = (event: ReactPointerEvent<HTMLDivElement>, componentId: string, canceled: boolean) => {
+    const drag = schematicPotDragRef.current;
+    if (!drag || drag.componentId !== componentId || drag.pointerId !== event.pointerId) return;
+    schematicPotDragRef.current = null;
+    try {
+      event.currentTarget.releasePointerCapture?.(event.pointerId);
+    } catch {
+      // pointer capture may already be released
+    }
+    if (!canceled && drag.moved) commitPotDrag(componentId);
+    else cancelPotDrag(componentId);
+  };
+
+  const handlePotDoubleClick = (event: ReactMouseEvent<HTMLDivElement>, componentId: string) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const wheel = schematicPotWheelRef.current;
+    if (wheel) window.clearTimeout(wheel.timer);
+    schematicPotWheelRef.current = null;
+    if (beginPotDrag(componentId) === null) return;
+    updatePotDrag(componentId, POT_DEFAULT);
+    commitPotDrag(componentId);
+  };
+
+  // Native non-passive wheel delegation for schematic pot dials so a wheel
+  // adjusts the value without zooming the canvas or scrolling the page.
+  useEffect(() => {
+    nativePotWheelHandlerRef.current = handlePotWheel;
+  });
+  useEffect(() => {
+    const root = viewportRef.current;
+    if (!root) return;
+    const onWheel = (event: WheelEvent) => {
+      const control = (event.target as Element | null)?.closest?.("[data-pot-control]") as HTMLElement | null;
+      if (!control) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const componentId = control.getAttribute("data-pot-control");
+      if (componentId) nativePotWheelHandlerRef.current?.(event, componentId);
+    };
+    root.addEventListener("wheel", onWheel, { passive: false });
+    return () => root.removeEventListener("wheel", onWheel);
+  }, [showRobotView]);
+
+  const robotLifecycle = {
+    running: snapshot.status === "running" && buildState !== "error",
+    playbackSpeed: snapshot.speed,
+    resetToken: robotResetToken,
+    onToggleRunning: () => { void runOrPause(); },
+    onResetPose: resetSimulation,
+  };
+  const robotPotHandlers = {
+    begin: beginPotDrag,
+    update: updatePotDrag,
+    commit: commitPotDrag,
+    cancel: cancelPotDrag,
+  };
+
   const submitPrompt = async (
     value = prompt,
     retry = false,
@@ -1627,7 +1998,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
           <div className="canvas-toolbar">
             {showRobotView ? (
               <div className="tool-group robot-tool-group">
-                <span className="robot-tool-group-note">Static mechanical preview</span>
+                <span className="robot-tool-group-note">Live MuJoCo physics</span>
               </div>
             ) : (
               <div className="tool-group">
@@ -1688,6 +2059,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 model={robotModel}
                 onViewportStatus={setRobotViewportStatus}
                 onModelCommit={commitRobotModel}
+                lifecycle={robotLifecycle}
+                drives={robotBindings?.drives}
+                bindings={robotBindings?.joints}
+                potentiometers={robotPotentiometers}
+                potHandlers={robotPotHandlers}
               />
             </div>
           ) : (
@@ -1791,6 +2167,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                   ? isBuzzerOn
                   : (electricalState?.powered ?? isLedOn) || Boolean(servoState?.attached) || Boolean(lcdState) || Boolean(electricalState?.powered);
                 
+                const potValue = component.type === "potentiometer" ? clampPotValue(component.properties?.value, POT_DEFAULT) : null;
                 // Apply CSS transform during drag - GPU accelerated, no wire recalc!
                 const isDragging = dragState?.id === component.id;
                 
@@ -1798,6 +2175,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                   <article
                     key={component.id}
                     className={`circuit-node schematic-component schematic-pin-group component-${component.type} ${isBoardType(component.type) ? "is-board-component" : ""} ${hasHardwareArtwork(component.type) ? "has-hardware-artwork" : ""} ${isSelected ? "selected" : ""} ${isPowered ? "powered" : ""} ${isDragging ? "dragging" : ""}`}
+                    data-pot-component-id={component.type === "potentiometer" ? component.id : undefined}
                     style={{ 
                       left: component.x, 
                       top: component.y, 
@@ -1811,6 +2189,30 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                   >
                     <div className="symbol-caption"><strong>{component.label}</strong><small>{component.type === "arduino-uno" ? "ARDUINO UNO R3" : definition?.displayName}</small></div>
                     <SchematicSymbol type={component.type} properties={symbolProperties} powered={isPowered || isBoardType(component.type)} simulationStatus={snapshot.status} playbackSpeed={snapshot.speed} zoom={zoom} />
+                    {component.type === "potentiometer" && potValue !== null && (
+                      <div
+                        className="pot-dial-control"
+                        role="slider"
+                        aria-label={`${component.label} potentiometer`}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={potValue}
+                        tabIndex={0}
+                        data-pot-control={component.id}
+                        data-pot-dial={component.id}
+                        title="Drag around the dial, use arrow keys or the mouse wheel; double-click resets to 50%"
+                        onPointerDown={(event) => handlePotPointerDown(event, component.id)}
+                        onPointerMove={(event) => handlePotPointerMove(event, component.id)}
+                        onPointerUp={(event) => handlePotPointerEnd(event, component.id, false)}
+                        onPointerCancel={(event) => handlePotPointerEnd(event, component.id, true)}
+                        onKeyDown={(event) => handlePotKeyDown(event, component.id)}
+                        onKeyUp={(event) => handlePotKeyUp(event, component.id)}
+                        onBlur={() => handlePotBlur(component.id)}
+                        onDoubleClick={(event) => handlePotDoubleClick(event, component.id)}
+                      >
+                        <output className="pot-live-badge" data-pot-badge={component.id} data-value={`${potValue}%`} />
+                      </div>
+                    )}
                     {(() => { const isBoard = isBoardType(component.type); const hasArtwork = hasHardwareArtwork(component.type); const showLabels = !definition?.symbol || isBoard || hasArtwork; return <div className="schematic-pin-layer">
                     {definition?.pins.map((pin) => {
                         const localPoint = pinPosition({ ...component, x: 0, y: 0, rotation: 0 }, pin.id, definition);
@@ -2121,7 +2523,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
           <div className="simulation-controls">
             <span className={`sim-status ${snapshot.status}`}><i></i>{statusLabel(snapshot)}</span>
             <label>Speed<select value={snapshot.speed} onChange={(event) => simulator.setSpeed(Number(event.target.value))}><option value="0.5">0.5×</option><option value="1">1×</option><option value="2">2×</option><option value="5">5×</option></select></label>
-            <button className="control-button" onClick={() => simulator.reset()} title="Reset">↺</button>
+            <button className="control-button" onClick={resetSimulation} title="Reset circuit and robot">↺</button>
             <button className="control-button" onClick={() => simulator.step()} title="Step">↦</button>
             <button className={`run-button ${snapshot.status === "running" ? "pause" : ""}`} onClick={runOrPause}>{snapshot.status === "running" ? "Ⅱ  Pause" : "▶  Run simulation"}</button>
             <button className="drawer-toggle" onClick={() => setBottomOpen((open) => !open)}>{bottomOpen ? "⌄" : "⌃"}</button>

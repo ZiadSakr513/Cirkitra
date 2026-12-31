@@ -22,19 +22,26 @@ const scope = self as unknown as WorkerScope;
 const TICK_INTERVAL_MS = 4;
 const REPORT_INTERVAL_MS = 16;
 const MAX_ELAPSED_SECONDS = 0.05;
-const MAX_STEPS_PER_TICK = 100;
+const MAX_STEPS_PER_TICK = 250;
 
 type MujocoModule = Awaited<ReturnType<typeof loadMujoco>>;
 
 let mujoco: MujocoModule | null = null;
 let session: RobotPhysicsSession | null = null;
 let running = false;
+let playbackSpeed = 1;
 let timerId: ReturnType<typeof setTimeout> | null = null;
 let previousTickAt = 0;
 let previousReportAt = 0;
 let accumulator = 0;
 let stepsSinceReport = 0;
 let stepWorkMsSinceReport = 0;
+
+function validPlaybackSpeed(value: unknown): number {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return 1;
+  return Math.min(10, Math.max(0.1, number));
+}
 
 function post(message: RobotPhysicsWorkerMessage, transfer?: Transferable[]) {
   scope.postMessage(message, transfer);
@@ -51,7 +58,7 @@ function clearLoopTimer() {
   }
 }
 
-function publishState(now = performance.now()) {
+function publishState(now = performance.now(), forceUpdate = false) {
   if (!session) return;
   const metadata = session.metadata;
   const bodyPoseBuffer = new Float64Array(metadata.bodies.length * ROBOT_STATE_FLOATS_PER_BODY);
@@ -72,6 +79,8 @@ function publishState(now = performance.now()) {
     avgStepMs,
     running,
     servoPower: session.servoPower,
+    playbackSpeed,
+    forceUpdate,
     bodyPoseBuffer,
     jointStateBuffer,
   };
@@ -88,7 +97,7 @@ function tick() {
   if (!running || !session) return;
   try {
     const now = performance.now();
-    const elapsedSeconds = Math.max(0, Math.min(MAX_ELAPSED_SECONDS, (now - previousTickAt) / 1000));
+    const elapsedSeconds = Math.max(0, Math.min(MAX_ELAPSED_SECONDS, (now - previousTickAt) / 1000)) * playbackSpeed;
     previousTickAt = now;
     accumulator += elapsedSeconds;
     const timestep = session.metadata.timeStepSeconds;
@@ -133,7 +142,9 @@ async function initialize(message: Extract<RobotPhysicsClientMessage, { type: "i
     session = new RobotPhysicsSession(runtime, message.robot, {
       servoPower: message.servoPower,
       targets: message.targets,
+      drives: message.drives,
     });
+    playbackSpeed = validPlaybackSpeed(message.playbackSpeed);
     running = Boolean(message.running);
     accumulator = 0;
     stepsSinceReport = 0;
@@ -141,7 +152,7 @@ async function initialize(message: Extract<RobotPhysicsClientMessage, { type: "i
     previousTickAt = performance.now();
     previousReportAt = previousTickAt;
     post({ type: "ready", metadata: session.metadata });
-    publishState(previousReportAt);
+    publishState(previousReportAt, true);
     scheduleTick();
   } catch (error) {
     session = null;
@@ -168,6 +179,20 @@ scope.onmessage = (event) => {
       case "setTargets":
         session.setTargets(message.targets);
         break;
+      case "setJointDrives":
+        session.setJointDrives(message.drives);
+        publishState(undefined, true);
+        break;
+      case "setPlaybackSpeed": {
+        playbackSpeed = validPlaybackSpeed(message.speed);
+        accumulator = 0;
+        stepsSinceReport = 0;
+        stepWorkMsSinceReport = 0;
+        previousTickAt = performance.now();
+        previousReportAt = previousTickAt;
+        publishState(previousReportAt, true);
+        break;
+      }
       case "setRunning": {
         running = Boolean(message.running);
         if (running) {
@@ -180,12 +205,12 @@ scope.onmessage = (event) => {
         } else {
           clearLoopTimer();
         }
-        publishState();
+        publishState(undefined, true);
         break;
       }
       case "setServoPower":
         session.setServoPower(message.enabled);
-        publishState();
+        publishState(undefined, true);
         break;
       case "reset":
         session.reset(true);
@@ -194,7 +219,7 @@ scope.onmessage = (event) => {
         stepWorkMsSinceReport = 0;
         previousTickAt = performance.now();
         previousReportAt = previousTickAt;
-        publishState(previousReportAt);
+        publishState(previousReportAt, true);
         break;
     }
   } catch (error) {

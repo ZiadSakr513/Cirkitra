@@ -8,6 +8,10 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import { computeLinkPhysical } from "../lib/robotics/parts.ts";
 import type { RobotCompilationMetadata } from "../lib/robotics/compiler.ts";
 import { clampNumber, radiansToDegrees } from "../lib/robotics/math.ts";
+import {
+  ROBOT_BINDING_STATUS_LABELS,
+  type RobotJointBinding,
+} from "../lib/robotics/bindings.ts";
 import type { RoboticsProject, RobotJoint, Vec3 } from "../lib/robotics/schema.ts";
 import { resolveServoSpec } from "../lib/robotics/servos.ts";
 import {
@@ -19,6 +23,12 @@ import type {
   RobotPhysicsStateMessage,
   RobotPhysicsWorkerMessage,
 } from "./robot-physics-protocol";
+import {
+  ROBOT_POT_INPUTS_STORAGE_KEY,
+  RobotPotInputs,
+  type RobotPotInputHandlers,
+  type RobotPotentiometerItem,
+} from "./robot-pot-inputs";
 import {
   createJointHardwareGroup,
   createPartGroup,
@@ -32,11 +42,29 @@ const PHYSICS_PANEL_STORAGE_KEY = "cirkitra.robot-physics-panel-collapsed.v1";
 const LINK_PALETTE = ["#60a5fa", "#f59e0b", "#34d399", "#a78bfa", "#f472b6", "#94a3b8", "#38bdf8", "#fb7185"];
 const TELEMETRY_INTERVAL_MS = 100;
 
+export interface RobotViewportLifecycle {
+  running: boolean;
+  playbackSpeed: number;
+  resetToken: number;
+  onToggleRunning: () => void;
+  /** Reset both the circuit simulation and the robot pose. */
+  onResetPose: () => void;
+}
+
 export interface RobotViewportProps {
   model: RoboticsProject;
   onViewportStatus?: (status: RobotViewportStatus) => void;
   /** Persist edits to link mass / servo torque into the owning project. */
   onModelCommit?: (next: RoboticsProject) => void;
+  /** Shared circuit+physics lifecycle. Omit for standalone manual mode (Phase 4 lab). */
+  lifecycle?: RobotViewportLifecycle;
+  /** Circuit-resolved joint drives (targets + per-joint torque enable). */
+  drives?: Record<string, { targetDeg: number; enabled: boolean }>;
+  /** Circuit binding statuses used for read-only joint status rows. */
+  bindings?: Record<string, RobotJointBinding>;
+  /** Potentiometer components rendered in the 3D Inputs overlay. */
+  potentiometers?: readonly RobotPotentiometerItem[];
+  potHandlers?: RobotPotInputHandlers;
 }
 
 interface RobotEngine {
@@ -176,7 +204,17 @@ function commitJointTorque(
   return true;
 }
 
-export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotViewportProps) {
+export function RobotViewport({
+  model,
+  onViewportStatus,
+  onModelCommit,
+  lifecycle,
+  drives,
+  bindings,
+  potentiometers,
+  potHandlers,
+}: RobotViewportProps) {
+  const controlled = lifecycle !== undefined;
   const stageRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<RobotEngine | null>(null);
   const workerRef = useRef<Worker | null>(null);
@@ -188,6 +226,14 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
   const targetsRef = useRef<Record<string, number>>(buildHomeTargets(model));
   const runningRef = useRef(true);
   const servoPowerRef = useRef(true);
+  const lifecycleRef = useRef(lifecycle);
+  const drivesRef = useRef(drives);
+  const lastSyncRef = useRef<{
+    running?: boolean;
+    playbackSpeed?: number;
+    drives?: string;
+    resetToken?: number;
+  }>({});
 
   const [status, setStatus] = useState<RobotViewportStatus>("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -197,22 +243,52 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
   const [physicsCollapsed, setPhysicsCollapsed] = useState<boolean>(() =>
     readStoredCollapse(PHYSICS_PANEL_STORAGE_KEY, false),
   );
+  const [inputsCollapsed, setInputsCollapsed] = useState<boolean>(() =>
+    readStoredCollapse(JOINT_PANEL_STORAGE_KEY, true)
+      ? readStoredCollapse(ROBOT_POT_INPUTS_STORAGE_KEY, false)
+      : true,
+  );
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [running, setRunning] = useState(true);
   const [servoPower, setServoPower] = useState(true);
   const [targets, setTargets] = useState<Record<string, number>>(() => buildHomeTargets(model));
   const [telemetry, setTelemetry] = useState<RobotTelemetry | null>(null);
 
+  const effectiveRunning = lifecycle ? lifecycle.running : running;
+  const drivesSignature = drives
+    ? Object.keys(drives)
+      .sort()
+      .map((jointId) => `${jointId}:${drives[jointId].enabled ? 1 : 0}:${drives[jointId].targetDeg.toFixed(3)}`)
+      .join("|")
+    : "";
+
   useEffect(() => {
     onStatusRef.current = onViewportStatus;
   }, [onViewportStatus]);
 
+  useEffect(() => {
+    lifecycleRef.current = lifecycle;
+    drivesRef.current = drives;
+  });
+
   const toggleJointsCollapsed = () => {
-    setJointsCollapsed((previous) => {
-      const next = !previous;
-      persistCollapse(JOINT_PANEL_STORAGE_KEY, next);
-      return next;
-    });
+    const next = !jointsCollapsed;
+    setJointsCollapsed(next);
+    persistCollapse(JOINT_PANEL_STORAGE_KEY, next);
+    if (!next) {
+      setInputsCollapsed(true);
+      persistCollapse(ROBOT_POT_INPUTS_STORAGE_KEY, true);
+    }
+  };
+
+  const toggleInputsCollapsed = () => {
+    const next = !inputsCollapsed;
+    setInputsCollapsed(next);
+    persistCollapse(ROBOT_POT_INPUTS_STORAGE_KEY, next);
+    if (!next) {
+      setJointsCollapsed(true);
+      persistCollapse(JOINT_PANEL_STORAGE_KEY, true);
+    }
   };
 
   const togglePhysicsCollapsed = () => {
@@ -232,6 +308,10 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
   };
 
   const handleToggleRunning = () => {
+    if (lifecycle) {
+      lifecycle.onToggleRunning();
+      return;
+    }
     const next = !runningRef.current;
     runningRef.current = next;
     setRunning(next);
@@ -247,6 +327,10 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
   };
 
   const handleReset = () => {
+    if (lifecycle) {
+      lifecycle.onResetPose();
+      return;
+    }
     const home = buildHomeTargets(model);
     targetsRef.current = home;
     setTargets(home);
@@ -256,6 +340,41 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
     workerRef.current?.postMessage(resetCommand);
   };
 
+  // Push shared circuit lifecycle changes into the live physics worker.
+  useEffect(() => {
+    if (!lifecycle || status !== "ready") return;
+    const worker = workerRef.current;
+    if (!worker) return;
+    const sync = lastSyncRef.current;
+    if (sync.running !== lifecycle.running) {
+      const command: RobotPhysicsClientMessage = { type: "setRunning", running: lifecycle.running };
+      worker.postMessage(command);
+      sync.running = lifecycle.running;
+    }
+    if (sync.playbackSpeed !== lifecycle.playbackSpeed) {
+      const command: RobotPhysicsClientMessage = { type: "setPlaybackSpeed", speed: lifecycle.playbackSpeed };
+      worker.postMessage(command);
+      sync.playbackSpeed = lifecycle.playbackSpeed;
+    }
+    if (drives && sync.drives !== drivesSignature) {
+      const command: RobotPhysicsClientMessage = { type: "setJointDrives", drives };
+      worker.postMessage(command);
+      sync.drives = drivesSignature;
+    }
+    if (sync.resetToken !== lifecycle.resetToken) {
+      const reset: RobotPhysicsClientMessage = { type: "reset" };
+      worker.postMessage(reset);
+      sync.resetToken = lifecycle.resetToken;
+      if (drives) {
+        // Reset returns targets to home; re-apply the current circuit commands
+        // so a subsequent run resumes from the right drive targets.
+        const command: RobotPhysicsClientMessage = { type: "setJointDrives", drives };
+        worker.postMessage(command);
+        sync.drives = drivesSignature;
+      }
+    }
+  }, [lifecycle, drives, drivesSignature, status]);
+
   useEffect(() => {
     const stage = stageRef.current;
     if (!stage) return;
@@ -263,6 +382,7 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
 
     const homeTargets = buildHomeTargets(model);
     targetsRef.current = homeTargets;
+    lastSyncRef.current = { resetToken: lifecycleRef.current?.resetToken };
 
     const report = (next: RobotViewportStatus, message?: string | null) => {
       if (disposed) return;
@@ -523,7 +643,7 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
       const flags = lastTelemetryFlagsRef.current;
       const flagsChanged = !flags || flags.running !== message.running || flags.servoPower !== message.servoPower;
       const now = performance.now();
-      if (flagsChanged || now - lastTelemetryAtRef.current >= TELEMETRY_INTERVAL_MS) {
+      if (message.forceUpdate === true || flagsChanged || now - lastTelemetryAtRef.current >= TELEMETRY_INTERVAL_MS) {
         lastTelemetryAtRef.current = now;
         lastTelemetryFlagsRef.current = { running: message.running, servoPower: message.servoPower };
         setTelemetry(parseTelemetry(message, metadata));
@@ -535,12 +655,15 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
     };
 
     const effectiveTargets = clampTargetsForModel(model, homeTargets);
+    const lifecycleInit = lifecycleRef.current;
     const initMessage: RobotPhysicsClientMessage = {
       type: "init",
       robot: model,
-      running: runningRef.current,
+      running: lifecycleInit ? lifecycleInit.running : runningRef.current,
       servoPower: servoPowerRef.current,
-      targets: effectiveTargets,
+      playbackSpeed: lifecycleInit ? lifecycleInit.playbackSpeed : 1,
+      targets: lifecycleInit ? {} : effectiveTargets,
+      drives: lifecycleInit ? drivesRef.current : undefined,
     };
     worker.postMessage(initMessage);
 
@@ -550,7 +673,10 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
         const pause: RobotPhysicsClientMessage = { type: "setRunning", running: false };
         workerRef.current.postMessage(pause);
       } else {
-        const resume: RobotPhysicsClientMessage = { type: "setRunning", running: runningRef.current };
+        const desiredRunning = lifecycleRef.current
+          ? lifecycleRef.current.running
+          : runningRef.current;
+        const resume: RobotPhysicsClientMessage = { type: "setRunning", running: desiredRunning };
         workerRef.current.postMessage(resume);
       }
     };
@@ -627,6 +753,8 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
       data-robot-joints={model.joints.length}
       data-viewport-status={status}
       data-robot-model={model.name}
+      data-robot-control-mode={controlled ? "circuit" : "manual"}
+      data-playback-speed={String(lifecycle ? lifecycle.playbackSpeed : 1)}
       data-physics-running={telemetry ? String(telemetry.running) : ""}
       data-servo-power={telemetry ? String(telemetry.servoPower) : ""}
       data-sim-time={telemetry ? telemetry.simTimeSec.toFixed(3) : ""}
@@ -639,7 +767,11 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
           <div className="robot-overlay-top">
             <div className="robot-caption">
               <strong>{model.name}</strong>
-              <span>Live MuJoCo physics — manual servo targets</span>
+              <span>
+                {controlled
+                  ? "Live MuJoCo physics — circuit-driven joints"
+                  : "Live MuJoCo physics — manual servo targets"}
+              </span>
             </div>
             <button
               type="button"
@@ -666,8 +798,8 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
               <strong>Physics</strong>
               <span className="robot-joint-summary">
                 {physicsCollapsed
-                  ? `${running ? "Running" : "Paused"} · ${servoPower ? "Servos on" : "Servos off"}`
-                  : `${running ? "Running" : "Paused"}${servoPower ? "" : " · Off"}`}
+                  ? `${effectiveRunning ? "Running" : "Paused"} · ${servoPower ? "Servos on" : "Servos off"}`
+                  : `${effectiveRunning ? "Running" : "Paused"}${servoPower ? "" : " · Off"}`}
               </span>
               <span className="robot-joint-toggle" aria-hidden="true">{physicsCollapsed ? "+" : "−"}</span>
             </button>
@@ -675,7 +807,7 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
               <div id="robot-physics-controls" className="robot-physics-body">
                 <div className="robot-physics-actions">
                   <button type="button" className="robot-action-button primary" onClick={handleToggleRunning}>
-                    {running ? "Pause" : "Play"}
+                    {effectiveRunning ? "Pause" : "Play"}
                   </button>
                   <button type="button" className="robot-action-button" onClick={handleReset}>
                     Reset pose
@@ -690,36 +822,62 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
                   </label>
                 </div>
 
-                <div className="robot-target-list">
-                  {actuatedJoints.length === 0 ? (
-                    <p className="robot-physics-empty">No actuated joints in this robot model.</p>
-                  ) : (
-                    actuatedJoints.map((joint) => {
-                      const value = clampNumber(
-                        targets[joint.id] ?? joint.homeDeg,
-                        joint.limits.minDeg,
-                        joint.limits.maxDeg,
-                      );
-                      return (
-                        <label key={joint.id} className="robot-target-row">
-                          <span>
+                {lifecycle ? (
+                  <div className="robot-drive-list" aria-label="Joint drive status">
+                    {actuatedJoints.length === 0 ? (
+                      <p className="robot-physics-empty">No actuated joints in this robot model.</p>
+                    ) : (
+                      actuatedJoints.map((joint) => {
+                        const binding = bindings?.[joint.id];
+                        const bindingStatus = binding?.status ?? "unbound";
+                        return (
+                          <div
+                            key={joint.id}
+                            className="robot-drive-row"
+                            data-drive-joint={joint.id}
+                            data-binding-status={bindingStatus}
+                          >
                             <span>{joint.name}</span>
-                            <output>{value.toFixed(0)}°</output>
-                          </span>
-                          <input
-                            type="range"
-                            min={joint.limits.minDeg}
-                            max={joint.limits.maxDeg}
-                            step={1}
-                            value={value}
-                            onChange={(event) => handleTargetChange(joint.id, Number(event.target.value))}
-                            aria-label={`${joint.name} target angle`}
-                          />
-                        </label>
-                      );
-                    })
-                  )}
-                </div>
+                            <small className={`robot-drive-status ${bindingStatus}`}>
+                              {ROBOT_BINDING_STATUS_LABELS[bindingStatus]}
+                            </small>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : (
+                  <div className="robot-target-list">
+                    {actuatedJoints.length === 0 ? (
+                      <p className="robot-physics-empty">No actuated joints in this robot model.</p>
+                    ) : (
+                      actuatedJoints.map((joint) => {
+                        const value = clampNumber(
+                          targets[joint.id] ?? joint.homeDeg,
+                          joint.limits.minDeg,
+                          joint.limits.maxDeg,
+                        );
+                        return (
+                          <label key={joint.id} className="robot-target-row">
+                            <span>
+                              <span>{joint.name}</span>
+                              <output>{value.toFixed(0)}°</output>
+                            </span>
+                            <input
+                              type="range"
+                              min={joint.limits.minDeg}
+                              max={joint.limits.maxDeg}
+                              step={1}
+                              value={value}
+                              onChange={(event) => handleTargetChange(joint.id, Number(event.target.value))}
+                              aria-label={`${joint.name} target angle`}
+                            />
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -796,6 +954,15 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
             )}
           </div>
 
+          {lifecycle && potentiometers && potHandlers && (
+            <RobotPotInputs
+              pots={potentiometers}
+              handlers={potHandlers}
+              collapsed={inputsCollapsed}
+              onToggle={toggleInputsCollapsed}
+            />
+          )}
+
           <div className="robot-bottom-overlay">
             <div className="robot-hint">Drag to orbit · Scroll to zoom · Right-drag to pan</div>
             <div
@@ -825,17 +992,25 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
                     const childIndex = model.links.findIndex((link) => link.id === joint.childLinkId);
                     const dotColor = LINK_PALETTE[(childIndex >= 0 ? childIndex : 0) % LINK_PALETTE.length];
                     const live = liveJointTelemetry?.[joint.id];
+                    const binding = lifecycle ? bindings?.[joint.id] : undefined;
+                    const bindingStatus = binding?.status ?? (lifecycle && joint.actuator ? "unbound" : null);
                     const angle = live ? live.angleDeg : joint.homeDeg;
                     const target = clampNumber(
-                      targets[joint.id] ?? joint.homeDeg,
+                      lifecycle ? binding?.targetDeg ?? joint.homeDeg : targets[joint.id] ?? joint.homeDeg,
                       joint.limits.minDeg,
                       joint.limits.maxDeg,
                     );
-                    const statusText = joint.actuator
-                      ? servoPower
-                        ? `→ ${target.toFixed(0)}° · ${(live?.torqueNm ?? 0).toFixed(2)} N·m`
-                        : "Servo power off"
-                      : "Passive joint";
+                    const statusText = !joint.actuator
+                      ? "Passive joint"
+                      : bindingStatus
+                        ? bindingStatus === "active"
+                          ? servoPower
+                            ? `Active · ${(live?.torqueNm ?? 0).toFixed(2)} N·m`
+                            : "Servo power off"
+                          : ROBOT_BINDING_STATUS_LABELS[bindingStatus]
+                        : servoPower
+                          ? `→ ${target.toFixed(0)}° · ${(live?.torqueNm ?? 0).toFixed(2)} N·m`
+                          : "Servo power off";
                     return (
                       <li
                         key={joint.id}
@@ -843,6 +1018,7 @@ export function RobotViewport({ model, onViewportStatus, onModelCommit }: RobotV
                         data-joint-angle={angle.toFixed(2)}
                         data-joint-target={target.toFixed(1)}
                         data-joint-torque={live ? live.torqueNm.toFixed(3) : ""}
+                        data-binding-status={bindingStatus ?? ""}
                       >
                         <span className="robot-joint-dot" style={{ background: dotColor }} aria-hidden="true" />
                         <span className="robot-joint-name" title={joint.name}>{joint.name}</span>

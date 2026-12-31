@@ -2,7 +2,7 @@
 
 ## Current status
 
-Phases 0–4 are complete: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, and live MuJoCo physics with manual servo controls in 3D. Circuit/firmware coupling is next (Phase 5).
+Phases 0–5 are complete: clean baseline, MuJoCo browser proof, robot data model + MJCF compiler, the 3D Robot tab, live MuJoCo physics, and circuit/firmware-coupled robot control with live potentiometers. AI robot generation is next (Phase 6).
 
 - Working branch: `feat/mujoco-robotics` (created from GitHub `main` at `d17105b`)
 - Baseline date: 2026-12-31
@@ -334,6 +334,102 @@ Screenshots reviewed and saved under `work/robotics-verification/phase4-live-phy
 - The pre-existing Studio circuit loop (always publishing simulator snapshots every frame) is left untouched in Phase 4; it does not affect production 60 fps physics/rendering and can be optimized separately if desired.
 - Next.js security upgrade recommendation remains pending user decision.
 
+## Phase 5 — Circuit, firmware, and physics together
+
+### Files
+
+- `lib/robotics/bindings.ts` + `.test.ts` — pure circuit-snapshot → joint-drive resolver with binding statuses.
+- `lib/robotics/demo-project.ts` — complete 3-DOF arm + 3 servo + 3 pot demo project used by the dev Studio lab and tests.
+- `lib/circuit/potentiometer.ts` + `.test.ts` — pure pot helpers (clamp, set, angle/drag, wheel/keyboard, effective value, live overrides).
+- `lib/simulator/engine.ts`, `lib/simulator/multi-board.ts` + `live-project.test.ts` — silent live project updates for running sketches.
+- `lib/robotics/simulation.ts` — per-joint drive enable/targets on top of Phase 4 servo control.
+- `app/robot-physics-protocol.ts`, `app/robot-physics.worker.ts` — per-joint drives, playback speed, and command-triggered state updates.
+- `app/robot-pot-inputs.tsx` — 3D Inputs overlay rows and collapsible panel.
+- `app/robot-viewport.tsx` — circuit-driven mode with shared lifecycle sync, read-only binding statuses, 3D Inputs overlay, persisted collapse and mutual-exclusion layout.
+- `app/studio.tsx` — binding resolver wiring, shared lifecycle/reset, live pot fast path, schematic pot dial control, direct-DOM updates, Undo/Redo robot identity preservation, wire-route signature guard.
+- `app/lab/studio/page.tsx` + `app/lab/studio/dev-compile-fallback.tsx` — dev Studio lab now opens the 3-DOF arm demo and uses Studio's local-compile fallback when the auth-gated `/api/compile` returns 401 (product endpoint unchanged).
+- `app/globals.css`, `app/schematic-symbols.css` — drive status rows, 3D Inputs panel, schematic pot dial surface, CSS-attribute live badges.
+- `package.json`, `tests/studio-components.test.mjs` — new tests registered and Phase 5 source regression checks.
+
+### Binding resolver
+
+`resolveRobotJointDrives(robot, project, snapshot)` is pure and consumes real `SimulatorSnapshot`s. For every actuator-bound joint it resolves the physical chain in order:
+
+1. `unbound` — bound `componentId` is missing or is not a servo (`servo`, `sg90-servo`, `mg996r-servo`).
+2. `unwired` — servo `SIG` does not reach an addressable board I/O pin (using the same electrical graph as the schematic wiring resolver).
+3. `not-attached` — no attached sketch `Servo` instance on the snapshot matches that board + pin (wrong pin or missing `attach()`).
+4. `unpowered` — the servo's simulator `componentState.powered` is false (for generic `servo`, falls back to checking VCC on a compatible board rail and GND on a board ground).
+5. `active` — all of the above pass.
+
+Target mapping: `clamp(offsetDeg + direction * servoAngleDeg, limits.minDeg, limits.maxDeg)` (servo command remains 0–180°). Only `active` bindings set `enabled: true`; every actuator joint receives a drive entry, so inactive joints get zero torque in MuJoCo while targets still report the mapped sketch command where one exists. Passive joints and non-servo joints are omitted. Tests use real snapshots for all five statuses, individual vs supply-wide unpowered servos, mapping/clamping, direction/offset, passive omission, and demo-project schema validity.
+
+### Demo project
+
+`createRoboticsArmDemoProject()` builds Arduino Uno + SG90 waist servo (D9) + two MG996R servos (D10/D11) + three potentiometers (A0–A2) + external 5 V servo supply + common ground, with sketch `analogRead → map(0..180) → Servo.write`. At the default 50% pot positions the 90° commands map to the arm's home pose (`offset −90 + 90 = 0°`). `/lab/studio` uses it for live demos; the lab's `DevCompileFallback` only turns the auth-gated `/api/compile` 401 into Studio's existing local-compile catch path.
+
+### Shared circuit + physics lifecycle
+
+- Studio builds `robotLifecycle = { running: snapshot.status === "running" && buildState !== "error", playbackSpeed: snapshot.speed, resetToken, onToggleRunning, onResetPose }` and passes it with resolved drives, bindings, pots, and pot handlers to `RobotViewport` (manual mode remains for `/lab/robot` when no lifecycle is passed).
+- Bottom-bar Run/Pause, physics-panel Play/Pause, speed select, Step, and reset (now `resetSimulation`: `simulator.reset()` + reset-token increment) drive both sides. The viewport sync effect sends `setRunning`, `setPlaybackSpeed`, `setJointDrives`, and `reset` (re-applying current drives after reset).
+- Worker `playbackSpeed` scales elapsed time before the fixed-step accumulator; 2× and 0.5× were verified in the browser. State messages flagged `forceUpdate` bypass the 100 ms telemetry throttle for command responses, so Reset immediately shows 0 time and home pose even while paused.
+- Sketch-only edits and circuit-only edits do not change the robot model identity: the circuit pauses/resets its sketch as usual, physics pauses, and the robot pose is preserved and resumes when Run is pressed again. Robot geometry edits still compile a fresh worker and reset. `restoreProjectSnapshot` keeps the same `robotics` object across Undo/Redo when robot JSON is unchanged, preventing sketch/pot undo from resetting the 3D worker.
+- Physics panel in circuit mode shows a drive-status row per actuated joint (`Active`, `Unpowered`, `Not attached`, `Unwired`, `Unbound`) instead of manual targets; the Joints panel uses the same binding status for its status line. The Servos checkbox remains an emergency master torque switch.
+- Live-sketch silent update is implemented as `updateProjectLive(project)` on `ArduinoSimulator` and `MultiBoardSimulator`: it updates project/device configuration without notifying listeners or resetting time; any change to board/code/programs/components/connections falls back to `attachProject()`.
+
+### Live potentiometer fast path
+
+- `lib/circuit/potentiometer.ts`: integer-percent `clampPotValue`/`setPotValue`, `potAngleDeg` (270° sweep), pointer angle/delta helpers, `potValueFromAngleDrag`/`potValueFromLinearDrag`, `potWheelDelta`, keyboard deltas/absolute keys, `effectivePotValue`, and immutable `applyPotOverrides`.
+- Studio pot gestures live entirely in `potGestureRef`/`potOverridesRef` (plus pointer/key/wheel helper refs); a gesture captures the original project/value, `updatePotDrag` writes only the DOM and calls `simulator.updateProjectLive(applyPotOverrides(...))`, and auto-starts an idle simulation on first change. `commitPotDrag` issues a single `commitProject` Undo entry; `cancelPotDrag` restores the live simulator project and DOM with no commit. No React state update, no localStorage write, and no wire-route request occurs during the drag (the wire-route effect skips identical geometry signatures).
+- Schematic pot dial (`data-pot-control`): circular drag around the dial center with pointer capture, Arrow/Page/Home/End keys, native non-passive wheel listener delegated at the viewport (prevents canvas zoom/page scroll), double-click reset to 50%, and Escape cancel. The dial CSS variable, `aria-valuenow`, and `%` badge (`data-value`, styled with `::after { content: attr(data-value) }`) are updated directly in the DOM; a dependency-less `useLayoutEffect` re-applies active overrides if a simulator snapshot re-renders the schematic mid-drag.
+- 3D Inputs overlay (`RobotPotInputs`): one native horizontal range slider per potentiometer with direct-DOM `%` badge, pointer drag, Arrow/Page/Home/End keys, Escape cancel, double-click reset, native non-passive wheel with 260 ms debounced commit, and an uncontrolled input synced only from committed project values. The overlay is collapsible with persisted key `cirkitra.robot-pot-inputs-collapsed.v1`; opening Inputs collapses Joints and vice-versa so panels cannot overlap at narrow Studio sizes, and collapsed Inputs sits below the Reset-view button.
+
+### Phase 5 browser verification (2026-12-31, Chromium)
+
+| Scenario | Observed |
+|---|---|
+| Demo project | 9 components, 3 pots, 3 servos; schema-valid; Run builds via local fallback and simulates; no problems reported |
+| Circuit → 3D drive | All three bindings `active`; home hold waist `0.00°`, shoulder `0.31°`, elbow `90.31°`, 0 contacts, ~`1010 steps/s` |
+| 3D Input drag pot_waist 50→75 | Badge/input `75%`; latest drive `waist {targetDeg:45, enabled:true}`; **0 storage writes**, **0 wire-route requests**, 1 `setJointDrives` while running; commit saves once and enables Undo; waist settles `45.00°` / target `45.0°`, shoulder `45.61°`, elbow `90.21°`, 0 contacts |
+| Schematic agreement | Waist pot badge `75%`, dial style `--symbol-pot-value: 75%`; waist servo horn `rotate(45 …)`, shoulder horn `rotate(45 …)`, elbow horn `rotate(0 …)` after smoothing; circuit running |
+| Schematic pot dial | Circular pointer drag 50→75: live badge/dial/aria updated; no storage/routing/undo during drag; one commit → Undo once returns 50% and disables Undo; Escape cancel restores 50% and makes no commit; wheel updates 50→52 (`preventDefault`, zoom stays 20%, commits once after debounce); ArrowRight 50→51, PageUp 51→61, Home/End, double-click resets 61→50; each gesture produced exactly one Undo step |
+| 3D Inputs overlay | Pointer drag commits once; ArrowRight 50→51; wheel +2 with `preventDefault` and debounce; Escape during key gesture restores original 53% without commit; double-click reset to 50%; Undo syncs input/badge to 53% |
+| Auto-start from idle | Dragging shoulder pot from stopped state builds/runs the sketch; drives become active; shoulder reaches `45.61°` at target `45.0°`; build button `Build ready` |
+| Shared pause/play/reset | Pause freezes `simTime` (`0.000` delta over 700 ms, `steps=0`); Play resumes ~`968 steps/s`; bottom-bar Reset stops both, shows robot home `0/0/90` at simTime `0.000`, drives `not-attached`; Play again resumes circuit + physics at pot targets |
+| Playback speed | 2× measured `+2.178 s` sim per 1 s real and ~`2028 steps/s`; 0.5× measured `+0.545 s` per 1 s real; restored 1× |
+| Sketch-only edit | Invalid edit paused physics (`simTime` frozen) and preserved robot pose `45.61°`; restoring/rerunning resumed from `45.61°` without resetting home |
+| Unpowered servo goes limp | Disabled supply via Inspector checkbox: all bindings `unpowered`, torque `0.000 N·m`, arm sagged to shoulder `100.02°` / elbow `139.17°` (limits/ground), 4 contacts while sim still running; re-enabling recovered `active` drives at `45.61° / 90.21°`, 0 contacts |
+| Undo/redo state | Undo while in 3D Robot view keeps the same viewport/worker running (no loading remount; simTime continues), input/badge revert to 53% |
+| Layout (570×606) | 3-DOF panel numbers: physics panel `clientH 124 = scrollH 124`, no horizontal overflow; physics/inputs/joints/caption/Reset view do not overlap; expanded Joints collapses Inputs (header below Reset view, y 176–209 vs joints y 212+) |
+| Manual lab regression | `/lab/robot` still renders all fixtures in `manual` mode with sliders, ~`969 steps/s`, no console errors; `fps=144.5` (Compositor limit/headless) |
+| Production bundle | Temporary env-gated lab exposure (reverted): Run starts circuit+physics under production CSP, 3D Robot `142.8–142.9 fps` over two 1 s windows, ~`969–988 steps/s`, Inputs keyboard changes 50→51% and enables Undo; console only expected lab-auth 401/analytics noise, no robotics errors |
+| Console | Fresh-tab dev and production runs: no non-401 errors/warnings during pot dial, wheel, keyboard, Esc, double-click, drag, undo, unpowered, reset, speed tests |
+
+Bugs found and fixed during Phase 5 verification:
+- Telemetry throttle skipped reset state while paused → added `forceUpdate` state messages.
+- React text-node corruption from direct `textContent` updates on badges (removeChild errors, stale badge after undo) → badges now use CSS `attr(data-value)` and direct attribute updates.
+- Passive React `onWheel` warning on schematic pot → native non-passive delegated wheel listener.
+- Collapsed Inputs header overlapped expanded Joints panel → collapsed panel moved below Reset view and initial state prevents both panels expanded.
+- Undo/Redo deep-cloned robotics on every sketch edit, resetting the 3D worker → `restoreProjectSnapshot` preserves robot identity when unchanged.
+
+Screenshots saved under `work/robotics-verification/phase5-circuit-physics/` (gitignored).
+
+### Phase 5 verification
+
+| Check | Result |
+|---|---|
+| `npx tsc --noEmit --incremental false` | Pass |
+| `npm run lint` | Pass |
+| `npm run build` | Pass (after the Next.js upgrade reminder retry) |
+| `npm test` | Pass — **775 tests, 0 failures** (762 prior + 5 pot helpers + 4 bindings + 2 live project + 1 simulation + 1 Studio source) |
+| Headless | Binding status matrix, demo schema/simulation, live simulator updates (silent/no reset/topology fallback), per-joint drive torque gating, pot helpers all pass |
+
+### Phase 5 notes
+
+- Generic `servo` has no DeviceRuntime power state yet; the resolver's fallback only sees board rails for that legacy type, while SG90/MG996R use the simulator's full supply/ground state (including external DC supplies).
+- Pot values are whole percents (`0–100`); the simulator continues to use its normalized circuit model (no analog/electrical detail changes here; Phase 8 handles supply droop/current).
+- Studio dev harness still shows ~15 fps from the pre-existing circuit render loop; production measured ~143 fps in this browser session while the physics worker ran ~1000 steps/s.
+- Next.js security upgrade recommendation remains pending user decision.
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
@@ -341,3 +437,4 @@ Screenshots reviewed and saved under `work/robotics-verification/phase4-live-phy
 - **Phase 2 — 2026-12-31:** robot schema, physical derivation, deterministic MJCF compiler, three reference fixtures, and project integration complete; 749 tests pass.
 - **Phase 3 — 2026-12-31:** static 3D Robot tab, procedural mechanical visuals, joint hardware, Studio view switch, dev fixture gallery, and browser/home-pose verification complete; 750 tests pass. Ready for Gate 3 review.
 - **Phase 4 — 2026-12-31:** live MuJoCo physics worker, pure servo controller, flat world-pose rendering, physics/joint controls, mass/torque editing with recompile+reset, lifecycle cleanup, production CSP WebAssembly support, and headless/browser/production-performance verification complete; 762 tests pass. Ready for Gate 4 review.
+- **Phase 5 — 2026-12-31:** binding resolver, demo 3-servo/3-pot project, shared circuit+physics lifecycle and playback speed, per-joint torque gating, silent live pot updates, schematic pot dial + 3D Inputs overlay fast paths, single-Undo/cancel behavior, layout and regression verification complete; 775 tests pass. Ready for Gate 5 review.

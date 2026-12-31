@@ -1,17 +1,26 @@
 import type { RobotCompilationMetadata } from "../lib/robotics/compiler.ts";
 import type { RoboticsProject } from "../lib/robotics/schema.ts";
 
+export interface RobotJointDriveCommand {
+  targetDeg: number;
+  enabled: boolean;
+}
+
 export type RobotPhysicsClientMessage =
   | {
       type: "init";
       robot: RoboticsProject;
       running: boolean;
       servoPower: boolean;
+      playbackSpeed: number;
       targets: Record<string, number>;
+      drives?: Record<string, RobotJointDriveCommand>;
     }
   | { type: "setTargets"; targets: Record<string, number> }
+  | { type: "setJointDrives"; drives: Record<string, RobotJointDriveCommand> }
   | { type: "setRunning"; running: boolean }
   | { type: "setServoPower"; enabled: boolean }
+  | { type: "setPlaybackSpeed"; speed: number }
   | { type: "reset" }
   | { type: "shutdown" };
 
@@ -23,6 +32,9 @@ export interface RobotPhysicsStateMessage {
   avgStepMs: number;
   running: boolean;
   servoPower: boolean;
+  playbackSpeed: number;
+  /** True when published in response to a command (not a periodic tick). */
+  forceUpdate?: boolean;
   /** [x,y,z,qw,qx,qy,qz] per body in metadata.bodies order. */
   bodyPoseBuffer: Float64Array;
   /** [angleRad,targetRad,torqueNm,enabled(0|1)] per joint in metadata.joints order. */
