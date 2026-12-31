@@ -197,6 +197,41 @@ test("headless stepping stays finite, respects limits, and moves under gravity",
   }
 });
 
+test("base collision layer stops deeper arm links from passing through the base", () => {
+  const { compiled, model, data, dispose } = compileModel(ARM_3DOF);
+  try {
+    assert.match(compiled.xml, /<exclude body1="link_base" body2="link_turret"\/>/);
+    const baseGeomLine = compiled.xml.split("\n").find((line) => line.includes('name="geom_base_'));
+    assert.ok(baseGeomLine?.includes(`contype="${ROBOTICS_COMPILE_DEFAULTS.baseContype}" conaffinity="${ROBOTICS_COMPILE_DEFAULTS.baseConaffinity}"`));
+
+    const baseGeomIds = new Set(
+      compiled.metadata.bodies
+        .find((body) => body.linkId === "base")!
+        .geomNames.map((name) => idOf(model, mujoco.mjtObj.mjOBJ_GEOM, name)),
+    );
+    const shoulder = compiled.metadata.joints.find((joint) => joint.jointId === "shoulder")!;
+    const elbow = compiled.metadata.joints.find((joint) => joint.jointId === "elbow")!;
+
+    mujoco.mj_resetDataKeyframe(model, data, 0);
+    mujoco.mj_forward(model, data);
+    assert.equal(data.ncon, 0, "home pose stays clear of the base and floor");
+
+    data.qpos[shoulder.qposIndex] = (50 * Math.PI) / 180;
+    data.qpos[elbow.qposIndex] = (140 * Math.PI) / 180;
+    mujoco.mj_forward(model, data);
+    assert.ok(data.ncon > 0, "arm folded down through the base must generate contacts");
+    let baseContact = false;
+    for (let index = 0; index < data.ncon; index += 1) {
+      const contact = data.contact.get(index);
+      if (!contact) continue;
+      if (baseGeomIds.has(contact.geom1) || baseGeomIds.has(contact.geom2)) baseContact = true;
+    }
+    assert.ok(baseContact, "contact must include a fixed base link geom, not only the floor");
+  } finally {
+    dispose();
+  }
+});
+
 test("a positive shoulder torque drives the shoulder joint in the positive axis direction", () => {
   const { compiled, model, data, dispose } = compileModel(ARM_3DOF);
   try {

@@ -27,6 +27,11 @@ export const ROBOTICS_COMPILE_DEFAULTS = {
   defaultFrictionLoss: 0.005,
   robotContype: 2,
   robotConaffinity: 1,
+  // The fixed root (base) collides with non-adjacent moving links so arms
+  // cannot pass through their own base; adjacent robot links stay
+  // non-colliding (clevis hubs intentionally overlap their brackets).
+  baseContype: 3,
+  baseConaffinity: 3,
   floorContype: 1,
   floorConaffinity: 2,
 } as const;
@@ -291,6 +296,13 @@ export function compileRobotToMjcf(
 
     const geomNames: string[] = [];
     const parts = link.parts;
+    const isRootLink = link.id === rootLink.id;
+    const geomContype = isRootLink
+      ? ROBOTICS_COMPILE_DEFAULTS.baseContype
+      : ROBOTICS_COMPILE_DEFAULTS.robotContype;
+    const geomConaffinity = isRootLink
+      ? ROBOTICS_COMPILE_DEFAULTS.baseConaffinity
+      : ROBOTICS_COMPILE_DEFAULTS.robotConaffinity;
     for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
       const shapes = partCollisionShapes(parts[partIndex]);
       for (let shapeIndex = 0; shapeIndex < shapes.length; shapeIndex += 1) {
@@ -300,11 +312,11 @@ export function compileRobotToMjcf(
         const friction = `${formatNumber(physicalLink.friction)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionHz)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionRoll)}`;
         if (shape.type === "box") {
           worldLines.push(
-            `${childIndent}<geom name="${geomName}" type="box" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${vecText(vecScale(shape.size, 0.5) as Vec3)}" contype="${ROBOTICS_COMPILE_DEFAULTS.robotContype}" conaffinity="${ROBOTICS_COMPILE_DEFAULTS.robotConaffinity}" friction="${friction}"/>`,
+            `${childIndent}<geom name="${geomName}" type="box" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${vecText(vecScale(shape.size, 0.5) as Vec3)}" contype="${geomContype}" conaffinity="${geomConaffinity}" friction="${friction}"/>`,
           );
         } else {
           worldLines.push(
-            `${childIndent}<geom name="${geomName}" type="cylinder" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${formatNumber(shape.radius)} ${formatNumber(shape.height / 2)}" contype="${ROBOTICS_COMPILE_DEFAULTS.robotContype}" conaffinity="${ROBOTICS_COMPILE_DEFAULTS.robotConaffinity}" friction="${friction}"/>`,
+            `${childIndent}<geom name="${geomName}" type="cylinder" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" size="${formatNumber(shape.radius)} ${formatNumber(shape.height / 2)}" contype="${geomContype}" conaffinity="${geomConaffinity}" friction="${friction}"/>`,
           );
         }
       }
@@ -360,6 +372,18 @@ export function compileRobotToMjcf(
   }
   lines.push(...worldLines);
   lines.push(`  </worldbody>`);
+
+  // The first moving link (for example the turret) rides on a bearing on the
+  // fixed base; exclude it from the base collision layer so waist rotation
+  // stays friction-free while deeper arm links still collide with the base.
+  const baseChildJoints = childrenByParent.get(rootLink.id) ?? [];
+  if (baseChildJoints.length > 0) {
+    lines.push(`  <contact>`);
+    for (const joint of baseChildJoints) {
+      lines.push(`    <exclude body1="link_${rootLink.id}" body2="link_${joint.childLinkId}"/>`);
+    }
+    lines.push(`  </contact>`);
+  }
 
   if (actuatorLines.length > 0) {
     lines.push(`  <actuator>`, ...actuatorLines, `  </actuator>`);
