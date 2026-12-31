@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 
 import type { MaterialId } from "../lib/robotics/materials.ts";
+import { decodeMeshPositions, type RobotMeshAsset } from "../lib/robotics/mesh.ts";
 import {
   PART_DEFAULTS,
   defaultPartMaterial,
@@ -534,11 +535,40 @@ function createRailLocalGroup(part: Extract<RobotPart, { kind: "rail" }>): THREE
   return group;
 }
 
+function createMeshLocalGroup(
+  part: Extract<RobotPart, { kind: "mesh" }>,
+  asset: RobotMeshAsset | undefined,
+): THREE.Group {
+  const group = new THREE.Group();
+  if (!asset) {
+    attachMesh(
+      group,
+      roundedBoxGeometry(part.proxySize[0], part.proxySize[1], part.proxySize[2], Math.min(0.004, Math.min(...part.proxySize) * 0.15)),
+      partMaterial(defaultPartMaterial(part)),
+      part.proxyCenter ?? [0, 0, 0],
+    );
+    return group;
+  }
+  const source = decodeMeshPositions(asset);
+  const scale = part.scale ?? 1;
+  const positions = new Float32Array(source.length);
+  for (let i = 0; i < source.length; i += 1) positions[i] = source[i]! * scale;
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.computeVertexNormals();
+  geometry.computeBoundingSphere();
+  const mesh = new THREE.Mesh(geometry, partMaterial(defaultPartMaterial(part)));
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  group.add(mesh);
+  return group;
+}
+
 /**
  * Create a local-space Three.js group for one mechanical part descriptor.
  * The returned group is already positioned/rotated in the link frame.
  */
-export function createPartGroup(part: RobotPart): THREE.Group {
+export function createPartGroup(part: RobotPart, options?: { meshAssets?: Record<string, RobotMeshAsset> }): THREE.Group {
   const outer = new THREE.Group();
   outer.name = `part-${part.kind}`;
   const transform = partTransform(part);
@@ -571,6 +601,8 @@ export function createPartGroup(part: RobotPart): THREE.Group {
     local = createRodLocalGroup(part);
   } else if (part.kind === "rail") {
     local = createRailLocalGroup(part);
+  } else if (part.kind === "mesh") {
+    local = createMeshLocalGroup(part, options?.meshAssets?.[part.assetId]);
   } else {
     local = createFastenerLocalGroup(part);
   }

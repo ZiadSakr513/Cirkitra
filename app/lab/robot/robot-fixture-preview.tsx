@@ -8,6 +8,7 @@ import {
   ARM_4DOF_GRIPPER,
   CARTESIAN_3DOF,
   GRIPPER_GRASP_TEST,
+  IMPORTED_MESH_BRACKET,
   MOBILE_MANIPULATOR,
   PAN_TILT_2DOF,
   PARALLELOGRAM_ARM_4DOF,
@@ -38,6 +39,7 @@ const FIXTURES: ReadonlyArray<{ id: string; label: string; model: RoboticsProjec
   { id: "mobile-manipulator", label: "Mobile Manipulator", model: MOBILE_MANIPULATOR },
   { id: "parallelogram-arm", label: "Parallelogram Arm", model: PARALLELOGRAM_ARM_4DOF },
   { id: "quadruped", label: "Quadruped 8-DOF", model: QUADRUPED_8DOF },
+  { id: "imported-mesh", label: "Imported Mesh", model: IMPORTED_MESH_BRACKET },
 ];
 
 interface PreviewDrive {

@@ -63,6 +63,12 @@ export const ROBOT_MECHANICAL_CATALOG = [
     optional: "width, height",
     use: "linear guide rails along +Z from z=0 to z=length (use with prismatic joints/carriages). Rails are NOT automatically oriented: rotate the part to match its joint axis - X axis rotationDeg [0,90,0], Y axis rotationDeg [90,0,0], vertical Z axis rotationDeg [0,0,0]. Never add size, radius, depth, opening, holes, or style.",
   },
+  {
+    kind: "mesh",
+    required: "assetId, proxySize:[x,y,z]",
+    optional: "scale, proxyCenter:[x,y,z]",
+    use: "imported STL/OBJ/GLB mechanical part from meshAssets; the box proxySize/proxyCenter is used for collision and mass while the visual mesh is rendered from the referenced asset. Only use an exact supplied mesh assetId; never invent assets or add length/width/height/radius/depth/style/holes.",
+  },
 ] as const;
 
 export const ROBOT_PART_FIELD_CONTRACT = `PART FIELD CONTRACT (strict - any field not listed for the part's kind rejects the whole robot)
@@ -384,6 +390,18 @@ const PART_OUTPUT_BRANCHES = [
       height: { type: "number", description: "Optional rail height along Y in meters." },
     },
     required: ["kind", "origin", "material", "length"],
+  },
+  {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: ["mesh"] },
+      ...PART_COMMON_PROPERTIES,
+      assetId: { type: "string", description: "Mesh asset id from the supplied meshAssets (imported STL/OBJ/GLB)." },
+      scale: { type: "number", description: "Optional uniform scale (default 1)." },
+      proxySize: { ...vec3Schema, description: "Box collision proxy full extents [x,y,z] in meters." },
+      proxyCenter: { ...vec3Schema, description: "Optional box proxy center in link-local meters." },
+    },
+    required: ["kind", "origin", "material", "assetId", "proxySize"],
   },
 ] as const;
 

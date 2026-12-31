@@ -1,7 +1,7 @@
 import { compileRobotToMjcf } from "./compiler.ts";
 import { degreesToRadians, rpyRadFromQuat } from "./math.ts";
 import { MATERIAL_IDS, isMaterialId, type MaterialId } from "./materials.ts";
-import { buildPartStl } from "./mesh.ts";
+import { buildMeshAssetStl, buildPartStl } from "./mesh.ts";
 import { defaultPartMaterial, partCollisionShapes } from "./parts.ts";
 import { jointHomeValue, type RoboticsProject, type RobotJointActuator } from "./schema.ts";
 import { resolveServoSpec } from "./servos.ts";
@@ -163,7 +163,11 @@ function buildUrdf(
   for (const link of robot.links) {
     link.parts.forEach((part, partIndex) => {
       usedMaterials.add(defaultPartMaterial(part));
-      meshes.push({ fileName: meshFileName(link.id, partIndex), data: buildPartStl(part) });
+      const meshAsset = part.kind === "mesh" ? robot.meshAssets?.[part.assetId] : undefined;
+      meshes.push({
+        fileName: meshFileName(link.id, partIndex),
+        data: meshAsset && part.kind === "mesh" ? buildMeshAssetStl(meshAsset, part.scale ?? 1) : buildPartStl(part),
+      });
     });
   }
   if (meshes.length > URDF_MAX_MESH_PARTS) throw new Error("Robot has too many parts for mesh export.");

@@ -114,6 +114,7 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
     wheel: ["kind", "origin", "rotationDeg", "material", "radius", "width", "tread", "hub"],
     rod: ["kind", "origin", "rotationDeg", "material", "length", "radius"],
     rail: ["kind", "origin", "rotationDeg", "material", "length", "width", "height"],
+    mesh: ["kind", "origin", "rotationDeg", "material", "assetId", "scale", "proxySize", "proxyCenter"],
   };
   for (const [kind, keys] of Object.entries(allowedKeys)) {
     const branch = branchByKind.get(kind)!;

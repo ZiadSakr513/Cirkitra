@@ -199,6 +199,8 @@ export function defaultPartMaterial(part: RobotPart): MaterialId {
       return PART_DEFAULTS.rod.material;
     case "rail":
       return PART_DEFAULTS.rail.material;
+    case "mesh":
+      return "aluminum";
   }
 }
 
@@ -309,6 +311,9 @@ function localPrimitives(part: RobotPart): LocalPrimitive[] {
         },
       ];
     }
+    case "mesh":
+      // Conservative box proxy for imported meshes (visual geometry comes from meshAssets).
+      return [{ shape: "box", size: [...part.proxySize] as Vec3, center: [...(part.proxyCenter ?? [0, 0, 0])] as Vec3 }];
   }
 }
 

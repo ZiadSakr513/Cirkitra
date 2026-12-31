@@ -593,7 +593,7 @@ export function RobotViewport({
       const group = new THREE.Group();
       group.name = `link-${link.id}`;
       link.parts.forEach((part, partIndex) => {
-        const partGroup = createPartGroup(part);
+        const partGroup = createPartGroup(part, { meshAssets: model.meshAssets });
         group.add(partGroup);
         if (part.kind === "gripper" && part.actuator) {
           const handles = partGroup.userData.gripperJaws as

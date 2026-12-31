@@ -1,5 +1,6 @@
 import { isMaterialId, type MaterialId } from "./materials.ts";
 import { mat3FromEulerDeg } from "./math.ts";
+import { MESH_LIMITS, validateMeshAsset, type RobotMeshAsset } from "./mesh.ts";
 import type { ServoModelId } from "./servos.ts";
 import { linkAabb } from "./parts.ts";
 
@@ -58,6 +59,7 @@ export const ROBOT_PART_KINDS = [
   "wheel",
   "rod",
   "rail",
+  "mesh",
 ] as const;
 
 export type RobotPartKind = (typeof ROBOT_PART_KINDS)[number];
@@ -145,6 +147,17 @@ export type RobotPart = RobotPartBase &
         length: number;
         width?: number;
         height?: number;
+      }
+    | {
+        kind: "mesh";
+        /** Reference into project.meshAssets (imported STL/OBJ/GLB triangle mesh). */
+        assetId: string;
+        /** Uniform visual/physical scale applied to the asset (default 1). */
+        scale?: number;
+        /** Conservative box collision proxy extents in asset units * scale. */
+        proxySize: Vec3;
+        /** Box proxy center in part-local frame (default 0,0,0). */
+        proxyCenter?: Vec3;
       }
   );
 
@@ -387,6 +400,8 @@ export interface RoboticsProject {
   props?: RobotProp[];
   /** Optional declarative closure/coupling constraints between links or joints. */
   constraints?: RobotConstraint[];
+  /** Imported mesh assets referenced by "mesh" parts. */
+  meshAssets?: Record<string, RobotMeshAsset>;
 }
 
 export type RoboticsValidationIssueCode =
@@ -706,6 +721,7 @@ function validatePart(
     wheel: ["radius", "width", "tread", "hub"],
     rod: ["length", "radius"],
     rail: ["length", "width", "height"],
+    mesh: ["assetId", "scale", "proxySize", "proxyCenter"],
   };
   if (kind) checkAllowedKeys(value, [...baseKeys, ...kindKeys[kind]], path, issues);
 
@@ -809,6 +825,20 @@ function validatePart(
       readRequiredFinite(value, "length", path, issues, dimension);
       readOptionalFinite(value, "width", path, issues, dimension);
       readOptionalFinite(value, "height", path, issues, dimension);
+      break;
+    }
+    case "mesh": {
+      readRequiredString(value, "assetId", path, issues, {
+        maxLength: ROBOTICS_LIMITS.maxIdLength,
+        pattern: SLUG_PATTERN,
+        patternLabel: "assetId must be a lowercase slug.",
+      });
+      readOptionalFinite(value, "scale", path, issues, { exclusiveMin: true, min: 0.0001, max: 100 });
+      readVec3(value.proxySize, `${path}.proxySize`, issues, { ...dimension, required: true });
+      readVec3(value.proxyCenter, `${path}.proxyCenter`, issues, {
+        min: -ROBOTICS_LIMITS.maxCoordinateMeters,
+        max: ROBOTICS_LIMITS.maxCoordinateMeters,
+      });
       break;
     }
   }
@@ -1216,7 +1246,7 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
     return { success: false, issues };
   }
 
-  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors", "mobile", "props", "constraints"], "$", issues);
+  checkAllowedKeys(value, ["schemaVersion", "name", "links", "joints", "sensors", "mobile", "props", "constraints", "meshAssets"], "$", issues);
   if (value.mobile !== undefined && typeof value.mobile !== "boolean") {
     addIssue(issues, "invalid_type", "$.mobile", "Expected a boolean.", value.mobile);
   }
@@ -1262,6 +1292,32 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
   }
   readRequiredString(value, "name", "$", issues, { maxLength: ROBOTICS_LIMITS.maxNameLength });
 
+  const meshAssetIds = new Set<string>();
+  if (value.meshAssets !== undefined) {
+    if (!isRecord(value.meshAssets)) {
+      addIssue(issues, "invalid_type", "$.meshAssets", "Expected an object mapping asset ids to mesh assets.", value.meshAssets);
+    } else {
+      const entries = Object.entries(value.meshAssets);
+      if (entries.length > MESH_LIMITS.maxAssets) {
+        addIssue(issues, "invalid_value", "$.meshAssets", `A robot may contain at most ${MESH_LIMITS.maxAssets} mesh assets.`, entries.length);
+      }
+      for (const [assetKey, rawAsset] of entries) {
+        const assetPath = `$.meshAssets.${assetKey}`;
+        if (!isRecord(rawAsset)) {
+          addIssue(issues, "invalid_type", assetPath, "Expected a mesh asset object.", rawAsset);
+          continue;
+        }
+        checkAllowedKeys(rawAsset, ["id", "format", "encoding", "bounds", "vertexCount", "triangleCount", "data"], assetPath, issues);
+        if (rawAsset.id !== assetKey) {
+          addIssue(issues, "invalid_value", `${assetPath}.id`, `Mesh asset key "${assetKey}" must equal asset.id "${String(rawAsset.id)}".`, rawAsset.id);
+        }
+        const assetProblems = validateMeshAsset(rawAsset as unknown as RobotMeshAsset);
+        for (const problem of assetProblems) addIssue(issues, "invalid_value", assetPath, problem, rawAsset);
+        if (assetProblems.length === 0) meshAssetIds.add(assetKey);
+      }
+    }
+  }
+
   const linkIds: string[] = [];
   const linksByIndex: Array<{ link: RobotLink; index: number }> = [];
   if (!Array.isArray(value.links)) {
@@ -1288,6 +1344,11 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
       validateLink(rawLink, path, issues);
       if (isRecord(rawLink) && Array.isArray(rawLink.parts)) {
         totalParts += rawLink.parts.length;
+        rawLink.parts.forEach((rawPart, partIndex) => {
+          if (isRecord(rawPart) && rawPart.kind === "mesh" && typeof rawPart.assetId === "string" && !meshAssetIds.has(rawPart.assetId)) {
+            addIssue(issues, "invalid_value", `$.links[${index}].parts[${partIndex}].assetId`, `Unknown mesh asset "${rawPart.assetId}". Add it to meshAssets or import the mesh first.`, rawPart.assetId);
+          }
+        });
       }
       if (isRecord(rawLink) && typeof rawLink.id === "string") {
         if (seenLinkIds.has(rawLink.id)) {

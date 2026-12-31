@@ -1,3 +1,4 @@
+import { buildMeshSampleProject } from "./mesh.ts";
 import {
   ROBOTICS_SCHEMA_VERSION,
   type RoboticsProject,
@@ -1129,6 +1130,21 @@ function buildQuadruped(): RoboticsProject {
 
 const QUADRUPED_8DOF: RoboticsProject = buildQuadruped();
 
+function objBox(min: [number, number, number], max: [number, number, number], start: number): string {
+  const [x0, y0, z0] = min;
+  const [x1, y1, z1] = max;
+  const vertices = [[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]];
+  const faces = [[1, 2, 3, 4], [5, 8, 7, 6], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 8, 4], [4, 8, 5, 1]];
+  return `${vertices.map((v) => `v ${v.join(" ")}`).join("\n")}\n${faces.map((f) => `f ${f.map((i) => i + start).join(" ")}`).join("\n")}\n`;
+}
+
+/** Phase 9D proof: imported OBJ L-bracket on a grounded link via the mesh asset store. */
+const IMPORTED_MESH_BRACKET: RoboticsProject = (() => {
+  const obj = objBox([-0.03, -0.02, 0], [0.03, 0.02, 0.008], 0) + objBox([-0.03, -0.02, 0.008], [-0.012, 0.02, 0.045], 8);
+  const built = buildMeshSampleProject("bracket.obj", new TextEncoder().encode(obj));
+  return { ...built.robot, name: "Imported Mesh Bracket" };
+})();
+
 export const PHASE9_FIXTURES: readonly RoboticsProject[] = [
   CARTESIAN_3DOF,
   SCARA_4DOF,
@@ -1139,6 +1155,23 @@ export const PHASE9C_FIXTURES: readonly RoboticsProject[] = [
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
 ];
+
+/**
+ * Phase 9D proof scene: two 3-DOF arms mounted facing each other across a
+ * shared workbench shelf, with a free target block prop on the floor.
+ */
+const TWO_ARM_WORKCELL_SCENE: import("./scene.ts").RoboticsScene = {
+  schemaVersion: 1,
+  name: "Two-Arm Workcell",
+  robots: [
+    { id: "robot_left", name: "Left arm", robot: structuredClone(ARM_3DOF), position: [-0.27, 0, 0], rotationDeg: [0, 0, 0] },
+    { id: "robot_right", name: "Right arm", robot: structuredClone(ARM_3DOF), position: [0.27, 0, 0], rotationDeg: [0, 0, 180] },
+  ],
+  props: [
+    { id: "target_block", shape: "box", size: [0.04, 0.04, 0.04], position: [0, 0, 0.02], massKg: 0.05, friction: 0.7, material: "plastic" },
+    { id: "workbench", shape: "box", size: [0.56, 0.10, 0.05], position: [0, 0.17, 0.025], fixed: true, material: "aluminum" },
+  ],
+};
 
 export const PHASE9B_FIXTURES: readonly RoboticsProject[] = [
   ROVER_2WD,
@@ -1170,4 +1203,6 @@ export {
   MOBILE_MANIPULATOR,
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
+  IMPORTED_MESH_BRACKET,
+  TWO_ARM_WORKCELL_SCENE,
 };
