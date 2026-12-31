@@ -104,7 +104,10 @@ export type RobotPart = RobotPartBase &
         kind: "gripper";
         fingerLength?: number;
         width?: number;
+        /** Maximum jaw gap when fully open, in meters. */
         opening?: number;
+        /** Optional circuit servo that opens/closes the jaws. Omit for fixed jaws. */
+        actuator?: RobotGripperActuator;
       }
     | {
         kind: "fastener";
@@ -144,6 +147,37 @@ export interface RobotJointActuator {
   maxTorqueNm?: number;
   /** Optional no-load speed override in deg/s. */
   maxSpeedDegPerSec?: number;
+}
+
+/** Servo binding for a mechanical gripper's open/close jaws. */
+export interface RobotGripperActuator {
+  /** Circuit component id of the servo driving the jaws. */
+  componentId: string;
+  servoModel?: ServoModelId;
+  /** Servo command angle (0-180) that fully closes the jaws. Default 0. */
+  closedAngleDeg?: number;
+  /** Servo command angle (0-180) that fully opens the jaws. Default 180. */
+  openAngleDeg?: number;
+}
+
+export const DEFAULT_GRIPPER_CLOSED_ANGLE_DEG = 0;
+export const DEFAULT_GRIPPER_OPEN_ANGLE_DEG = 180;
+
+/** Stable actuator id for a gripper part in link-local part order. */
+export function gripperActuatorKey(linkId: string, partIndex: number): string {
+  return `gripper_${linkId}_${partIndex}`;
+}
+
+/** Map a servo command angle to a 0..1 jaw opening fraction. */
+export function resolveGripperOpenFraction(
+  actuator: Pick<RobotGripperActuator, "closedAngleDeg" | "openAngleDeg">,
+  servoAngleDeg: number,
+): number {
+  const closed = actuator.closedAngleDeg ?? DEFAULT_GRIPPER_CLOSED_ANGLE_DEG;
+  const open = actuator.openAngleDeg ?? DEFAULT_GRIPPER_OPEN_ANGLE_DEG;
+  const span = open - closed;
+  if (!Number.isFinite(span) || Math.abs(span) < 1e-6) return 0;
+  return Math.min(1, Math.max(0, (servoAngleDeg - closed) / span));
 }
 
 export interface RobotJoint {
@@ -445,6 +479,39 @@ function readRequiredEnum<T extends string>(
   return readOptionalEnum(record, key, allowed, path, issues);
 }
 
+function validateGripperActuator(
+  value: unknown,
+  path: string,
+  issues: RoboticsValidationIssue[],
+): void {
+  if (!isRecord(value)) {
+    addIssue(issues, "invalid_type", path, "Expected a gripper actuator binding object.", value);
+    return;
+  }
+  checkAllowedKeys(value, ["componentId", "servoModel", "closedAngleDeg", "openAngleDeg"], path, issues);
+  readRequiredString(value, "componentId", path, issues, {
+    maxLength: ROBOTICS_LIMITS.maxComponentIdLength,
+    pattern: COMPONENT_ID_PATTERN,
+    patternLabel: "componentId must use letters, digits, _ or -.",
+  });
+  readOptionalEnum(value, "servoModel", ["sg90", "mg996r", "generic"] as const, path, issues);
+  const closed = readOptionalFinite(value, "closedAngleDeg", path, issues, { min: 0, max: 180 });
+  const open = readOptionalFinite(value, "openAngleDeg", path, issues, { min: 0, max: 180 });
+  if (
+    closed !== undefined
+    && open !== undefined
+    && Math.abs(open - closed) < 1
+  ) {
+    addIssue(
+      issues,
+      "invalid_value",
+      `${path}.openAngleDeg`,
+      "openAngleDeg must differ from closedAngleDeg by at least 1 degree.",
+      value.openAngleDeg,
+    );
+  }
+}
+
 function validatePart(
   value: unknown,
   path: string,
@@ -461,7 +528,7 @@ function validatePart(
     disc: ["radius", "thickness", "teeth", "holes"],
     link: ["length", "width", "thickness", "lighteningHoles"],
     bracket: ["style", "width", "height", "depth", "thickness"],
-    gripper: ["fingerLength", "width", "opening"],
+    gripper: ["fingerLength", "width", "opening", "actuator"],
     fastener: ["style", "length", "radius"],
   };
   if (kind) checkAllowedKeys(value, [...baseKeys, ...kindKeys[kind]], path, issues);
@@ -533,6 +600,7 @@ function validatePart(
         min: 0,
         max: ROBOTICS_LIMITS.maxPartDimension,
       });
+      if (value.actuator !== undefined) validateGripperActuator(value.actuator, `${path}.actuator`, issues);
       break;
     }
     case "fastener": {
@@ -898,6 +966,32 @@ export function safeParseRoboticsProject(value: unknown): RoboticsParseResult {
       if (isRecord(rawJoint)) {
         jointsByIndex.push({ joint: rawJoint as unknown as RobotJoint, index });
       }
+    });
+  }
+
+  // Gripper actuators share the same circuit servo pool as joint actuators.
+  if (Array.isArray(value.links)) {
+    value.links.forEach((rawLink, linkIndex) => {
+      if (!isRecord(rawLink) || !Array.isArray(rawLink.parts)) return;
+      const linkId = typeof rawLink.id === "string" ? rawLink.id : `link_${linkIndex}`;
+      rawLink.parts.forEach((rawPart, partIndex) => {
+        if (!isRecord(rawPart) || rawPart.kind !== "gripper" || !isRecord(rawPart.actuator)) return;
+        const componentId = rawPart.actuator.componentId;
+        if (typeof componentId !== "string") return;
+        const path = `$.links[${linkIndex}].parts[${partIndex}].actuator.componentId`;
+        const previous = boundComponentIds.get(componentId);
+        if (previous) {
+          addIssue(
+            issues,
+            "invalid_value",
+            path,
+            `Servo component "${componentId}" is already bound by ${previous}.`,
+            componentId,
+          );
+        } else {
+          boundComponentIds.set(componentId, `gripper on link "${linkId}"`);
+        }
+      });
     });
   }
 

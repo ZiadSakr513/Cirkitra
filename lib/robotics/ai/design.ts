@@ -37,7 +37,7 @@ export const ROBOT_MECHANICAL_CATALOG = [
     kind: "gripper",
     required: "",
     optional: "fingerLength, width, opening",
-    use: "mechanical gripper jaws mounted on the end link. Never add length, thickness, height, depth, radius, size, style, holes, or teeth to a gripper.",
+    use: "mechanical gripper jaws mounted on the end link. Optional actuator {componentId, servoModel, closedAngleDeg, openAngleDeg} binds a spare circuit servo to open/close the jaws; omit actuator for fixed jaws. Never add length, thickness, height, depth, radius, size, style, holes, or teeth to a gripper.",
   },
   {
     kind: "fastener",
@@ -53,7 +53,7 @@ export const ROBOT_PART_FIELD_CONTRACT = `PART FIELD CONTRACT (strict - any fiel
 - disc: required radius; optional thickness, teeth, holes (none|boltCircle|center).
 - link: required length; optional width, thickness, lighteningHoles.
 - bracket: required style (u|l|pan-tilt); optional width, height, depth, thickness.
-- gripper: optional fingerLength, width, opening.
+- gripper: optional fingerLength, width, opening, actuator{componentId, servoModel, closedAngleDeg, openAngleDeg}.
 - fastener: required style (screw|standoff|foot); optional length, radius.
 - Examples of forbidden mixes: height on a fastener, width or height on a plate, opening on anything except a gripper, style on a plate/link/gripper/disc, size on anything except a plate.`;
 
@@ -76,11 +76,11 @@ export const ROBOT_ARCHETYPES = [
   },
   {
     id: "arm-4dof-gripper",
-    title: "4-DOF robot arm with gripper (MeArm/Dobot Magician class, 4 servos, 4 joints)",
+    title: "4-DOF robot arm with gripper (4 arm joints + optional 5th gripper servo)",
     links: "base, turret (slewing disc + rotated U-bracket shoulder clevis), upper_arm (wide link), forearm (narrower link), wrist (small flange disc + compact gripper)",
     joints: "waist [0,0,1] home 0 limits [-90,90]; shoulder [0,1,0] home 0 limits [-90,90] with origin inside the clevis; elbow [0,1,0] home 90 limits [-10,140] at upperArm end; wrist_roll [0,0,1] home 0 limits [-90,90] at forearm end",
     servos: "typically 2 light (SG90) + 2 high-torque (MG996R); match the circuit component types exactly",
-    gripper: "one compact gripper part on the wrist/end link unless explicitly excluded",
+    gripper: "one compact gripper part on the wrist/end link unless explicitly excluded; if the circuit supplies 5 servos for this 4-joint arm, bind the spare servo on the gripper actuator (closedAngleDeg 0, openAngleDeg 180) so the jaws open and close",
   },
   {
     id: "arm-6dof-industrial",
@@ -105,7 +105,7 @@ REFERENCE 4-DOF DESKTOP ARM LAYOUT (use this concrete recipe unless the user ask
 - Upper arm: one thick "link" part at [0,0,0] from the shoulder pivot, length 0.13-0.16, width 0.040-0.055 (X, in the swing plane), thickness 0.018-0.026 (Y, pivot axis), lighteningHoles true. Rendered circular hub bosses at z=0 and z=length act as its bearing eyes.
 - Elbow: joint origin [0, 0, upperArm.length], axis [0,1,0], limits [-10,140], home 90. Forearm: one "link" at [0,0,0], length 0.11-0.15, width 0.032-0.045, thickness 0.016-0.024, lighteningHoles true.
 - Wrist roll (4-DOF): joint origin [0, 0, forearm.length], axis [0,0,1], limits [-90,90], home 0. Wrist link: at most one small flange disc (radius <= 0.022, thickness <= 0.008, origin z = thickness/2) plus the gripper. Never add a large puck disc.
-- Gripper: one "gripper" part at the forearm/wrist end (origin [0,0,length] for 3-DOF, origin [0,0,flangeThickness or 0] on the wrist link for 4-DOF), fingerLength 0.055-0.070, width 0.050-0.062, opening 0.028-0.040. Jaws point along +Z.
+- Gripper: one "gripper" part at the forearm/wrist end (origin [0,0,length] for 3-DOF, origin [0,0,flangeThickness or 0] on the wrist link for 4-DOF), fingerLength 0.055-0.070, width 0.050-0.062, opening 0.028-0.040. Jaws point along +Z. If the circuit supplies an extra servo beyond the arm joints (for example 5 servos on a 4-joint arm, or when the user asks for a gripper that opens and closes), bind it on the gripper part: "actuator": {"componentId": "<spare servo id>", "servoModel": "<model>", "closedAngleDeg": 0, "openAngleDeg": 180}. Otherwise omit actuator so the jaws stay fixed.
 - Pitfalls that make an arm look wrong: thin ruler-like links, a wide flat base with no turret/tower, a bracket floating above the turret disc, a shoulder pivot on the bracket's outer top edge instead of inside the ears, U-bracket ears rotated 90 degrees away from the pitch axis, oversized wrist discs, disconnected decorative parts, or links that do not meet at a common pivot.`;
 
 export const ROBOT_STRUCTURE_GUIDANCE = `GEOMETRY AND PHYSICS CONVENTIONS
@@ -130,8 +130,9 @@ export const ROBOT_MECHANICAL_ONLY_GUIDANCE = `PURELY MECHANICAL 3D ROBOT
 - Never include servos, motors, PCBs, boards, LEDs, lenses, cameras, sensors, batteries, wiring, cables, circuits, or electronic modules as 3D parts or extra fields. Servos live in the circuit; the robot only references their component IDs through joint actuator bindings.`;
 
 export const ROBOT_BINDING_GUIDANCE = `ACTUATOR BINDINGS
-- Every robot joint must have one actuator and every servo component in the supplied circuit must be bound exactly once. The number of robot joints must equal the number of supplied servo components.
-- actuator.componentId must be one of the exact supplied servo component IDs. Never reuse an ID and never invent an ID.
+- Every robot joint must have one actuator and every servo component in the supplied circuit must be bound exactly once across joint actuators and optional gripper actuators. A gripper part may bind one spare servo through its own "actuator" field to open/close the jaws; if the circuit has no spare servo beyond the arm joints, omit the gripper actuator (fixed jaws).
+- For a 4-DOF arm with 5 servos and a gripper, keep exactly 4 arm joints and bind the 5th servo on the gripper part's actuator; do not add a 5th arm joint and do not leave the spare servo unbound.
+- actuator.componentId must be one of the exact supplied servo component IDs. Never reuse an ID across joints and grippers, and never invent an ID.
 - actuator.servoModel must match the component type: sg90-servo -> "sg90", mg996r-servo -> "mg996r", servo -> "generic".
 - actuator.direction is 1 or -1. Set actuator.offsetDeg = homeDeg - direction * 90 so that a centered 90-degree servo command maps to the joint's home angle.
 - Joint IDs and link IDs are lowercase slugs (a-z, 0-9, underscore); component IDs keep their exact supplied case.`;
@@ -139,6 +140,7 @@ export const ROBOT_BINDING_GUIDANCE = `ACTUATOR BINDINGS
 export const ROBOT_GRIPPER_GUIDANCE = `DEFAULT GRIPPER RULE
 - Arm-like robots (robot arm, manipulator, 3/4-DOF arm, servo arm) include exactly one mechanical gripper part on the end link unless the request explicitly excludes a gripper ("no gripper", "without a gripper", "no claw").
 - When the request explicitly excludes a gripper, include zero gripper parts and do not add a gripper joint.
+- If the circuit provides one spare servo beyond the arm joints or the user explicitly asks for the gripper to open/close, bind that spare servo on the gripper part's "actuator" (closedAngleDeg 0, openAngleDeg 180). Never bind a servo that already drives a joint.
 - Pan-tilt mounts do not need a gripper unless the request asks for one. Never add more than one gripper part.`;
 
 export const ROBOT_OUTPUT_GUIDANCE = `OUTPUT CONTRACT
@@ -243,7 +245,17 @@ const PART_OUTPUT_BRANCHES = [
       ...PART_COMMON_PROPERTIES,
       fingerLength: { type: "number", description: "Optional finger length in meters." },
       width: { type: "number", description: "Optional gripper width in meters." },
-      opening: { type: "number", description: "Optional jaw opening in meters." },
+      opening: { type: "number", description: "Maximum jaw opening gap in meters." },
+      actuator: {
+        type: "object",
+        properties: {
+          componentId: { type: "string", description: "Exact supplied circuit servo component ID driving the jaws. Use only a spare servo not bound to a joint." },
+          servoModel: { type: "string", enum: ["sg90", "mg996r", "generic"] },
+          closedAngleDeg: { type: "number", description: "Servo command angle (0-180) for fully closed jaws; default 0." },
+          openAngleDeg: { type: "number", description: "Servo command angle (0-180) for fully open jaws; default 180." },
+        },
+        required: ["componentId"],
+      },
     },
     required: ["kind", "origin", "material"],
   },
@@ -330,6 +342,34 @@ export function buildRobotOutputSchema(servoComponents: readonly RobotServoCompo
       },
     }
     : ACTUATOR_OUTPUT_SCHEMA;
+  const partBranches = PART_OUTPUT_BRANCHES.map((branch) => {
+    const loose = branch as unknown as {
+      properties: Record<string, unknown> & {
+        kind?: { enum?: string[] };
+        actuator?: { properties: Record<string, unknown> };
+      };
+    };
+    if (loose.properties.kind?.enum?.[0] !== "gripper" || !loose.properties.actuator || servoComponents.length === 0) {
+      return branch;
+    }
+    return {
+      ...loose,
+      properties: {
+        ...loose.properties,
+        actuator: {
+          ...loose.properties.actuator,
+          properties: {
+            ...loose.properties.actuator.properties,
+            componentId: {
+              type: "string",
+              enum: servoComponents.map((servo) => servo.componentId),
+              description: "Exact spare circuit servo component ID driving the gripper jaws.",
+            },
+          },
+        },
+      },
+    };
+  });
   return {
     type: "object",
     properties: {
@@ -340,7 +380,16 @@ export function buildRobotOutputSchema(servoComponents: readonly RobotServoCompo
           name: { type: "string" },
           links: {
             type: "array",
-            items: LINK_OUTPUT_SCHEMA,
+            items: {
+              ...LINK_OUTPUT_SCHEMA,
+              properties: {
+                ...LINK_OUTPUT_SCHEMA.properties,
+                parts: {
+                  ...LINK_OUTPUT_SCHEMA.properties.parts,
+                  items: { anyOf: partBranches },
+                },
+              },
+            },
           },
           joints: {
             type: "array",
@@ -415,13 +464,13 @@ export function robotRepairInstructions(issues: readonly string[]): string[] {
     instructions.push("Use only mechanical part kinds (plate, disc, link, bracket, gripper, fastener) and their documented fields/materials. Remove any servo, PCB, LED, wire, sensor, or electronic fields from the 3D robot; servos exist only as joint actuator bindings.");
   }
   if (/Unknown field|Expected one of/i.test(joined)) {
-    instructions.push("Part-field repair: every part may contain only the common fields kind, origin, rotationDeg, material plus fields valid for its own kind. plate: size, cornerRadius, holes(none|corners|grid|slot). disc: radius, thickness, teeth, holes(none|boltCircle|center). link: length, width, thickness, lighteningHoles. bracket: style(u|l|pan-tilt), width, height, depth, thickness. gripper: fingerLength, width, opening. fastener: style(screw|standoff|foot), length, radius. Remove every unsupported field: fasteners use length/radius, never height; plates use size, never width/height/depth; only grippers use opening; only brackets use bracket styles and height/depth; never add massKg, centerOfMass, inertiaDiagonalKgM2, friction, damping, armature, or frictionLoss overrides.");
+    instructions.push("Part-field repair: every part may contain only the common fields kind, origin, rotationDeg, material plus fields valid for its own kind. plate: size, cornerRadius, holes(none|corners|grid|slot). disc: radius, thickness, teeth, holes(none|boltCircle|center). link: length, width, thickness, lighteningHoles. bracket: style(u|l|pan-tilt), width, height, depth, thickness. gripper: fingerLength, width, opening, optional actuator{componentId, servoModel, closedAngleDeg, openAngleDeg}. fastener: style(screw|standoff|foot), length, radius. Remove every unsupported field: fasteners use length/radius, never height; plates use size, never width/height/depth; only grippers use opening; only brackets use bracket styles and height/depth; never add massKg, centerOfMass, inertiaDiagonalKgM2, friction, damping, armature, or frictionLoss overrides.");
   }
   if (/actuator|servo|componentId|servoModel|offsetDeg|bound/i.test(joined)) {
-    instructions.push("Binding repair: give every joint exactly one actuator, bind every supplied circuit servo component ID exactly once, do not invent or reuse component IDs, set servoModel to match the circuit component type (sg90-servo->sg90, mg996r-servo->mg996r, servo->generic), and set offsetDeg = homeDeg - direction * 90.");
+    instructions.push("Binding repair: give every joint exactly one actuator, bind every supplied circuit servo component ID exactly once across joint actuators and optional gripper actuators, do not invent or reuse component IDs, set servoModel to match the circuit component type (sg90-servo->sg90, mg996r-servo->mg996r, servo->generic), and set offsetDeg = homeDeg - direction * 90. A gripper actuator uses {componentId, servoModel, closedAngleDeg, openAngleDeg} and must use a spare servo not bound to any joint.");
   }
   if (/gripper/i.test(joined)) {
-    instructions.push("Gripper repair: include exactly one gripper part on an end/leaf link for arm-like robots unless the request explicitly excludes a gripper; when excluded, include no gripper parts.");
+    instructions.push("Gripper repair: include exactly one gripper part on an end/leaf link for arm-like robots unless the request explicitly excludes a gripper; when excluded, include no gripper parts. If the circuit has one more servo than the robot joints, bind that spare servo on the gripper actuator; if servo count equals joint count, keep the gripper static without an actuator.");
   }
   if (/origin|geometry|rest on the ground|ground plane|child link|disconnected|touch|clevis|bracket/i.test(joined)) {
     instructions.push("Geometry repair: keep the single root link's lowest point at z=0 (for example rubber feet plus a base plate), place every joint origin on or inside the parent link geometry with no gap, and make the child link's parts start at or touch the child frame origin (0,0,0). Remember a bracket of height h is centered on its origin (spans z +/- h/2), while a link spans z=0..length; compute the actual surface before placing a joint. All parts in one link must touch or overlap (a turret disc and its shoulder bracket must share a face; no floating brackets). For a shoulder/elbow pitch joint about [0,1,0], orient the supporting U-bracket with rotationDeg [0,0,90] so its ears flank the arm across the pivot axis, and put the joint origin inside the clevis ears (about 72% up the bracket height), not on the outer top edge.");

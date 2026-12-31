@@ -1304,6 +1304,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     }
     return next;
   }, [robotBindings, robotElectrical]);
+  const robotGripperDrives = useMemo(
+    () => robotBindings?.gripperDrives,
+    [robotBindings],
+  );
 
   const handleRobotTelemetry = (telemetry: RobotViewportTelemetry) => {
     if (!robotModel) return;
@@ -2490,6 +2494,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 lifecycle={robotLifecycle}
                 drives={robotDrives}
                 bindings={robotBindings?.joints}
+                grippers={robotGripperDrives}
                 electrical={robotElectrical}
                 supplies={robotSupplies}
                 onTelemetry={handleRobotTelemetry}

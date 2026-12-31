@@ -194,8 +194,18 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
   const servos = listCircuitServoComponents(circuitProject);
   if (servos.length === 0) return ["The circuit has no servo components to bind to robot joints."];
   const byId = new Map(servos.map((servo) => [servo.componentId, servo]));
-  if (robot.joints.length !== servos.length) {
-    issues.push(`Robot must have exactly ${servos.length} joint${servos.length === 1 ? "" : "s"}, one for each supplied servo component, but it has ${robot.joints.length}.`);
+  const actuatedGrippers = robot.links.flatMap((link) =>
+    link.parts
+      .map((part, partIndex) => ({ link, part, partIndex }))
+      .filter((entry) => entry.part.kind === "gripper" && entry.part.actuator !== undefined),
+  );
+  const drivenCount = robot.joints.length + actuatedGrippers.length;
+  if (drivenCount !== servos.length) {
+    if (actuatedGrippers.length === 0) {
+      issues.push(`Robot must have exactly ${servos.length} joint${servos.length === 1 ? "" : "s"}, one for each supplied servo component, but it has ${robot.joints.length}.`);
+    } else {
+      issues.push(`Robot must have exactly ${servos.length} driven actuator${servos.length === 1 ? "" : "s"} (${robot.joints.length} joint${robot.joints.length === 1 ? "" : "s"} + ${actuatedGrippers.length} gripper actuator${actuatedGrippers.length === 1 ? "" : "s"}), one for each supplied servo component, but it has ${drivenCount}.`);
+    }
   }
   const used = new Map<string, string>();
   robot.joints.forEach((joint, index) => {
@@ -211,9 +221,9 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
     }
     const existing = used.get(actuator.componentId);
     if (existing) {
-      issues.push(`$.joints[${index}].actuator.componentId "${actuator.componentId}" is already bound to joint "${existing}"; each servo component may bind only one joint.`);
+      issues.push(`$.joints[${index}].actuator.componentId "${actuator.componentId}" is already bound to ${existing}; each servo component may bind only one joint or gripper actuator.`);
     } else {
-      used.set(actuator.componentId, joint.id);
+      used.set(actuator.componentId, `joint "${joint.id}"`);
     }
     const expectedModel = servo.servoModel;
     if ((actuator.servoModel ?? "generic") !== expectedModel) {
@@ -224,9 +234,29 @@ function bindingIssues(robot: RoboticsProject, circuitProject: CircuitProject): 
       issues.push(`$.joints[${index}].actuator.offsetDeg is ${actuator.offsetDeg} but must be ${expectedOffset} (= homeDeg - direction * 90) so a centered 90° servo command holds the home pose.`);
     }
   });
+  for (const { link, part, partIndex } of actuatedGrippers) {
+    if (part.kind !== "gripper" || !part.actuator) continue;
+    const actuator = part.actuator;
+    const path = `$.links[${robot.links.indexOf(link)}].parts[${partIndex}].actuator`;
+    const servo = byId.get(actuator.componentId);
+    if (!servo) {
+      issues.push(`${path}.componentId "${actuator.componentId}" is not a supplied circuit servo component. Use exactly one of: ${servos.map((item) => `${item.componentId} (${item.type})`).join(", ")}.`);
+      continue;
+    }
+    const existing = used.get(actuator.componentId);
+    if (existing) {
+      issues.push(`${path}.componentId "${actuator.componentId}" is already bound to ${existing}; each servo component may bind only one joint or gripper actuator.`);
+    } else {
+      used.set(actuator.componentId, `gripper on link "${link.id}"`);
+    }
+    const expectedModel = servo.servoModel;
+    if ((actuator.servoModel ?? "generic") !== expectedModel) {
+      issues.push(`${path}.servoModel must be "${expectedModel}" to match circuit servo component "${servo.componentId}" (${servo.type}).`);
+    }
+  }
   for (const servo of servos) {
     if (!used.has(servo.componentId)) {
-      issues.push(`Servo component "${servo.componentId}" (${servo.label}) is not bound to any robot joint; every supplied servo component must be bound exactly once.`);
+      issues.push(`Servo component "${servo.componentId}" (${servo.label}) is not bound to any robot joint or gripper actuator; every supplied servo component must be bound exactly once.`);
     }
   }
   return issues;

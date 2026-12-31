@@ -534,7 +534,7 @@ test("Phase 5 couples the circuit simulator, shared lifecycle, and robot drives 
   assert.match(bindings, /status: "not-attached"/);
   assert.match(bindings, /resolveServoPowered\(project, snapshot, component\) \? "active" : "unpowered"/);
   assert.match(bindings, /status: "unbound"/);
-  assert.match(bindings, /actuator\.offsetDeg \+ actuator\.direction \* servoAngleDeg/);
+  assert.match(bindings, /actuator\.offsetDeg \+ actuator\.direction \* (?:signal\.)?servoAngleDeg/);
 
   const testScript = JSON.parse(packageJson).scripts.test;
   assert.match(testScript, /lib\/circuit\/potentiometer\.test\.ts/);

@@ -409,30 +409,46 @@ function createGripperLocalGroup(part: Extract<RobotPart, { kind: "gripper" }>):
     [0, 0, dims.palmLength * 0.86],
   );
 
-  // Jaws, rubber pads, and pivot pins.
+  // Jaws, rubber pads, and pivot pins. Each jaw lives in its own group so
+  // actuated grippers can slide both jaws along +/-Y while fixed grippers stay put.
   const jawZ = dims.palmLength + dims.jawLength / 2;
   const padThickness = Math.min(0.0028, dims.jawThickness * 0.3);
+  const closedCenterY = dims.jawThickness / 2 + 0.0008;
+  const openCenterY = Math.max(dims.jawCenterY, closedCenterY + 0.004);
+  const restCenterY = part.actuator ? openCenterY : dims.jawCenterY;
+  const jawWidthGeom = roundedBoxGeometry(
+    dims.jawWidthX,
+    dims.jawThickness,
+    dims.jawLength,
+    Math.min(0.0022, dims.jawThickness * 0.28),
+  );
+  const padGeom = roundedBoxGeometry(
+    dims.jawWidthX * 0.7,
+    padThickness,
+    dims.jawLength * 0.56,
+    0.0006,
+  );
+  const pinGeometry = cachedGeometry(
+    `pin-y:${numKey(dims.jawWidthX)}`,
+    () => new THREE.CylinderGeometry(0.0042, 0.0042, dims.jawWidthX * 1.12, 20),
+  );
+  const jawGroups = new Map<number, THREE.Group>();
   for (const sign of [-1, 1]) {
-    const jawY = sign * dims.jawCenterY;
-    attachMesh(
-      group,
-      roundedBoxGeometry(dims.jawWidthX, dims.jawThickness, dims.jawLength, Math.min(0.0022, dims.jawThickness * 0.28)),
-      jawMaterial,
-      [0, jawY, jawZ],
-    );
-    const padY = jawY - sign * (dims.jawThickness / 2 + padThickness / 2);
-    attachMesh(
-      group,
-      roundedBoxGeometry(dims.jawWidthX * 0.7, padThickness, dims.jawLength * 0.56, 0.0006),
-      padMaterial,
-      [0, padY, dims.palmLength + dims.jawLength * 0.58],
-    );
-    const pinGeometry = cachedGeometry(
-      `pin-y:${numKey(dims.jawWidthX)}`,
-      () => new THREE.CylinderGeometry(0.0042, 0.0042, dims.jawWidthX * 1.12, 20),
-    );
-    attachMesh(group, pinGeometry, hardwareMaterial("hubSteel"), [0, jawY, dims.palmLength + dims.jawLength * 0.14]);
+    const jaw = new THREE.Group();
+    attachMesh(jaw, jawWidthGeom, jawMaterial, [0, 0, jawZ]);
+    const padY = -sign * (dims.jawThickness / 2 + padThickness / 2);
+    attachMesh(jaw, padGeom, padMaterial, [0, padY, dims.palmLength + dims.jawLength * 0.58]);
+    attachMesh(jaw, pinGeometry, hardwareMaterial("hubSteel"), [0, 0, dims.palmLength + dims.jawLength * 0.14]);
+    jaw.position.y = sign * restCenterY;
+    group.add(jaw);
+    jawGroups.set(sign, jaw);
   }
+  group.userData.gripperJaws = {
+    left: jawGroups.get(-1)!,
+    right: jawGroups.get(1)!,
+    closedCenterY,
+    openCenterY,
+  };
   return group;
 }
 
@@ -487,6 +503,7 @@ export function createPartGroup(part: RobotPart): THREE.Group {
     local = createBracketLocalGroup(part);
   } else if (part.kind === "gripper") {
     local = createGripperLocalGroup(part);
+    if (local.userData.gripperJaws) outer.userData.gripperJaws = local.userData.gripperJaws;
   } else {
     local = createFastenerLocalGroup(part);
   }

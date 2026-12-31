@@ -4,7 +4,13 @@ import type { CircuitComponent, CircuitProject } from "../circuit/types.ts";
 import { resolveComponentBoardPinEndpoints } from "../simulator/circuit-state.ts";
 import type { ServoState, SimulatorSnapshot } from "../simulator/types.ts";
 import { clampNumber } from "./math.ts";
-import type { RoboticsProject } from "./schema.ts";
+import {
+  DEFAULT_GRIPPER_CLOSED_ANGLE_DEG,
+  DEFAULT_GRIPPER_OPEN_ANGLE_DEG,
+  gripperActuatorKey,
+  resolveGripperOpenFraction,
+  type RoboticsProject,
+} from "./schema.ts";
 
 export const SERVO_COMPONENT_TYPES = ["servo", "sg90-servo", "mg996r-servo"] as const;
 
@@ -39,12 +45,72 @@ export interface RobotJointBinding {
   servoPin: number | null;
 }
 
+export interface RobotGripperBinding {
+  gripperKey: string;
+  linkId: string;
+  linkName: string;
+  componentId: string;
+  componentLabel: string | null;
+  status: RobotJointBindingStatus;
+  /** 0 = closed jaws, 1 = fully open jaws. */
+  openFraction: number;
+  enabled: boolean;
+  servoAngleDeg: number | null;
+  servoPin: number | null;
+  closedAngleDeg: number;
+  openAngleDeg: number;
+}
+
+export interface RobotGripperDriveCommand {
+  openFraction: number;
+  enabled: boolean;
+}
+
 export interface RobotJointDriveResolution {
   joints: Record<string, RobotJointBinding>;
   /** Drives for every actuator-bound joint, including inactive ones. */
   drives: Record<string, RobotJointDriveCommand>;
+  /** Actuated gripper servo bindings keyed by gripperActuatorKey(linkId, partIndex). */
+  grippers: Record<string, RobotGripperBinding>;
+  /** Jaw drives for every actuator-bound gripper. */
+  gripperDrives: Record<string, RobotGripperDriveCommand>;
   activeCount: number;
   totalCount: number;
+}
+
+interface ResolvedServoSignal {
+  status: RobotJointBindingStatus;
+  componentLabel: string | null;
+  servoAngleDeg: number | null;
+  servoPin: number | null;
+}
+
+function resolveServoSignal(
+  project: CircuitProject | null | undefined,
+  snapshot: SimulatorSnapshot | null | undefined,
+  actuator: { componentId: string },
+): ResolvedServoSignal {
+  const component = project?.components.find((candidate) => candidate.id === actuator.componentId);
+  if (!project || !snapshot || !component || !isServoComponentType(component.type)) {
+    return { status: "unbound", componentLabel: null, servoAngleDeg: null, servoPin: null };
+  }
+  const componentLabel = component.label;
+  const signalEndpoints = resolveComponentBoardPinEndpoints(project, component.id, "SIG")
+    .filter((endpoint) => endpoint.boardId !== "ground" && resolveBoardPin(endpoint.boardId, endpoint.pin) !== undefined);
+  if (signalEndpoints.length === 0) {
+    return { status: "unwired", componentLabel, servoAngleDeg: null, servoPin: null };
+  }
+  const servo = snapshot.servos?.find((candidate) =>
+    signalEndpoints.some((endpoint) => endpointMatchesServo(endpoint, candidate, project)));
+  if (!servo) {
+    return { status: "not-attached", componentLabel, servoAngleDeg: null, servoPin: null };
+  }
+  return {
+    status: resolveServoPowered(project, snapshot, component) ? "active" : "unpowered",
+    componentLabel,
+    servoAngleDeg: clampNumber(servo.angle, 0, 180),
+    servoPin: servo.pin,
+  };
 }
 
 export function isServoComponentType(type: string): boolean {
@@ -105,6 +171,8 @@ export function resolveRobotJointDrives(
 ): RobotJointDriveResolution {
   const joints: Record<string, RobotJointBinding> = {};
   const drives: Record<string, RobotJointDriveCommand> = {};
+  const grippers: Record<string, RobotGripperBinding> = {};
+  const gripperDrives: Record<string, RobotGripperDriveCommand> = {};
   let activeCount = 0;
   let totalCount = 0;
 
@@ -113,60 +181,55 @@ export function resolveRobotJointDrives(
     if (!actuator) continue;
     totalCount += 1;
     const homeTarget = clampNumber(joint.homeDeg, joint.limits.minDeg, joint.limits.maxDeg);
-    const base: RobotJointBinding = {
+    const signal = resolveServoSignal(project, snapshot, actuator);
+    const targetDeg = signal.servoAngleDeg === null ? homeTarget : clampNumber(actuator.offsetDeg + actuator.direction * signal.servoAngleDeg, joint.limits.minDeg, joint.limits.maxDeg);
+    const binding: RobotJointBinding = {
       jointId: joint.id,
       jointName: joint.name,
       componentId: actuator.componentId,
-      componentLabel: null,
-      status: "unbound",
-      targetDeg: homeTarget,
-      enabled: false,
-      servoAngleDeg: null,
-      servoPin: null,
+      componentLabel: signal.componentLabel,
+      status: signal.status,
+      targetDeg,
+      enabled: signal.status === "active",
+      servoAngleDeg: signal.servoAngleDeg,
+      servoPin: signal.servoPin,
     };
-
-    const component = project?.components.find((candidate) => candidate.id === actuator.componentId);
-    if (!project || !snapshot || !component || !isServoComponentType(component.type)) {
-      joints[joint.id] = base;
-      drives[joint.id] = { targetDeg: base.targetDeg, enabled: false };
-      continue;
-    }
-
-    let binding: RobotJointBinding = { ...base, componentLabel: component.label };
-
-    const signalEndpoints = resolveComponentBoardPinEndpoints(project, component.id, "SIG")
-      .filter((endpoint) => endpoint.boardId !== "ground" && resolveBoardPin(endpoint.boardId, endpoint.pin) !== undefined);
-    if (signalEndpoints.length === 0) {
-      binding = { ...binding, status: "unwired" };
-    } else {
-      const servo = snapshot.servos?.find((candidate) =>
-        signalEndpoints.some((endpoint) => endpointMatchesServo(endpoint, candidate, project)));
-      if (!servo) {
-        binding = { ...binding, status: "not-attached" };
-      } else {
-        const servoAngleDeg = clampNumber(servo.angle, 0, 180);
-        const targetDeg = clampNumber(
-          actuator.offsetDeg + actuator.direction * servoAngleDeg,
-          joint.limits.minDeg,
-          joint.limits.maxDeg,
-        );
-        binding = {
-          ...binding,
-          servoAngleDeg,
-          servoPin: servo.pin,
-          targetDeg,
-          status: resolveServoPowered(project, snapshot, component) ? "active" : "unpowered",
-        };
-      }
-    }
-
-    if (binding.status === "active") {
-      binding.enabled = true;
-      activeCount += 1;
-    }
+    if (binding.status === "active") activeCount += 1;
     joints[joint.id] = binding;
     drives[joint.id] = { targetDeg: binding.targetDeg, enabled: binding.enabled };
   }
 
-  return { joints, drives, activeCount, totalCount };
+  for (const link of robot.links) {
+    link.parts.forEach((part, partIndex) => {
+      if (part.kind !== "gripper" || !part.actuator) return;
+      const actuator = part.actuator;
+      const gripperKey = gripperActuatorKey(link.id, partIndex);
+      const closedAngleDeg = actuator.closedAngleDeg ?? DEFAULT_GRIPPER_CLOSED_ANGLE_DEG;
+      const openAngleDeg = actuator.openAngleDeg ?? DEFAULT_GRIPPER_OPEN_ANGLE_DEG;
+      totalCount += 1;
+      const signal = resolveServoSignal(project, snapshot, actuator);
+      const openFraction = signal.servoAngleDeg === null
+        ? 0
+        : resolveGripperOpenFraction(actuator, signal.servoAngleDeg);
+      const binding: RobotGripperBinding = {
+        gripperKey,
+        linkId: link.id,
+        linkName: link.name,
+        componentId: actuator.componentId,
+        componentLabel: signal.componentLabel,
+        status: signal.status,
+        openFraction,
+        enabled: signal.status === "active",
+        servoAngleDeg: signal.servoAngleDeg,
+        servoPin: signal.servoPin,
+        closedAngleDeg,
+        openAngleDeg,
+      };
+      if (binding.status === "active") activeCount += 1;
+      grippers[gripperKey] = binding;
+      gripperDrives[gripperKey] = { openFraction: binding.openFraction, enabled: binding.enabled };
+    });
+  }
+
+  return { joints, drives, grippers, gripperDrives, activeCount, totalCount };
 }

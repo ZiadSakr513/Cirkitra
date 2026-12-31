@@ -19,7 +19,7 @@ import {
   ROBOT_BINDING_STATUS_LABELS,
   type RobotJointBinding,
 } from "../lib/robotics/bindings.ts";
-import type { RoboticsProject, RobotJoint, Vec3 } from "../lib/robotics/schema.ts";
+import { gripperActuatorKey, type RoboticsProject, type RobotJoint, type Vec3 } from "../lib/robotics/schema.ts";
 import { RobotInspector, type RobotSensorComponentOption } from "./robot-inspector";
 import {
   ROBOT_STATE_FLOATS_PER_BODY,
@@ -75,6 +75,12 @@ export interface RobotViewportElectrical {
   minSupplyVoltageV: number | null;
 }
 
+export interface RobotViewportGripperDrive {
+  /** 0 = jaws closed, 1 = jaws fully open. */
+  openFraction: number;
+  enabled?: boolean;
+}
+
 export interface RobotViewportProps {
   model: RoboticsProject;
   onViewportStatus?: (status: RobotViewportStatus) => void;
@@ -86,6 +92,8 @@ export interface RobotViewportProps {
   drives?: Record<string, RobotViewportDrive>;
   /** Circuit binding statuses used for read-only joint status rows. */
   bindings?: Record<string, RobotJointBinding>;
+  /** Circuit-resolved jaw openings for actuated gripper parts. */
+  grippers?: Record<string, RobotViewportGripperDrive>;
   /** Latest Studio electrical summary (scales + warnings). Live readings render inside the viewport. */
   electrical?: RobotViewportElectrical | null;
   /** Per-joint circuit supply state used for live viewport electrical evaluation. */
@@ -106,6 +114,7 @@ interface RobotEngine {
 interface RobotViewportDebugApi {
   modelName: string;
   getLinkWorldPoses: () => Record<string, { position: Vec3; quaternion: [number, number, number, number] }>;
+  getGripperOpenFractions: () => Record<string, number>;
 }
 
 interface JointTelemetry {
@@ -204,6 +213,7 @@ export function RobotViewport({
   lifecycle,
   drives,
   bindings,
+  grippers,
   electrical,
   supplies,
   onTelemetry,
@@ -227,6 +237,8 @@ export function RobotViewport({
   const servoPowerRef = useRef(true);
   const lifecycleRef = useRef(lifecycle);
   const drivesRef = useRef(drives);
+  const grippersRef = useRef(grippers);
+  const applyGripperVisualsRef = useRef<(() => void) | null>(null);
   const electricalRef = useRef(electrical);
   const suppliesRef = useRef(supplies);
   const uiElectricalTrackerRef = useRef(createRobotElectricalTrackerState());
@@ -290,6 +302,11 @@ export function RobotViewport({
   useEffect(() => {
     suppliesRef.current = supplies;
   }, [supplies]);
+
+  useEffect(() => {
+    grippersRef.current = grippers;
+    applyGripperVisualsRef.current?.();
+  }, [grippers]);
 
   useEffect(() => {
     lifecycleRef.current = lifecycle;
@@ -483,13 +500,53 @@ export function RobotViewport({
 
     // Flat link groups are driven directly by MuJoCo world body poses.
     const linkGroups = new Map<string, THREE.Group>();
+    const gripperVisuals: Array<{
+      key: string;
+      left: THREE.Object3D;
+      right: THREE.Object3D;
+      closedCenterY: number;
+      openCenterY: number;
+      lastFraction: number;
+    }> = [];
     for (const link of model.links) {
       const group = new THREE.Group();
       group.name = `link-${link.id}`;
-      for (const part of link.parts) group.add(createPartGroup(part));
+      link.parts.forEach((part, partIndex) => {
+        const partGroup = createPartGroup(part);
+        group.add(partGroup);
+        if (part.kind === "gripper" && part.actuator) {
+          const handles = partGroup.userData.gripperJaws as
+            | { left: THREE.Object3D; right: THREE.Object3D; closedCenterY: number; openCenterY: number }
+            | undefined;
+          if (handles) {
+            gripperVisuals.push({
+              key: gripperActuatorKey(link.id, partIndex),
+              left: handles.left,
+              right: handles.right,
+              closedCenterY: handles.closedCenterY,
+              openCenterY: handles.openCenterY,
+              lastFraction: Number.NaN,
+            });
+          }
+        }
+      });
       robotRoot.add(group);
       linkGroups.set(link.id, group);
     }
+    const applyGripperVisuals = () => {
+      for (const visual of gripperVisuals) {
+        const drive = grippersRef.current?.[visual.key];
+        // Standalone previews without circuit drives keep the jaws open.
+        const fraction = clampNumber(drive?.openFraction ?? 1, 0, 1);
+        if (fraction === visual.lastFraction) continue;
+        visual.lastFraction = fraction;
+        const centerY = visual.closedCenterY + (visual.openCenterY - visual.closedCenterY) * fraction;
+        visual.left.position.y = -centerY;
+        visual.right.position.y = centerY;
+      }
+    };
+    applyGripperVisualsRef.current = applyGripperVisuals;
+    applyGripperVisuals();
     const linkById = new Map(model.links.map((link) => [link.id, link]));
     for (const joint of model.joints) {
       const parentGroup = linkGroups.get(joint.parentLinkId);
@@ -637,6 +694,7 @@ export function RobotViewport({
         group.position.set(buffer[offset], buffer[offset + 1], buffer[offset + 2]);
         group.quaternion.set(buffer[offset + 4], buffer[offset + 5], buffer[offset + 6], buffer[offset + 3]);
       }
+      applyGripperVisuals();
     };
 
     const worker = new Worker(new URL("./robot-physics.worker.ts", import.meta.url), { type: "module" });
@@ -735,6 +793,12 @@ export function RobotViewport({
     if (process.env.NODE_ENV !== "production") {
       debugApi = {
         modelName: model.name,
+        getGripperOpenFractions: () => Object.fromEntries(
+          gripperVisuals.map((visual) => [
+            visual.key,
+            Number.isFinite(visual.lastFraction) ? visual.lastFraction : 1,
+          ]),
+        ),
         getLinkWorldPoses: () => {
           robotRoot.updateMatrixWorld(true);
           const poses: Record<string, { position: Vec3; quaternion: [number, number, number, number] }> = {};
@@ -782,6 +846,7 @@ export function RobotViewport({
       if (workerRef.current === worker) workerRef.current = null;
       metadataRef.current = null;
       latestStateRef.current = null;
+      if (applyGripperVisualsRef.current === applyGripperVisuals) applyGripperVisualsRef.current = null;
       if (debugApi) clearRobotViewportDebug(debugApi);
       for (const item of disposables) item.dispose();
       environmentTexture.dispose();

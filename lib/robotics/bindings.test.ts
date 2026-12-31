@@ -8,7 +8,7 @@ import { safeParseCircuitProject } from "../circuit/schema.ts";
 import { resolveRobotJointDrives } from "./bindings.ts";
 import { createRoboticsArmDemoProject } from "./demo-project.ts";
 import { ARM_3DOF, cloneRobotFixture } from "./fixtures.ts";
-import type { RoboticsProject } from "./schema.ts";
+import { resolveGripperOpenFraction, type RoboticsProject } from "./schema.ts";
 
 function simulate(project: CircuitProject, advanceMs = 120): SimulatorSnapshot {
   const simulator = new MultiBoardSimulator(project.code);
@@ -32,6 +32,16 @@ function withPotValues(project: CircuitProject, values: Record<string, number>):
 function withoutWire(project: CircuitProject, wireId: string): CircuitProject {
   return { ...project, connections: project.connections.filter((wire) => wire.id !== wireId) };
 }
+
+test("gripper opening fractions map servo angles linearly with configurable closed/open angles", () => {
+  assert.equal(resolveGripperOpenFraction({}, 0), 0);
+  assert.equal(resolveGripperOpenFraction({}, 90), 0.5);
+  assert.equal(resolveGripperOpenFraction({}, 180), 1);
+  assert.equal(resolveGripperOpenFraction({ closedAngleDeg: 20, openAngleDeg: 160 }, 20), 0);
+  assert.equal(resolveGripperOpenFraction({ closedAngleDeg: 20, openAngleDeg: 160 }, 90), 0.5);
+  assert.equal(resolveGripperOpenFraction({ closedAngleDeg: 20, openAngleDeg: 160 }, 200), 1);
+  assert.equal(resolveGripperOpenFraction({ closedAngleDeg: 160, openAngleDeg: 20 }, 20), 1);
+});
 
 test("demo project bindings resolve active drives and map pot positions through the sketch", () => {
   const project = createRoboticsArmDemoProject();

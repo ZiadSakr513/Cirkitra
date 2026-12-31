@@ -45,6 +45,13 @@ const arm4Circuit = circuitFrom([
   ["servo_elbow", "mg996r-servo"],
   ["servo_wrist", "sg90-servo"],
 ]);
+const arm5Circuit = circuitFrom([
+  ["servo_waist", "sg90-servo"],
+  ["servo_shoulder", "mg996r-servo"],
+  ["servo_elbow", "mg996r-servo"],
+  ["servo_wrist", "sg90-servo"],
+  ["servo_gripper", "sg90-servo"],
+]);
 
 function stubProbe(result: { ok: boolean; issues?: string[] } = { ok: true }): RobotProbe {
   return async () => ({ ok: result.ok, issues: result.issues ?? [], steps: result.ok ? 400 : 0 });
@@ -74,6 +81,51 @@ test("real MuJoCo probe and validation accept the pan-tilt, 3-DOF, and 4-DOF gri
       assert.deepEqual(result.warnings, []);
       assert.deepEqual(result.issues, []);
     }
+  }
+});
+
+test("actuated gripper binds a spare fifth servo while static grippers keep the four-servo contract", async () => {
+  const robot = structuredClone(ARM_4DOF_GRIPPER);
+  const wrist = robot.links.find((link) => link.id === "wrist")!;
+  const gripper = wrist.parts.find((part) => part.kind === "gripper")!;
+  assert.equal(gripper.kind, "gripper");
+  if (gripper.kind !== "gripper") return;
+  gripper.actuator = { componentId: "servo_gripper", servoModel: "sg90", closedAngleDeg: 0, openAngleDeg: 180 };
+
+  const actuated = await validateGeneratedRobot(robot, {
+    circuitProject: arm5Circuit,
+    prompt: "Create a 4-DOF robot arm with 5 servos and a gripper that opens and closes",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(actuated.ok, true, JSON.stringify(actuated.ok ? [] : actuated.issues));
+  if (actuated.ok) {
+    const savedGripper = actuated.robot.links.find((link) => link.id === "wrist")!.parts.find((part) => part.kind === "gripper");
+    assert.equal(savedGripper?.kind === "gripper" ? savedGripper.actuator?.componentId : undefined, "servo_gripper");
+  }
+
+  const duplicate = structuredClone(robot);
+  const duplicateGripper = duplicate.links.find((link) => link.id === "wrist")!.parts.find((part) => part.kind === "gripper")!;
+  if (duplicateGripper.kind === "gripper" && duplicateGripper.actuator) {
+    duplicateGripper.actuator.componentId = "servo_wrist";
+  }
+  const duplicateResult = await validateGeneratedRobot(duplicate, {
+    circuitProject: arm5Circuit,
+    prompt: "Create a 4-DOF robot arm with 5 servos and a gripper",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(duplicateResult.ok, false);
+  if (!duplicateResult.ok) {
+    assert.ok(duplicateResult.issues.some((issue) => /already bound (?:to joint "wrist"|by wrist)/.test(issue)), JSON.stringify(duplicateResult.issues));
+  }
+
+  const noSpare = await validateGeneratedRobot(robot, {
+    circuitProject: arm4Circuit,
+    prompt: "Create a 4-DOF robot arm with a gripper that opens and closes",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(noSpare.ok, false);
+  if (!noSpare.ok) {
+    assert.ok(noSpare.issues.some((issue) => /must have exactly 4 driven actuators/.test(issue)), JSON.stringify(noSpare.issues));
   }
 });
 

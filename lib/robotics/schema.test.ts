@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { ARM_3DOF, PAN_TILT_2DOF, VALID_ROBOT_FIXTURES, cloneRobotFixture } from "./fixtures.ts";
+import { ARM_3DOF, ARM_4DOF_GRIPPER, PAN_TILT_2DOF, VALID_ROBOT_FIXTURES, cloneRobotFixture } from "./fixtures.ts";
 import {
   ROBOTICS_SCHEMA_VERSION,
   RoboticsValidationError,
@@ -202,6 +202,25 @@ test("requires the single root link to rest on the ground plane", () => {
 
   const resting = singlePlate({ origin: [0, 0, 0.0105] });
   assert.equal(safeParseRoboticsProject(resting).success, true);
+});
+
+test("gripper actuators validate and cannot reuse a joint servo component", () => {
+  const robot = cloneRobotFixture(ARM_4DOF_GRIPPER);
+  const gripper = robot.links.find((link) => link.id === "wrist")!.parts.find((part) => part.kind === "gripper")!;
+  assert.equal(gripper.kind, "gripper");
+  if (gripper.kind !== "gripper") return;
+  gripper.actuator = { componentId: "servo_gripper", servoModel: "sg90", closedAngleDeg: 10, openAngleDeg: 170 };
+  assert.equal(safeParseRoboticsProject(robot).success, true);
+
+  const duplicate = structuredClone(robot);
+  const duplicateGripper = duplicate.links.find((link) => link.id === "wrist")!.parts.find((part) => part.kind === "gripper")!;
+  if (duplicateGripper.kind === "gripper" && duplicateGripper.actuator) duplicateGripper.actuator.componentId = "servo_wrist";
+  assert.ok(failedIssues(duplicate).some((issue) => /already bound/.test(issue.message)));
+
+  const badAngles = structuredClone(robot);
+  const badGripper = badAngles.links.find((link) => link.id === "wrist")!.parts.find((part) => part.kind === "gripper")!;
+  if (badGripper.kind === "gripper" && badGripper.actuator) badGripper.actuator.openAngleDeg = 10;
+  assert.ok(failedIssues(badAngles).some((issue) => /openAngleDeg must differ/.test(issue.message)));
 });
 
 test("parseRoboticsProject throws RoboticsValidationError with paths", () => {

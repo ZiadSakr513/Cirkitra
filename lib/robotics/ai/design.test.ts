@@ -105,7 +105,7 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
     disc: ["kind", "origin", "rotationDeg", "material", "radius", "thickness", "teeth", "holes"],
     link: ["kind", "origin", "rotationDeg", "material", "length", "width", "thickness", "lighteningHoles"],
     bracket: ["kind", "origin", "rotationDeg", "material", "style", "width", "height", "depth", "thickness"],
-    gripper: ["kind", "origin", "rotationDeg", "material", "fingerLength", "width", "opening"],
+    gripper: ["kind", "origin", "rotationDeg", "material", "fingerLength", "width", "opening", "actuator"],
     fastener: ["kind", "origin", "rotationDeg", "material", "style", "length", "radius"],
   };
   for (const [kind, keys] of Object.entries(allowedKeys)) {
@@ -122,6 +122,12 @@ test("robot output schema enumerates supplied servo ids and only mechanical part
   assert.deepEqual(branchByKind.get("plate")!.required, ["kind", "origin", "material", "size"]);
   assert.deepEqual(branchByKind.get("fastener")!.required, ["kind", "origin", "material", "style"]);
   assert.deepEqual(branchByKind.get("gripper")!.required, ["kind", "origin", "material"]);
+  const gripperActuator = branchByKind.get("gripper")!.properties.actuator as {
+    properties: { componentId: { enum: string[] } };
+    required: string[];
+  };
+  assert.deepEqual(gripperActuator.properties.componentId.enum, ["servo_waist", "servo_shoulder", "servo_elbow"]);
+  assert.deepEqual(gripperActuator.required, ["componentId"]);
   assert.equal(Object.hasOwn(branchByKind.get("fastener")!.properties, "height"), false);
   assert.equal(Object.hasOwn(branchByKind.get("plate")!.properties, "width"), false);
   assert.equal(Object.hasOwn(branchByKind.get("link")!.properties, "opening"), false);
