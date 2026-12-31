@@ -52,7 +52,7 @@ export default function RobotFixturePreview() {
           <span style={{ fontSize: "10px", fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase", color: "#5eead4" }}>
             Phase 4 lab · dev only
           </span>
-          <h1 style={{ margin: "2px 0 0", fontSize: "17px", fontWeight: 650 }}>Live MuJoCo robot preview</h1>
+          <h1 style={{ margin: "2px 0 0", fontSize: "17px", fontWeight: 650 }}>Live 3D robot preview</h1>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
           {FIXTURES.map((fixture) => (

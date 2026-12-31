@@ -758,7 +758,7 @@ export function RobotViewport({
     };
     worker.onerror = (event) => {
       if (disposed) return;
-      report("error", event.message || "The MuJoCo physics worker failed to start.");
+      report("error", event.message || "The physics worker failed to start.");
     };
 
     const effectiveTargets = clampTargetsForModel(model, homeTargets);
@@ -943,8 +943,8 @@ export function RobotViewport({
               <strong>{model.name}</strong>
               <span>
                 {controlled
-                  ? "Live MuJoCo physics — circuit-driven joints"
-                  : "Live MuJoCo physics — manual servo targets"}
+                  ? "Live 3D physics — circuit-driven joints"
+                  : "Live 3D physics — manual servo targets"}
               </span>
             </div>
             <button
@@ -1268,7 +1268,7 @@ export function RobotViewport({
       {status !== "ready" && (
         <div className="robot-fallback" role="status">
           {status === "loading"
-            ? "Starting MuJoCo physics…"
+            ? "Starting 3D physics…"
             : status === "unavailable"
               ? "3D view is unavailable in this browser."
               : errorMessage ?? "The 3D physics view could not be started."}

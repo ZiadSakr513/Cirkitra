@@ -448,7 +448,7 @@ test("Phase 5 couples the circuit simulator, shared lifecycle, and robot drives 
   assert.match(studio, /onClick=\{resetSimulation\} title="Reset circuit and robot"/);
   assert.match(studio, /const runOrPause = async[\s\S]*?simulator\.pause\(\);[\s\S]*?await build\(true\)[\s\S]*?simulator\.run\(\)/);
   assert.match(studio, /restoreProjectSnapshot\(historyRef\.current\[index\], projectRef\.current\)/);
-  assert.match(studio, /Live MuJoCo physics/);
+  assert.match(studio, /Live 3D physics/);
   assert.doesNotMatch(studio, /Static mechanical preview/);
   assert.match(labStudioPage, /createRoboticsArmDemoProject\(\)/);
   assert.match(demoProject, /robotics: structuredClone\(ARM_3DOF\)/);

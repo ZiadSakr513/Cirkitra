@@ -2430,7 +2430,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
           <div className="canvas-toolbar">
             {showRobotView ? (
               <div className="tool-group robot-tool-group">
-                <span className="robot-tool-group-note">Live MuJoCo physics</span>
+                <span className="robot-tool-group-note">Live 3D physics</span>
               </div>
             ) : (
               <div className="tool-group">
