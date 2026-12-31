@@ -485,7 +485,7 @@ test("Phase 5 couples the circuit simulator, shared lifecycle, and robot drives 
   assert.match(studio, /useLayoutEffect\(\(\) => \{[\s\S]*?applyPotDomValue\(componentId, overrides\[componentId\]\)/);
   assert.match(studio, /potPointerAngleDeg\(event\.clientX, event\.clientY, centerX, centerY\)/);
   assert.match(studio, /potAngleDeltaDeg\(drag\.lastAngle, angle\)/);
-  assert.match(studio, /onDoubleClick=\{\(event\) => handlePotDoubleClick\(event, component\.id\)\}/);
+  assert.match(studio, /onDoubleClick=\{\(event\) => handlers\.potDoubleClick\(event, component\.id\)\}/);
   assert.match(schematicCss, /\.pot-dial-control \{/);
   assert.match(schematicCss, /\.pot-live-badge::after \{ content: attr\(data-value\); \}/);
 
@@ -949,4 +949,52 @@ test("left and right side panels can be minimized to rails and restored", async 
   assert.match(styles, /\.panel-rail-label \{ writing-mode: vertical-rl/);
   assert.match(styles, /\.side-tabs \{ display: grid; grid-template-columns: 1fr 1fr 34px;/);
   assert.match(styles, /@media \(max-width: 720px\) \{[\s\S]*?\.panel-collapse-button \{ display: none; \}/);
+});
+
+test("simulation UI updates are throttled and static editor subtrees are memoized for smooth rendering", async () => {
+  const [studio, viewport, potInputs, nextConfig] = await Promise.all([
+    readFile(studioUrl, "utf8"),
+    readFile(new URL("../app/robot-viewport.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/robot-pot-inputs.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../next.config.ts", import.meta.url), "utf8"),
+  ]);
+
+  // The 60 Hz simulator publishes internally; React snapshots flush at ~20 Hz,
+  // with immediate flushes for status changes and paused steps.
+  assert.match(studio, /const UI_SNAPSHOT_INTERVAL_MS = 50/);
+  assert.match(studio, /let pending: SimulatorSnapshot \| null = null/);
+  assert.match(studio, /if \(statusChanged \|\| next\.status !== "running" \|\| now - lastFlush >= UI_SNAPSHOT_INTERVAL_MS\)/);
+  assert.match(studio, /window\.setTimeout\(flush, UI_SNAPSHOT_INTERVAL_MS - \(now - lastFlush\)\)/);
+  assert.match(studio, /setSnapshot\(next\)/);
+
+  // MultiBoardSimulator already solves internally in advance(); no duplicate
+  // per-frame solveCircuit + applyCircuitState publish.
+  assert.doesNotMatch(studio, /simulator\.applyCircuitState\(/);
+  assert.match(studio, /if \(accumulator >= SIMULATION_STEP\) \{\s*simulator\.advance\(accumulator\);\s*accumulator = 0;\s*\}/);
+
+  // Heavy static sections are cached instead of rebuilt on every simulator tick.
+  assert.match(studio, /const handleAddPart = useCallback/);
+  assert.match(studio, /const partsList = useMemo\(\(\) => parts\.map/);
+  assert.match(studio, /const codeEditor = useMemo\(\(\) => \(/);
+  assert.match(studio, /\{bottomTab === "code" && codeEditor\}/);
+  assert.match(studio, /const SchematicComponentNode = memo\(function SchematicComponentNode/);
+  assert.match(studio, /function schematicComponentPropsEqual/);
+  assert.match(studio, /const wireNodes = useMemo\(\(\) => project\.connections\.map/);
+  assert.match(studio, /\{wireNodes\}/);
+  assert.match(potInputs, /export const RobotPotInputs = memo\(function RobotPotInputs/);
+
+  // Electrical telemetry updates Studio state only when drive scaling or
+  // warning text changes; live readings render inside the viewport.
+  assert.match(studio, /const robotElectricalSignatureRef = useRef\(""\)/);
+  assert.match(studio, /const summarySignature = `\$\{driveSignature\}#\$\{warningSignature\}`/);
+  assert.match(studio, /if \(robotElectricalSignatureRef\.current !== summarySignature\) \{/);
+  assert.match(studio, /supplies=\{robotSupplies\}/);
+  assert.match(viewport, /supplies\?: Readonly<Record<string, RobotElectricalSupply>> \| null/);
+  assert.match(viewport, /const \[liveElectrical, setLiveElectrical\] = useState<RobotElectricalResult \| null>\(null\)/);
+  assert.match(viewport, /const electricalResult = evaluateRobotElectrical\(\{/);
+  assert.match(viewport, /setLiveElectrical\(electricalResult\)/);
+  assert.match(viewport, /const displayElectrical = liveElectrical \?\? electrical/);
+
+  // Strict Mode double-renders are dev-only noise for this render-heavy editor.
+  assert.match(nextConfig, /reactStrictMode: false/);
 });

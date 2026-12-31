@@ -725,6 +725,25 @@ Dev route `http://localhost:3100/lab/phase8?scenario=<name>` (dev only; producti
 - Changing robot model bindings commits to history and can pause/reset the circuit/robot simulation (existing commit behavior); press Run simulation again after re-binding.
 - Next.js `16.4.0` security upgrade recommendation remains pending user decision.
 
+### Rendering performance pass (2026-12-31)
+
+**Measured problem** (Chromium 826×670, generated 10-component 3-DOF arm controller, simulation running, dev server):
+- 3D Robot view: ~15 FPS (avg 67.6 ms/frame, 9 long tasks in 3 s) had been observed before the fixes; after the first fixes ~25 FPS remained until the remaining work.
+- Schematic view: ~36.5 FPS with 34 long tasks >50 ms in 3 s.
+
+**Causes and fixes**
+- `MultiBoardSimulator.advance()` already solves the circuit internally, but Studio also ran `solveCircuit` + `applyCircuitState` every rAF, doubling DC work and publishing twice per frame. Removed the external solve; one `simulator.advance()` per tick.
+- Studio re-rendered the whole editor on every 60 Hz simulator publish. Snapshot UI updates are now throttled to ~20 Hz (`UI_SNAPSHOT_INTERVAL_MS = 50`) while status changes and paused/step states flush immediately. Simulation physics/circuit stepping remains 60 Hz.
+- Collapsed side panels previously kept their contents mounted under CSS. Content is now omitted from the tree while minimized (mobile overlays still render it on open).
+- Heavy static/visual subtrees are cached instead of rebuilt per tick: palette list (`partsList` memo + ref-backed `addPart`), code editor (`codeEditor` memo), wire nodes (`wireNodes` memo), schematic component nodes (`memo` with custom comparator + ref-backed interaction handlers), and robot pot input rows (`RobotPotInputs` memo with stable handler wrappers and `useCallback` toggle).
+- Electrical telemetry previously triggered a Studio render every 50 ms even when drive scaling/warnings were unchanged. Studio now updates electrical state only when the drive-scale/warning signature changes; the viewport evaluates live readings itself from supplies + worker telemetry (`liveElectrical`) for overlays/chart, and Studio keeps the latest result for debug/loads/sensor feedback.
+- Development React Strict Mode double-invoked every render in this render-heavy editor; disabled via `reactStrictMode: false` in `next.config.ts` (production never double-renders).
+
+**Measured result** (same browser/project, both side panels expanded):
+- 3D Robot running: **~116-120 FPS**, avg ~8.3-8.6 ms/frame, p95 ~14 ms, 0 long tasks in 2.5-3 s, physics ~1000-1040 steps/s.
+- Schematic running (10 components, 18 wires): **~121 FPS**, avg 8.25 ms/frame, p95 13.9 ms, 0 long tasks in 3 s.
+- Verified pot dial interaction, closed-loop AS5600 scenario (75.3° arm / 75.3° sensor / 0.2092 analog), weak-supply viewport warning list (weak supply + brownout live), and 3D robot motion after the optimizations.
+
 ## Phase log
 
 - **Phase 0 — 2026-12-31:** baseline cleaned, security payload removed, type-check/lint/build/714 tests pass.
@@ -737,3 +756,4 @@ Dev route `http://localhost:3100/lab/phase8?scenario=<name>` (dev only; producti
 - **Phase 6B — 2026-12-31:** live prompt QA across 3 core prompts and 6 edge cases; fixed negative part constraints, redundant edit wire-removal handling, and generic-servo schematic horn sync; full browser/headless/screenshot evidence recorded; 820 tests pass. Gate 6B approved.
 - **Phase 7 — 2026-12-31:** robot inspector (material/mass/friction, limits/home/damping, servo model/torque/speed with one-Undo commits), MJCF/URDF+mesh/ROS 2 package exports with valid structure, size-limited URDF zip import with clear unsupported-construct errors, deterministic headless MuJoCo CLI, and documentation/browser/independent verification complete; 840 tests pass. Gate 7 approved.
 - **Phase 8 — 2026-12-31:** voltage-dependent servo torque/speed, load-dependent current, Thevenin supply droop, brownout holdoff, stall/over-current detection and warnings, live angle/target/torque/current/voltage chart, AS5600 joint feedback bindings + closed-loop sketch, four reproducible scenarios, and headless/browser verification complete; 857 tests pass. Ready for Gate 8 review.
+- **Performance pass — 2026-12-31:** single simulator solve/publish per frame, 20 Hz UI snapshot throttle, conditional panel content, memoized palette/editor/schematic/pot subtrees, warning/scale-signature electrical state updates with viewport-local live readings, and dev Strict Mode disabled; 3D Robot ~116-120 FPS and Schematic ~121 FPS with expanded panels and simulation running; 859 tests pass.

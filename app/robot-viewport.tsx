@@ -1,14 +1,18 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 
 import type { RobotCompilationMetadata } from "../lib/robotics/compiler.ts";
-import type {
-  RobotElectricalReading,
-  RobotElectricalWarning,
+import {
+  createRobotElectricalTrackerState,
+  evaluateRobotElectrical,
+  type RobotElectricalReading,
+  type RobotElectricalResult,
+  type RobotElectricalSupply,
+  type RobotElectricalWarning,
 } from "../lib/robotics/electrical.ts";
 import { clampNumber, radiansToDegrees } from "../lib/robotics/math.ts";
 import {
@@ -82,8 +86,10 @@ export interface RobotViewportProps {
   drives?: Record<string, RobotViewportDrive>;
   /** Circuit binding statuses used for read-only joint status rows. */
   bindings?: Record<string, RobotJointBinding>;
-  /** Live electrical model output (supply voltage, current, warnings). */
+  /** Latest Studio electrical summary (scales + warnings). Live readings render inside the viewport. */
   electrical?: RobotViewportElectrical | null;
+  /** Per-joint circuit supply state used for live viewport electrical evaluation. */
+  supplies?: Readonly<Record<string, RobotElectricalSupply>> | null;
   /** Raw physics telemetry callback for circuit/electrical feedback (throttled ~20 Hz). */
   onTelemetry?: (telemetry: RobotViewportTelemetry) => void;
   /** Angle-sensor components available for joint feedback bindings. */
@@ -199,6 +205,7 @@ export function RobotViewport({
   drives,
   bindings,
   electrical,
+  supplies,
   onTelemetry,
   sensorComponents,
   potentiometers,
@@ -221,6 +228,8 @@ export function RobotViewport({
   const lifecycleRef = useRef(lifecycle);
   const drivesRef = useRef(drives);
   const electricalRef = useRef(electrical);
+  const suppliesRef = useRef(supplies);
+  const uiElectricalTrackerRef = useRef(createRobotElectricalTrackerState());
   const lastChartSampleRef = useRef({ simTime: -Infinity, wall: 0 });
   const lastSyncRef = useRef<{
     running?: boolean;
@@ -248,6 +257,7 @@ export function RobotViewport({
   const [servoPower, setServoPower] = useState(true);
   const [targets, setTargets] = useState<Record<string, number>>(() => buildHomeTargets(model));
   const [telemetry, setTelemetry] = useState<RobotViewportTelemetry | null>(null);
+  const [liveElectrical, setLiveElectrical] = useState<RobotElectricalResult | null>(null);
   const [chartState, setChartState] = useState<{
     model: RoboticsProject;
     jointId: string;
@@ -278,13 +288,13 @@ export function RobotViewport({
   }, [onTelemetry]);
 
   useEffect(() => {
-    electricalRef.current = electrical;
-  }, [electrical]);
+    suppliesRef.current = supplies;
+  }, [supplies]);
 
   useEffect(() => {
     lifecycleRef.current = lifecycle;
     drivesRef.current = drives;
-    electricalRef.current = electrical;
+    electricalRef.current = liveElectrical ?? electrical;
   });
 
   const toggleJointsCollapsed = () => {
@@ -297,7 +307,7 @@ export function RobotViewport({
     }
   };
 
-  const toggleInputsCollapsed = () => {
+  const toggleInputsCollapsed = useCallback(() => {
     const next = !inputsCollapsed;
     setInputsCollapsed(next);
     persistCollapse(ROBOT_POT_INPUTS_STORAGE_KEY, next);
@@ -305,7 +315,7 @@ export function RobotViewport({
       setJointsCollapsed(true);
       persistCollapse(JOINT_PANEL_STORAGE_KEY, true);
     }
-  };
+  }, [inputsCollapsed]);
 
   const togglePhysicsCollapsed = () => {
     setPhysicsCollapsed((previous) => {
@@ -414,6 +424,8 @@ export function RobotViewport({
       setStatus("loading");
       setErrorMessage(null);
       setTelemetry(null);
+      setLiveElectrical(null);
+      uiElectricalTrackerRef.current = createRobotElectricalTrackerState();
       setTargets(homeTargets);
     });
 
@@ -669,6 +681,16 @@ export function RobotViewport({
           lastTelemetryAtRef.current = now;
           lastTelemetryFlagsRef.current = { running: message.running, servoPower: message.servoPower };
           setTelemetry(parsed);
+          const electricalResult = evaluateRobotElectrical({
+            robot: model,
+            drives: drivesRef.current,
+            supplies: suppliesRef.current ?? {},
+            telemetry: { simTimeSec: parsed.simTimeSec, joints: parsed.joints },
+            tracker: uiElectricalTrackerRef.current,
+          });
+          uiElectricalTrackerRef.current = electricalResult.tracker;
+          electricalRef.current = electricalResult;
+          setLiveElectrical(electricalResult);
         }
         if (feedbackDue) {
           lastFeedbackAtRef.current = now;
@@ -804,8 +826,9 @@ export function RobotViewport({
 
   const actuatedJoints: RobotJoint[] = model.joints.filter((joint) => Boolean(joint.actuator));
   const liveJointTelemetry = telemetry?.joints;
-  const electricalReadings = electrical?.readings;
-  const electricalWarnings = electrical?.warnings ?? [];
+  const displayElectrical = liveElectrical ?? electrical;
+  const electricalReadings = displayElectrical?.readings;
+  const electricalWarnings = displayElectrical?.warnings ?? [];
   const chartJoint = model.joints.find((joint) => joint.id === chartJointId) ?? model.joints[0];
   const chartPoints = chartJoint ? chartHistory[chartJoint.id] ?? [] : [];
   const chartReading = chartJoint ? electricalReadings?.[chartJoint.id] : undefined;
@@ -843,8 +866,8 @@ export function RobotViewport({
       data-contacts={telemetry ? String(telemetry.contacts) : ""}
       data-steps-per-second={telemetry ? telemetry.stepsPerSecond.toFixed(0) : ""}
       data-electrical-warnings={String(electricalWarnings.length)}
-      data-total-current={electrical ? electrical.totalCurrentA.toFixed(3) : ""}
-      data-min-supply-voltage={electrical?.minSupplyVoltageV !== null && electrical?.minSupplyVoltageV !== undefined ? electrical.minSupplyVoltageV.toFixed(3) : ""}
+      data-total-current={displayElectrical ? displayElectrical.totalCurrentA.toFixed(3) : ""}
+      data-min-supply-voltage={displayElectrical?.minSupplyVoltageV !== null && displayElectrical?.minSupplyVoltageV !== undefined ? displayElectrical.minSupplyVoltageV.toFixed(3) : ""}
       data-sensor-feedback={(model.sensors ?? []).map((sensor) => `${sensor.jointId}:${sensor.componentId}`).join(",")}
     >
       <div ref={stageRef} className="robot-stage" />

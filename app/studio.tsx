@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -428,6 +429,153 @@ type CloudSaveState = "saved" | "saving" | "error";
 type ProjectCache = { savedAt: number; project: unknown };
 type AiUsageStatus = { used: number; limit: number; remaining: number; unlimited: boolean; resetsAt: string | null; planName: string };
 
+interface SchematicInteractionHandlers {
+  beginDrag: (event: ReactPointerEvent<HTMLElement>, component: CircuitComponent) => void;
+  connectPin: (endpoint: ConnectionEndpoint) => void;
+  potPointerDown: (event: ReactPointerEvent<HTMLDivElement>, componentId: string) => void;
+  potPointerMove: (event: ReactPointerEvent<HTMLDivElement>, componentId: string) => void;
+  potPointerEnd: (event: ReactPointerEvent<HTMLDivElement>, componentId: string, canceled: boolean) => void;
+  potKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>, componentId: string) => void;
+  potKeyUp: (event: ReactKeyboardEvent<HTMLDivElement>, componentId: string) => void;
+  potBlur: (componentId: string) => void;
+  potDoubleClick: (event: ReactMouseEvent<HTMLDivElement>, componentId: string) => void;
+  selectComponent: (componentId: string) => void;
+}
+
+interface SchematicComponentNodeProps {
+  component: CircuitComponent;
+  definition: ReturnType<typeof getComponentDefinition>;
+  width: number;
+  height: number;
+  selected: boolean;
+  dragging: boolean;
+  powered: boolean;
+  symbolProperties: CircuitComponent["properties"];
+  symbolKey: string;
+  simulationStatus: SimulatorSnapshot["status"];
+  playbackSpeed: number;
+  zoom: number;
+  pendingPin: ConnectionEndpoint | null;
+  highlightedWireId: string | null;
+  connectedWiresByPin: ReadonlyMap<string, CircuitConnection[]>;
+  potValue: number | null;
+  handlersRef: { current: SchematicInteractionHandlers };
+}
+
+function schematicComponentPropsEqual(previous: SchematicComponentNodeProps, next: SchematicComponentNodeProps): boolean {
+  return previous.component === next.component
+    && previous.definition === next.definition
+    && previous.width === next.width
+    && previous.height === next.height
+    && previous.selected === next.selected
+    && previous.dragging === next.dragging
+    && previous.powered === next.powered
+    && previous.symbolKey === next.symbolKey
+    && previous.simulationStatus === next.simulationStatus
+    && previous.playbackSpeed === next.playbackSpeed
+    && previous.zoom === next.zoom
+    && previous.pendingPin === next.pendingPin
+    && previous.highlightedWireId === next.highlightedWireId
+    && previous.connectedWiresByPin === next.connectedWiresByPin
+    && previous.potValue === next.potValue
+    && previous.handlersRef === next.handlersRef;
+}
+
+const SchematicComponentNode = memo(function SchematicComponentNode({
+  component,
+  definition,
+  width,
+  height,
+  selected,
+  dragging,
+  powered,
+  symbolProperties,
+  simulationStatus,
+  playbackSpeed,
+  zoom,
+  pendingPin,
+  highlightedWireId,
+  connectedWiresByPin,
+  potValue,
+  handlersRef,
+}: SchematicComponentNodeProps) {
+  const handlers = handlersRef.current;
+  return (
+    <article
+      className={`circuit-node schematic-component schematic-pin-group component-${component.type} ${isBoardType(component.type) ? "is-board-component" : ""} ${hasHardwareArtwork(component.type) ? "has-hardware-artwork" : ""} ${selected ? "selected" : ""} ${powered ? "powered" : ""} ${dragging ? "dragging" : ""}`}
+      data-pot-component-id={component.type === "potentiometer" ? component.id : undefined}
+      style={{
+        left: component.x,
+        top: component.y,
+        width,
+        height,
+        "--node-accent": definition?.accent ?? "#64748b",
+        ...(dragging ? { transition: "none" } : {}),
+      } as React.CSSProperties}
+      onPointerDown={(event) => handlers.beginDrag(event, component)}
+      onDoubleClick={() => handlers.selectComponent(component.id)}
+    >
+      <div className="symbol-caption"><strong>{component.label}</strong><small>{component.type === "arduino-uno" ? "ARDUINO UNO R3" : definition?.displayName}</small></div>
+      <SchematicSymbol type={component.type} properties={symbolProperties} powered={powered || isBoardType(component.type)} simulationStatus={simulationStatus} playbackSpeed={playbackSpeed} zoom={zoom} />
+      {component.type === "potentiometer" && potValue !== null && (
+        <div
+          className="pot-dial-control"
+          role="slider"
+          aria-label={`${component.label} potentiometer`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={potValue}
+          tabIndex={0}
+          data-pot-control={component.id}
+          data-pot-dial={component.id}
+          title="Drag around the dial, use arrow keys or the mouse wheel; double-click resets to 50%"
+          onPointerDown={(event) => handlers.potPointerDown(event, component.id)}
+          onPointerMove={(event) => handlers.potPointerMove(event, component.id)}
+          onPointerUp={(event) => handlers.potPointerEnd(event, component.id, false)}
+          onPointerCancel={(event) => handlers.potPointerEnd(event, component.id, true)}
+          onKeyDown={(event) => handlers.potKeyDown(event, component.id)}
+          onKeyUp={(event) => handlers.potKeyUp(event, component.id)}
+          onBlur={() => handlers.potBlur(component.id)}
+          onDoubleClick={(event) => handlers.potDoubleClick(event, component.id)}
+        >
+          <output className="pot-live-badge" data-pot-badge={component.id} data-value={`${potValue}%`} />
+        </div>
+      )}
+      {(() => {
+        const isBoard = isBoardType(component.type);
+        const hasArtwork = hasHardwareArtwork(component.type);
+        const showLabels = !definition?.symbol || isBoard || hasArtwork;
+        return (
+          <div className="schematic-pin-layer">
+            {definition?.pins.map((pin) => {
+              const localPoint = pinPosition({ ...component, x: 0, y: 0, rotation: 0 }, pin.id, definition);
+              if (!localPoint) return null;
+              const active = pendingPin?.componentId === component.id && pendingPin.pin === pin.id;
+              const connectedWires = connectedWiresByPin.get(`${component.id}\u0000${pin.id}`) ?? [];
+              const highlightedWire = connectedWires.find((connection) => connection.id === highlightedWireId);
+              const displayWire = highlightedWire ?? connectedWires[0];
+              return (
+                <button
+                  key={pin.id}
+                  className={`schematic-pin side-${pin.side} ${active ? "active" : ""} ${displayWire ? "connected" : ""} ${highlightedWire ? "wire-highlighted" : ""}`}
+                  style={{ left: localPoint.x, top: localPoint.y, "--pin-wire-color": displayWire?.color ?? "#47b86b" } as React.CSSProperties}
+                  aria-label={pin.number ? `${pin.label}, pin ${pin.number}` : pin.label}
+                  title={`${pin.number ? `Pin ${pin.number} · ` : ""}${pin.label}${displayWire ? " · connected" : ""} · click to wire`}
+                  onPointerDown={(event) => event.stopPropagation()}
+                  onClick={(event) => { event.stopPropagation(); handlers.connectPin({ componentId: component.id, pin: pin.id }); }}
+                >
+                  <i />
+                  {showLabels && <span>{pin.label}</span>}
+                </button>
+              );
+            })}
+          </div>
+        );
+      })()}
+    </article>
+  );
+}, schematicComponentPropsEqual);
+
 export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt, userId }: { initialProject: CircuitProject; projectUpdatedAt: string; userId: string }) {
   const router = useRouter();
   const [hydrated, setHydrated] = useState(false);
@@ -516,12 +664,25 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const [robotElectricalState, setRobotElectricalState] = useState<{ model: RoboticsProject; result: RobotElectricalResult } | null>(null);
   const robotElectricalTrackerRef = useRef(createRobotElectricalTrackerState());
   const robotElectricalRef = useRef<RobotElectricalResult | null>(null);
+  const robotElectricalSignatureRef = useRef("");
   const robotSensorStateRef = useRef<Array<{ componentId: string; jointId: string; componentState: unknown }>>([]);
   const potGestureRef = useRef<PotGesture | null>(null);
   const potOverridesRef = useRef<Record<string, number>>({});
   const potKeyGestureRef = useRef<string | null>(null);
   const schematicPotDragRef = useRef<SchematicPotDrag | null>(null);
   const schematicPotWheelRef = useRef<{ componentId: string; timer: number } | null>(null);
+  const schematicHandlersRef = useRef<SchematicInteractionHandlers>({
+    beginDrag: () => {},
+    connectPin: () => {},
+    potPointerDown: () => {},
+    potPointerMove: () => {},
+    potPointerEnd: () => {},
+    potKeyDown: () => {},
+    potKeyUp: () => {},
+    potBlur: () => {},
+    potDoubleClick: () => {},
+    selectComponent: () => {},
+  });
   const nativePotWheelHandlerRef = useRef<((event: { deltaY: number; shiftKey: boolean }, componentId: string) => void) | null>(null);
   const lastWireRouteSignatureRef = useRef("");
   const devRobotPreview = process.env.NEXT_PUBLIC_ROBOTICS_DEV_PREVIEW === "1" && process.env.NODE_ENV !== "production";
@@ -574,10 +735,6 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   useEffect(() => {
     projectRef.current = project;
   }, [project]);
-
-  useEffect(() => {
-    robotElectricalRef.current = robotElectrical;
-  }, [robotElectrical]);
 
   useEffect(() => {
     robotSensorStateRef.current = (robotModel?.sensors ?? []).map((sensor) => ({
@@ -903,7 +1060,40 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     };
   }, [panelResize]);
 
-  useEffect(() => simulator.subscribe(setSnapshot), [simulator]);
+  useEffect(() => {
+    // The simulator publishes on every internal tick (~60 Hz). The editor only
+    // needs ~20 Hz UI refreshes while running; status changes and paused steps
+    // flush immediately so controls stay responsive.
+    let pending: SimulatorSnapshot | null = null;
+    let timer = 0;
+    let lastFlush = 0;
+    let lastStatus: SimulatorSnapshot["status"] | null = null;
+    const UI_SNAPSHOT_INTERVAL_MS = 50;
+    const flush = () => {
+      if (timer) window.clearTimeout(timer);
+      timer = 0;
+      if (!pending) return;
+      const next = pending;
+      pending = null;
+      lastFlush = performance.now();
+      lastStatus = next.status;
+      setSnapshot(next);
+    };
+    const unsubscribe = simulator.subscribe((next) => {
+      pending = next;
+      const now = performance.now();
+      const statusChanged = next.status !== lastStatus;
+      if (statusChanged || next.status !== "running" || now - lastFlush >= UI_SNAPSHOT_INTERVAL_MS) {
+        flush();
+      } else if (!timer) {
+        timer = window.setTimeout(flush, UI_SNAPSHOT_INTERVAL_MS - (now - lastFlush));
+      }
+    });
+    return () => {
+      unsubscribe();
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [simulator]);
 
   useEffect(() => {
     const previous = lastSimulatorProjectRef.current;
@@ -923,24 +1113,18 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       const delta = Math.max(0, Math.min(MAX_DELTA, now - last));
       last = now;
       accumulator += delta;
-      
-      // Limit simulation updates to reduce CPU usage with complex circuits
+      // MultiBoardSimulator solves the circuit internally in advance(); an
+      // extra external solve/applyCircuitState here doubled both DC solving
+      // and snapshot publishing every frame.
       if (accumulator >= SIMULATION_STEP) {
-        const solved = solveCircuit(circuitProject, simulator.getSnapshot());
-        simulator.applyCircuitState({ 
-          digital: solved.digitalInputs, 
-          analog: solved.analogInputs, 
-          components: solved.componentStates 
-        });
         simulator.advance(accumulator);
         accumulator = 0;
       }
-      
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [circuitProject, simulator]);
+  }, [simulator]);
 
   useEffect(() => {
     if (!dragState) return;
@@ -1104,6 +1288,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       .map((component) => ({ id: component.id, label: component.label })),
     [project.components],
   );
+  const robotSupplies = useMemo(
+    () => (robotModel ? resolveRobotElectricalSupplies(robotModel, project, snapshot, robotBindings?.joints) : null),
+    [robotModel, project, snapshot, robotBindings],
+  );
   const robotDrives = useMemo(() => {
     if (!robotBindings) return undefined;
     if (!robotElectrical) return robotBindings.drives;
@@ -1120,16 +1308,28 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const handleRobotTelemetry = (telemetry: RobotViewportTelemetry) => {
     if (!robotModel) return;
     const baseProject = projectRef.current;
-    const supplies = resolveRobotElectricalSupplies(robotModel, baseProject, snapshot, robotBindings?.joints);
     const result = evaluateRobotElectrical({
       robot: robotModel,
       drives: robotBindings?.drives,
-      supplies,
+      supplies: robotSupplies ?? resolveRobotElectricalSupplies(robotModel, baseProject, snapshot, robotBindings?.joints),
       telemetry: { simTimeSec: telemetry.simTimeSec, joints: telemetry.joints },
       tracker: robotElectricalTrackerRef.current,
     });
     robotElectricalTrackerRef.current = result.tracker;
-    setRobotElectricalState({ model: robotModel, result });
+    robotElectricalRef.current = result;
+    // Live readings are rendered inside the viewport at telemetry cadence.
+    // Only re-render Studio when drive scaling or warning text actually changes.
+    const driveSignature = Object.entries(result.readings)
+      .map(([jointId, reading]) => `${jointId}:${reading.torqueScale.toFixed(4)}:${reading.speedScale.toFixed(4)}`)
+      .join("|");
+    const warningSignature = result.warnings
+      .map((warning) => `${warning.code}:${warning.jointId}:${warning.message}`)
+      .join("|");
+    const summarySignature = `${driveSignature}#${warningSignature}`;
+    if (robotElectricalSignatureRef.current !== summarySignature) {
+      robotElectricalSignatureRef.current = summarySignature;
+      setRobotElectricalState({ model: robotModel, result });
+    }
     simulator.setRobotServoLoads(result.loads);
     const jointAngles = Object.fromEntries(
       Object.entries(telemetry.joints).map(([jointId, joint]) => [jointId, joint.angleDeg]),
@@ -1140,6 +1340,8 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
   useEffect(() => {
     robotElectricalTrackerRef.current = createRobotElectricalTrackerState();
+    robotElectricalSignatureRef.current = "";
+    robotElectricalRef.current = null;
     if (!showRobotView) {
       simulator.setRobotServoLoads([]);
       simulator.updateProjectLive(projectRef.current);
@@ -1327,6 +1529,21 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     setSideTab("inspector");
     announce(`${definition.displayName} added`);
   };
+
+  const addPartRef = useRef<(type: string) => void>(() => {});
+  useEffect(() => {
+    addPartRef.current = addPart;
+  });
+  const handleAddPart = useCallback((type: string) => {
+    addPartRef.current(type);
+  }, []);
+  const partsList = useMemo(() => parts.map((part) => (
+    <button className="part-card" key={part.id} onClick={() => { handleAddPart(part.id); setMobilePanel(null); }} title={`Add ${part.displayName}`}>
+      <span className={`part-glyph${hasHardwareArtwork(part.id) ? " has-hardware-artwork" : ""}`} style={{ "--part-accent": part.accent } as React.CSSProperties}>{hasHardwareArtwork(part.id) ? <HardwareArtworkPreview type={part.id} /> : PART_GLYPHS[part.id] ?? "IC"}</span>
+      <span><strong>{part.displayName}</strong><small>{CATEGORY_LABELS[part.category]}</small></span>
+      <i>+</i>
+    </button>
+  )), [parts, handleAddPart]);
 
   const beginDrag = (event: ReactPointerEvent, component: CircuitComponent) => {
     if (spaceHeld || event.button !== 0) return;
@@ -1817,12 +2034,16 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     onToggleRunning: () => { void runOrPause(); },
     onResetPose: resetSimulation,
   };
-  const robotPotHandlers = {
-    begin: beginPotDrag,
-    update: updatePotDrag,
-    commit: commitPotDrag,
-    cancel: cancelPotDrag,
-  };
+  const potHandlerFnsRef = useRef({ begin: beginPotDrag, update: updatePotDrag, commit: commitPotDrag, cancel: cancelPotDrag });
+  useEffect(() => {
+    potHandlerFnsRef.current = { begin: beginPotDrag, update: updatePotDrag, commit: commitPotDrag, cancel: cancelPotDrag };
+  });
+  const robotPotHandlers = useMemo(() => ({
+    begin: (componentId: string) => potHandlerFnsRef.current.begin(componentId),
+    update: (componentId: string, value: number) => potHandlerFnsRef.current.update(componentId, value),
+    commit: (componentId: string) => potHandlerFnsRef.current.commit(componentId),
+    cancel: (componentId: string) => potHandlerFnsRef.current.cancel(componentId),
+  }), []);
 
   const submitPrompt = async (
     value = prompt,
@@ -1985,6 +2206,93 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     announce("Project exported");
   };
 
+  useEffect(() => {
+    schematicHandlersRef.current = {
+      beginDrag,
+      connectPin,
+      potPointerDown: handlePotPointerDown,
+      potPointerMove: handlePotPointerMove,
+      potPointerEnd: handlePotPointerEnd,
+      potKeyDown: handlePotKeyDown,
+      potKeyUp: handlePotKeyUp,
+      potBlur: handlePotBlur,
+      potDoubleClick: handlePotDoubleClick,
+      selectComponent: (componentId) => {
+        setSelectedIds([componentId]);
+        setSideTab("inspector");
+      },
+    };
+  });
+
+  const wireNodes = useMemo(() => project.connections.map((connection, wireIndex) => {
+    const fromComponent = componentById.get(connection.from.componentId);
+    const toComponent = componentById.get(connection.to.componentId);
+    const fromDefinition = fromComponent ? getComponentDefinition(fromComponent.type) : undefined;
+    const toDefinition = toComponent ? getComponentDefinition(toComponent.type) : undefined;
+    if (!fromComponent || !toComponent || !fromDefinition || !toDefinition) return null;
+    const from = pinPosition({ ...fromComponent, rotation: 0 }, connection.from.pin, fromDefinition);
+    const to = pinPosition({ ...toComponent, rotation: 0 }, connection.to.pin, toDefinition);
+    if (!from || !to) return null;
+    const fromPin = fromDefinition.pins.find((pin) => pin.id === connection.from.pin);
+    const toPin = toDefinition.pins.find((pin) => pin.id === connection.to.pin);
+    if (!fromPin || !toPin) return null;
+    const route = wireRoutes.get(connection.id);
+    if (!route) return null;
+    const segments = route.segments;
+    const wireTitle = `W${wireIndex + 1}: ${fromComponent.label} · ${fromPin.label} → ${toComponent.label} · ${toPin.label}. Click to trace.`;
+    return (
+      <div className={`wire-route ${route.overlaid ? "overlaid" : ""} ${highlightedWireId === connection.id ? "highlighted" : ""}`} key={connection.id} style={{ "--wire-color": connection.color ?? "#47b86b" } as React.CSSProperties}>
+        {segments.map((segment, index) => {
+          const horizontal = segment.from.y === segment.to.y;
+          return (
+            <button
+              key={index}
+              className={`wire-segment ${horizontal ? "horizontal" : "vertical"}`}
+              style={{
+                left: Math.min(segment.from.x, segment.to.x),
+                top: Math.min(segment.from.y, segment.to.y),
+                width: horizontal ? Math.max(1, Math.abs(segment.to.x - segment.from.x)) : 9,
+                height: horizontal ? 9 : Math.max(1, Math.abs(segment.to.y - segment.from.y)),
+              }}
+              onPointerEnter={() => setHighlightedWireId(connection.id)}
+              onPointerLeave={() => setHighlightedWireId((current) => current === connection.id ? null : current)}
+              onFocus={() => setHighlightedWireId(connection.id)}
+              onBlur={() => setHighlightedWireId((current) => current === connection.id ? null : current)}
+              aria-label={wireTitle}
+              tabIndex={index === 0 ? 0 : -1}
+              aria-pressed={pinnedWireId === connection.id}
+              onPointerDown={(event) => event.stopPropagation()}
+              onClick={(event) => { event.stopPropagation(); setPinnedWireId((current) => current === connection.id ? null : connection.id); }}
+            />
+          );
+        })}
+        {route.bridges.map((bridge, index) => (
+          <i
+            className={`wire-bridge ${bridge.orientation}`}
+            key={`bridge-${index}`}
+            style={{ left: bridge.point.x, top: bridge.point.y }}
+          />
+        ))}
+        <i className="wire-junction from" style={{ left: from.x, top: from.y }} />
+        <i className="wire-junction to" style={{ left: to.x, top: to.y }} />
+      </div>
+    );
+  }), [project.connections, wireRoutes, highlightedWireId, pinnedWireId, componentById]);
+
+  const codeEditor = useMemo(() => (
+    <div className="code-editor">
+      <pre ref={codeLineNumbersRef} aria-hidden="true">{project.code.split("\n").map((_, index) => <span key={index}>{index + 1}</span>)}</pre>
+      <textarea
+        spellCheck={false}
+        aria-label={`${activeBoardName} sketch`}
+        value={project.code}
+        onChange={(event) => { setProject((current) => updateActiveBoardProgram(current, event.target.value)); setBuildState("idle"); }}
+        onScroll={(event) => { if (codeLineNumbersRef.current) codeLineNumbersRef.current.scrollTop = event.currentTarget.scrollTop; }}
+        onBlur={() => commitProject(projectRef.current)}
+      />
+    </div>
+  ), [project.code, activeBoardName, commitProject]);
+
   const importProject = async (file: File | undefined) => {
     if (!file) return;
     try {
@@ -2064,6 +2372,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             <span className="panel-rail-chevron" aria-hidden="true">›</span>
             <span className="panel-rail-label">Components</span>
           </button>
+          {(!leftPanelCollapsed || mobilePanel === "library") && (<>
           <div className="panel-heading">
             <div><span className="eyebrow">Library</span><h2>Components</h2></div>
             <div className="panel-heading-actions">
@@ -2091,13 +2400,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             ))}
           </div>
           <div className="parts-list">
-            {parts.map((part) => (
-              <button className="part-card" key={part.id} onClick={() => { addPart(part.id); setMobilePanel(null); }} title={`Add ${part.displayName}`}>
-                <span className={`part-glyph${hasHardwareArtwork(part.id) ? " has-hardware-artwork" : ""}`} style={{ "--part-accent": part.accent } as React.CSSProperties}>{hasHardwareArtwork(part.id) ? <HardwareArtworkPreview type={part.id} /> : PART_GLYPHS[part.id] ?? "IC"}</span>
-                <span><strong>{part.displayName}</strong><small>{CATEGORY_LABELS[part.category]}</small></span>
-                <i>+</i>
-              </button>
-            ))}
+            {partsList}
             {!parts.length && <p className="empty-note">No supported parts match that search.</p>}
           </div>
           <button
@@ -2116,6 +2419,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             onDoubleClick={(event) => { event.preventDefault(); resetPanelSize("left"); }}
             onKeyDown={(event) => handlePanelResizeKey("left", event)}
           />
+          </>)}
         </aside>
 
         <section className="canvas-column">
@@ -2187,6 +2491,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 drives={robotDrives}
                 bindings={robotBindings?.joints}
                 electrical={robotElectrical}
+                supplies={robotSupplies}
                 onTelemetry={handleRobotTelemetry}
                 sensorComponents={robotSensorComponents}
                 potentiometers={robotPotentiometers}
@@ -2210,60 +2515,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             onWheel={handleCanvasWheel}
           >
             <div className={`schematic-grid ${tracedWire ? "tracing-wire" : ""}`} style={{ transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})` }}>
-              {project.connections.map((connection, wireIndex) => {
-                const fromComponent = componentById.get(connection.from.componentId);
-                const toComponent = componentById.get(connection.to.componentId);
-                const fromDefinition = fromComponent ? getComponentDefinition(fromComponent.type) : undefined;
-                const toDefinition = toComponent ? getComponentDefinition(toComponent.type) : undefined;
-                if (!fromComponent || !toComponent || !fromDefinition || !toDefinition) return null;
-                const from = pinPosition({ ...fromComponent, rotation: 0 }, connection.from.pin, fromDefinition);
-                const to = pinPosition({ ...toComponent, rotation: 0 }, connection.to.pin, toDefinition);
-                if (!from || !to) return null;
-                const fromPin = fromDefinition.pins.find((pin) => pin.id === connection.from.pin);
-                const toPin = toDefinition.pins.find((pin) => pin.id === connection.to.pin);
-                if (!fromPin || !toPin) return null;
-                const route = wireRoutes.get(connection.id);
-                if (!route) return null;
-                const segments = route.segments;
-                const wireTitle = `W${wireIndex + 1}: ${fromComponent.label} · ${fromPin.label} → ${toComponent.label} · ${toPin.label}. Click to trace.`;
-                return (
-                  <div className={`wire-route ${route.overlaid ? "overlaid" : ""} ${highlightedWireId === connection.id ? "highlighted" : ""}`} key={connection.id} style={{ "--wire-color": connection.color ?? "#47b86b" } as React.CSSProperties}>
-                    {segments.map((segment, index) => {
-                      const horizontal = segment.from.y === segment.to.y;
-                      return (
-                        <button
-                          key={index}
-                          className={`wire-segment ${horizontal ? "horizontal" : "vertical"}`}
-                          style={{
-                            left: Math.min(segment.from.x, segment.to.x),
-                            top: Math.min(segment.from.y, segment.to.y),
-                            width: horizontal ? Math.max(1, Math.abs(segment.to.x - segment.from.x)) : 9,
-                            height: horizontal ? 9 : Math.max(1, Math.abs(segment.to.y - segment.from.y)),
-                          }}
-                          onPointerEnter={() => setHighlightedWireId(connection.id)}
-                          onPointerLeave={() => setHighlightedWireId((current) => current === connection.id ? null : current)}
-                          onFocus={() => setHighlightedWireId(connection.id)}
-                          onBlur={() => setHighlightedWireId((current) => current === connection.id ? null : current)}
-                          aria-label={wireTitle}
-                          tabIndex={index === 0 ? 0 : -1}
-                          aria-pressed={pinnedWireId === connection.id}
-                          onPointerDown={(event) => event.stopPropagation()}
-                          onClick={(event) => { event.stopPropagation(); setPinnedWireId((current) => current === connection.id ? null : connection.id); }}
-                        />
-                      );
-                    })}
-                    {route.bridges.map((bridge, index) => (
-                      <i
-                        className={`wire-bridge ${bridge.orientation}`}
-                        key={`bridge-${index}`}
-                        style={{ left: bridge.point.x, top: bridge.point.y }}
-                      />
-                    ))}
-                    <i className="wire-junction from" style={{ left: from.x, top: from.y }} />
-                    <i className="wire-junction to" style={{ left: to.x, top: to.y }} />
-                  </div>
-                );
-              })}
+              {wireNodes}
 
               {project.components.map((component) => {
                 const definition = getComponentDefinition(component.type);
@@ -2293,65 +2545,29 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 const isPowered = component.type === "buzzer"
                   ? isBuzzerOn
                   : (electricalState?.powered ?? isLedOn) || Boolean(servoState?.attached) || Boolean(lcdState) || Boolean(electricalState?.powered);
-                
                 const potValue = component.type === "potentiometer" ? clampPotValue(component.properties?.value, POT_DEFAULT) : null;
-                // Apply CSS transform during drag - GPU accelerated, no wire recalc!
                 const isDragging = dragState?.id === component.id;
-                
                 return (
-                  <article
+                  <SchematicComponentNode
                     key={component.id}
-                    className={`circuit-node schematic-component schematic-pin-group component-${component.type} ${isBoardType(component.type) ? "is-board-component" : ""} ${hasHardwareArtwork(component.type) ? "has-hardware-artwork" : ""} ${isSelected ? "selected" : ""} ${isPowered ? "powered" : ""} ${isDragging ? "dragging" : ""}`}
-                    data-pot-component-id={component.type === "potentiometer" ? component.id : undefined}
-                    style={{ 
-                      left: component.x, 
-                      top: component.y, 
-                      width: size.width, 
-                      height: size.height, 
-                      "--node-accent": definition?.accent ?? "#64748b",
-                      ...(isDragging ? { transition: "none" } : {})
-                    } as React.CSSProperties}
-                    onPointerDown={(event) => beginDrag(event, component)}
-                    onDoubleClick={() => { setSelectedIds([component.id]); setSideTab("inspector"); }}
-                  >
-                    <div className="symbol-caption"><strong>{component.label}</strong><small>{component.type === "arduino-uno" ? "ARDUINO UNO R3" : definition?.displayName}</small></div>
-                    <SchematicSymbol type={component.type} properties={symbolProperties} powered={isPowered || isBoardType(component.type)} simulationStatus={snapshot.status} playbackSpeed={snapshot.speed} zoom={zoom} />
-                    {component.type === "potentiometer" && potValue !== null && (
-                      <div
-                        className="pot-dial-control"
-                        role="slider"
-                        aria-label={`${component.label} potentiometer`}
-                        aria-valuemin={0}
-                        aria-valuemax={100}
-                        aria-valuenow={potValue}
-                        tabIndex={0}
-                        data-pot-control={component.id}
-                        data-pot-dial={component.id}
-                        title="Drag around the dial, use arrow keys or the mouse wheel; double-click resets to 50%"
-                        onPointerDown={(event) => handlePotPointerDown(event, component.id)}
-                        onPointerMove={(event) => handlePotPointerMove(event, component.id)}
-                        onPointerUp={(event) => handlePotPointerEnd(event, component.id, false)}
-                        onPointerCancel={(event) => handlePotPointerEnd(event, component.id, true)}
-                        onKeyDown={(event) => handlePotKeyDown(event, component.id)}
-                        onKeyUp={(event) => handlePotKeyUp(event, component.id)}
-                        onBlur={() => handlePotBlur(component.id)}
-                        onDoubleClick={(event) => handlePotDoubleClick(event, component.id)}
-                      >
-                        <output className="pot-live-badge" data-pot-badge={component.id} data-value={`${potValue}%`} />
-                      </div>
-                    )}
-                    {(() => { const isBoard = isBoardType(component.type); const hasArtwork = hasHardwareArtwork(component.type); const showLabels = !definition?.symbol || isBoard || hasArtwork; return <div className="schematic-pin-layer">
-                    {definition?.pins.map((pin) => {
-                        const localPoint = pinPosition({ ...component, x: 0, y: 0, rotation: 0 }, pin.id, definition);
-                        if (!localPoint) return null;
-                        const active = pendingPin?.componentId === component.id && pendingPin.pin === pin.id;
-                        const connectedWires = connectedWiresByPin.get(`${component.id}\u0000${pin.id}`) ?? [];
-                        const highlightedWire = connectedWires.find((connection) => connection.id === highlightedWireId);
-                        const displayWire = highlightedWire ?? connectedWires[0];
-                        return <button key={pin.id} className={`schematic-pin side-${pin.side} ${active ? "active" : ""} ${displayWire ? "connected" : ""} ${highlightedWire ? "wire-highlighted" : ""}`} style={{ left: localPoint.x, top: localPoint.y, "--pin-wire-color": displayWire?.color ?? "#47b86b" } as React.CSSProperties} aria-label={pin.number ? `${pin.label}, pin ${pin.number}` : pin.label} title={`${pin.number ? `Pin ${pin.number} · ` : ""}${pin.label}${displayWire ? " · connected" : ""} · click to wire`} onPointerDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); connectPin({ componentId: component.id, pin: pin.id }); }}><i />{showLabels && <span>{pin.label}</span>}</button>;
-                      })}
-                    </div>; })()}
-                  </article>
+                    component={component}
+                    definition={definition}
+                    width={size.width}
+                    height={size.height}
+                    selected={isSelected}
+                    dragging={isDragging}
+                    powered={isPowered}
+                    symbolProperties={symbolProperties}
+                    symbolKey={JSON.stringify(symbolProperties)}
+                    simulationStatus={snapshot.status}
+                    playbackSpeed={snapshot.speed}
+                    zoom={zoom}
+                    pendingPin={pendingPin}
+                    highlightedWireId={highlightedWireId}
+                    connectedWiresByPin={connectedWiresByPin}
+                    potValue={potValue}
+                    handlersRef={schematicHandlersRef}
+                  />
                 );
               })}
               <div className="canvas-origin"><i></i><span>0,0</span></div>
@@ -2410,6 +2626,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
             <span className="panel-rail-chevron" aria-hidden="true">‹</span>
             <span className="panel-rail-label">{sideTab === "assistant" ? "AI assistant" : "Inspector"}</span>
           </button>
+          {(!rightPanelCollapsed || mobilePanel === "assistant") && (<>
           <button
             type="button"
             role="separator"
@@ -2637,6 +2854,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
               ) : <div className="inspector-empty"><span>↖</span><h3>Select a component</h3><p>Click a part on the schematic to edit its label, values, pins, and placement.</p></div>}
             </div>
           )}
+          </>)}
         </aside>
 
         {mobilePanel && <button className="mobile-panel-backdrop" onClick={() => setMobilePanel(null)} aria-label="Close open panel" />}
@@ -2680,7 +2898,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
         {bottomOpen && (
           <div className="drawer-content">
-            {bottomTab === "code" && <div className="code-editor"><pre ref={codeLineNumbersRef} aria-hidden="true">{project.code.split("\n").map((_, index) => <span key={index}>{index + 1}</span>)}</pre><textarea spellCheck={false} aria-label={`${activeBoardName} sketch`} value={project.code} onChange={(event) => { setProject((current) => updateActiveBoardProgram(current, event.target.value)); setBuildState("idle"); }} onScroll={(event) => { if (codeLineNumbersRef.current) codeLineNumbersRef.current.scrollTop = event.currentTarget.scrollTop; }} onBlur={() => commitProject(projectRef.current)} /></div>}
+            {bottomTab === "code" && codeEditor}
             {bottomTab === "serial" && <div className="serial-console"><header><span>{activeBoardName} · Serial output</span><button onClick={() => simulator.clearSerial()}>Clear output</button></header><div>{snapshot.serial.length ? snapshot.serial.map((entry) => <p key={entry.id}><time>{(entry.timestampMs / 1000).toFixed(2)}s</time><span>{entry.text}{entry.newline ? "" : "_"}</span></p>) : <div className="console-empty">Run the selected board to see its Serial output here.<small>Choose another board to inspect its sketch and output.</small></div>}</div></div>}
             {bottomTab === "problems" && <div className="problems-list">{hasEnableRepair && <button className="motor-enable-repair" onClick={() => { commitProject(enableRepair); announce(missingEnableCount > 0 ? `Repaired ${missingEnableCount} motor driver enable ${missingEnableCount === 1 ? "pin" : "pins"}` : "Repaired floating motor driver standby wiring"); }}><span>↗</span><strong>{missingEnableCount > 0 ? `Connect ${missingEnableCount} disconnected motor driver enable or standby ${missingEnableCount === 1 ? "pin" : "pins"}` : "Fix floating motor driver standby wiring"}</strong><small>Fix wiring</small></button>}{problemMessages.length ? problemMessages.map((message, index) => <button key={index} onClick={() => setBottomTab("code")}><span className={message.severity}>{message.severity === "error" ? "×" : "!"}</span><strong>{message.message}</strong><small>{message.line ? `Sketch.ino:${message.line}` : "Circuit"}</small></button>) : <div className="console-empty"><span className="success-check">✓</span>No build problems detected.<small>The supported simulation subset is ready.</small></div>}</div>}
           </div>

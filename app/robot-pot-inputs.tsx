@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 
 import {
   POT_DEFAULT,
@@ -248,7 +248,7 @@ function RobotPotInputRow({
   );
 }
 
-export function RobotPotInputs({
+export const RobotPotInputs = memo(function RobotPotInputs({
   pots,
   handlers,
   collapsed,
@@ -290,4 +290,4 @@ export function RobotPotInputs({
       )}
     </div>
   );
-}
+});

@@ -1,6 +1,10 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  // Development Strict Mode double-invokes every render, which roughly halves
+  // frame rate in this render-heavy canvas + live physics editor. Production
+  // never double-renders; keep the interactive dev shell single-pass.
+  reactStrictMode: false,
   // The API route's headless validation probe loads the MuJoCo Wasm loader at
   // runtime on Node. Keep it external so the loader resolves its sibling
   // mujoco.wasm file from node_modules instead of a server chunk directory.
