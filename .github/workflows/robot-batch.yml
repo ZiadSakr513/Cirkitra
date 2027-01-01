@@ -18,7 +18,7 @@ jobs:
       - run: npm test
       - name: Run deterministic robot batch
         run: npm run robot-batch -- --spec examples/robot-batch.json --out robot-batch-results.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: robot-batch-results
           path: robot-batch-results.json
