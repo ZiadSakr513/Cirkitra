@@ -218,7 +218,7 @@ export interface LocalPrimitive {
   center: Vec3;
 }
 
-function localPrimitives(part: RobotPart): LocalPrimitive[] {
+export function partLocalPrimitives(part: RobotPart): LocalPrimitive[] {
   switch (part.kind) {
     case "plate":
       return [{ shape: "box", size: [...part.size] as Vec3, center: [0, 0, 0] }];
@@ -362,7 +362,7 @@ export function partCollisionShapes(part: RobotPart, meshAssets?: MeshAssetMap):
     }
   }
   const identity: Quat = [1, 0, 0, 0];
-  return localPrimitives(part).map((primitive) => {
+  return partLocalPrimitives(part).map((primitive) => {
     const origin = vecAdd(translation, mat3Vec(rotation, primitive.center));
     const quaternion = quatMul(partQuaternion, identity);
     if (primitive.shape === "box") {
@@ -608,7 +608,7 @@ function partMassComponents(part: RobotPart, meshAssets?: MeshAssetMap): MassCom
   if (part.kind === "mesh") {
     return [meshMassComponent(part, material, translation, rotation, meshAssets)];
   }
-  return localPrimitives(part).map((primitive) => {
+  return partLocalPrimitives(part).map((primitive) => {
     const local = primitiveMassProperties(primitive, material.densityKgM3);
     const center = vecAdd(translation, mat3Vec(rotation, primitive.center));
     return {
@@ -716,7 +716,7 @@ export function partMassKg(part: RobotPart, meshAssets?: MeshAssetMap): number {
   if (part.kind === "mesh") {
     return meshMassComponent(part, material, [0, 0, 0], mat3FromEulerDeg([0, 0, 0]), meshAssets).massKg;
   }
-  return localPrimitives(part).reduce(
+  return partLocalPrimitives(part).reduce(
     (sum, primitive) => sum + primitiveMassProperties(primitive, material.densityKgM3).massKg,
     0,
   );

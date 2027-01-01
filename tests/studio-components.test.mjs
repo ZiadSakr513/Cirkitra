@@ -661,7 +661,7 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
   assert.match(generate, /reason: "provider"/);
 
   // Server runtime: keep MuJoCo external so its sibling wasm resolves on Node.
-  assert.match(nextConfig, /serverExternalPackages: \["@mujoco\/mujoco", "occt-import-js"\]/);
+  assert.match(nextConfig, /serverExternalPackages: \["@mujoco\/mujoco", "occt-import-js", "brepjs", "occt-wasm"\]/);
 
   // Generic servo fallback accepts ground-symbol returns like the simulator does.
   assert.match(bindings, /endpoint\.boardId === "ground"\s*\|\|\s*getBoardProfile\(endpoint\.boardId\)\?\.groundPins\.includes\(endpoint\.pin\)/);

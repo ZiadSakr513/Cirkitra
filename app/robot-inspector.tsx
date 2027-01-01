@@ -79,6 +79,7 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [importingMesh, setImportingMesh] = useState(false);
+  const [exportingCad, setExportingCad] = useState(false);
   const [selectedSensorJoint, setSelectedSensorJoint] = useState("");
   const [selectedSensorComponent, setSelectedSensorComponent] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -171,6 +172,34 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
     } catch (caught) {
       setNotice(null);
       setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+
+  const handleExportCad = async () => {
+    setExportingCad(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const response = await fetch("/api/robot/cad", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ robot: model }),
+      });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null) as { error?: string; details?: string[] } | null;
+        const detail = payload?.details?.length ? ` ${payload.details.join(" ")}` : "";
+        throw new Error(`${payload?.error ?? "CAD export failed."}${detail}`);
+      }
+      const blob = await response.blob();
+      const filename = `${robotSlug(model.name)}-cad.zip`;
+      downloadFile(filename, blob, "application/zip");
+      const partCount = response.headers.get("X-Cirkitra-Cad-Parts");
+      const mass = response.headers.get("X-Cirkitra-Cad-Mass-Kg");
+      setNotice(`Exported ${filename} (STEP assembly, per-part STL, BOM${partCount ? `, ${partCount} parts` : ""}${mass ? `, ${mass} kg` : ""}).`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setExportingCad(false);
     }
   };
 
@@ -557,6 +586,9 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
         <div className="robot-inspector-actions">
           <button type="button" className="robot-inspector-action" onClick={handleExportMjcf}>Download MJCF</button>
           <button type="button" className="robot-inspector-action" onClick={handleExportUrdf}>Download URDF (.zip)</button>
+          <button type="button" className="robot-inspector-action" onClick={handleExportCad} disabled={exportingCad}>
+            {exportingCad ? "Building CAD..." : "Download CAD package (.zip)"}
+          </button>
           <button type="button" className="robot-inspector-action" onClick={handleExportRos2}>Download ROS 2 package (.zip)</button>
           {scene && (
             <button type="button" className="robot-inspector-action" onClick={handleExportScene}>
