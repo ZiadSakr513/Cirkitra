@@ -21,6 +21,7 @@ import {
 } from "../lib/robotics/bindings.ts";
 import { gripperActuatorKey, jointHomeValue, jointLimits, type RoboticsProject, type RobotJoint, type RobotProp, type Vec3 } from "../lib/robotics/schema.ts";
 import { RobotInspector, type RobotSensorComponentOption } from "./robot-inspector";
+import type { RoboticsScene } from "../lib/robotics/scene.ts";
 import {
   ROBOT_STATE_FLOATS_PER_BODY,
   ROBOT_STATE_FLOATS_PER_GRIPPER,
@@ -81,6 +82,8 @@ export interface RobotViewportGripperDrive {
   /** 0 = jaws closed, 1 = jaws fully open. */
   openFraction: number;
   enabled?: boolean;
+  torqueScale?: number;
+  speedScale?: number;
 }
 
 export interface RobotViewportProps {
@@ -104,6 +107,8 @@ export interface RobotViewportProps {
   onTelemetry?: (telemetry: RobotViewportTelemetry) => void;
   /** Angle-sensor components available for joint feedback bindings. */
   sensorComponents?: readonly RobotSensorComponentOption[];
+  /** Optional owning project scene used by the Inspector for combined export. */
+  scene?: RoboticsScene | null;
   /** Potentiometer components rendered in the 3D Inputs overlay. */
   potentiometers?: readonly RobotPotentiometerItem[];
   potHandlers?: RobotPotInputHandlers;
@@ -266,6 +271,7 @@ export function RobotViewport({
   supplies,
   onTelemetry,
   sensorComponents,
+  scene,
   potentiometers,
   potHandlers,
 }: RobotViewportProps) {
@@ -344,7 +350,7 @@ export function RobotViewport({
       .sort()
       .map((key) => {
         const drive = grippers[key];
-        return `${key}:${drive.enabled === false ? 0 : 1}:${drive.openFraction.toFixed(4)}`;
+        return `${key}:${drive.enabled === false ? 0 : 1}:${drive.openFraction.toFixed(4)}:${(drive.torqueScale ?? 1).toFixed(4)}:${(drive.speedScale ?? 1).toFixed(4)}`;
       })
       .join("|")
     : "";
@@ -883,7 +889,7 @@ export function RobotViewport({
             robot: model,
             drives: drivesRef.current,
             supplies: suppliesRef.current ?? {},
-            telemetry: { simTimeSec: parsed.simTimeSec, joints: parsed.joints },
+            telemetry: { simTimeSec: parsed.simTimeSec, joints: parsed.joints, grippers: parsed.grippers },
             tracker: uiElectricalTrackerRef.current,
           });
           uiElectricalTrackerRef.current = electricalResult.tracker;
@@ -1294,6 +1300,7 @@ export function RobotViewport({
                     notice={inspectorNotice}
                     onNotice={setInspectorNotice}
                     sensorComponents={sensorComponents}
+                    scene={scene}
                   />
                 )}
               </div>

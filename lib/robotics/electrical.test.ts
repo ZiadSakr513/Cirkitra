@@ -10,7 +10,7 @@ import {
   evaluateServoElectrical,
   resolveRobotElectricalSupplies,
 } from "./electrical.ts";
-import { ARM_3DOF } from "./fixtures.ts";
+import { ARM_3DOF, GRIPPER_GRASP_TEST, ROVER_2WD } from "./fixtures.ts";
 import { resolveServoSpec } from "./servos.ts";
 import type { SimulatorSnapshot } from "../simulator/types.ts";
 
@@ -240,4 +240,273 @@ test("supply resolution follows binding status and measured servo terminal volta
   const fallback = resolveRobotElectricalSupplies(robot, project, emptySnapshot, bindings);
   assert.equal(fallback.waist.available, true);
   assert.ok(fallback.waist.voltageV > 0);
+});
+
+test("gripper jaw force drives servo current, stall latching, over-current and brownout", () => {
+  const robot = GRIPPER_GRASP_TEST;
+  const key = "gripper_lift_carriage_2";
+  const evaluate = (
+    time: number,
+    options: { voltage?: number; jawForceN?: number; openFraction?: number; targetFraction?: number } = {},
+    tracker = createRobotElectricalTrackerState(),
+  ) => evaluateRobotElectrical({
+    robot,
+    drives: {},
+    supplies: { [key]: { available: true, voltageV: options.voltage ?? 5 } },
+    telemetry: {
+      simTimeSec: time,
+      joints: {},
+      grippers: {
+        [key]: {
+          openFraction: options.openFraction ?? 0.6,
+          targetFraction: options.targetFraction ?? 0,
+          jawForceN: options.jawForceN ?? 15,
+          enabled: true,
+        },
+      },
+    },
+    tracker,
+  });
+
+  let tracker = createRobotElectricalTrackerState();
+  const initial = evaluate(0, {}, tracker);
+  tracker = initial.tracker;
+  const initialReading = initial.readings[key]!;
+  assert.equal(initialReading.deviceKind, "gripper");
+  assert.equal(initialReading.gripperKey, key);
+  assert.equal(initialReading.flags.overCurrent, true);
+  assert.equal(initialReading.flags.stallCandidate, true);
+  assert.ok(Math.abs(initialReading.currentA - 0.65) < 1e-9, "SG90 jaw at 15 N saturates stall current");
+  assert.ok(initial.warnings.some((warning) => warning.code === "ROBOT_GRIPPER_OVERCURRENT" && warning.gripperKey === key));
+  assert.equal(initial.loads.find((load) => load.componentId === "servo_jaws")?.stalled, false);
+  assert.ok(initial.totalCurrentA >= 0.65);
+  assert.deepEqual(initial.motorLoads, []);
+
+  const before = evaluate(0.1, {}, tracker);
+  tracker = before.tracker;
+  assert.equal(before.readings[key]!.flags.stalled, false);
+  const stalled = evaluate(0.3, {}, tracker);
+  tracker = stalled.tracker;
+  assert.equal(stalled.readings[key]!.flags.stalled, true);
+  assert.equal(stalled.readings[key]!.status, "stalled");
+  assert.ok(stalled.warnings.some((warning) => warning.code === "ROBOT_GRIPPER_STALL" && /0\.30 s/.test(warning.message)));
+  assert.equal(stalled.loads.find((load) => load.componentId === "servo_jaws")?.stalled, true);
+
+  const released = evaluate(0.4, { jawForceN: 0, openFraction: 1, targetFraction: 1 }, tracker);
+  tracker = released.tracker;
+  assert.equal(released.readings[key]!.flags.stalled, false);
+  assert.equal(released.readings[key]!.flags.overCurrent, false);
+  assert.equal(released.warnings.some((warning) => warning.code === "ROBOT_GRIPPER_STALL"), false);
+
+  const weak = evaluate(1.4, { voltage: 4.6, jawForceN: 5 }, createRobotElectricalTrackerState());
+  assert.equal(weak.readings[key]!.status, "weak-supply");
+  assert.ok(weak.warnings.some((warning) => warning.code === "ROBOT_GRIPPER_WEAK_SUPPLY"));
+  assert.ok(weak.readings[key]!.torqueScale < 1 && weak.readings[key]!.torqueScale > 0);
+
+  const brownout = evaluate(2.0, { voltage: 3.8 }, createRobotElectricalTrackerState());
+  assert.equal(brownout.readings[key]!.status, "brownout");
+  assert.equal(brownout.readings[key]!.torqueScale, 0);
+  assert.equal(brownout.readings[key]!.currentA, 0);
+  assert.ok(brownout.warnings.some((warning) => warning.code === "ROBOT_GRIPPER_BROWNOUT"));
+});
+
+test("supply resolution reads battery droop for DC motors and resolves gripper servo supplies", () => {
+  const project = {
+    schemaVersion: 1,
+    id: "motor-supply",
+    name: "Motor supply",
+    description: "",
+    board: "arduino-uno",
+    components: [
+      { id: "battery", type: "battery-cell", label: "Battery", x: 0, y: 0, properties: { voltage: 5 } },
+      { id: "driver", type: "l293d", label: "L293D", x: 0, y: 0, properties: {} },
+      { id: "left_motor", type: "dc-motor", label: "Left", x: 0, y: 0, properties: { currentAtFullDrive: 0.35 } },
+      { id: "right_motor", type: "dc-motor", label: "Right", x: 0, y: 0, properties: { currentAtFullDrive: 0.35 } },
+      { id: "servo_jaws", type: "sg90-servo", label: "Jaws", x: 0, y: 0, properties: {} },
+    ],
+    connections: [
+      { id: "b1", from: { componentId: "battery", pin: "+" }, to: { componentId: "driver", pin: "VS" }, color: "#000" },
+      { id: "m1", from: { componentId: "driver", pin: "OUT1" }, to: { componentId: "left_motor", pin: "+" }, color: "#000" },
+      { id: "m2", from: { componentId: "driver", pin: "OUT2" }, to: { componentId: "left_motor", pin: "-" }, color: "#000" },
+      { id: "m3", from: { componentId: "driver", pin: "OUT3" }, to: { componentId: "right_motor", pin: "+" }, color: "#000" },
+      { id: "m4", from: { componentId: "driver", pin: "OUT4" }, to: { componentId: "right_motor", pin: "-" }, color: "#000" },
+    ],
+    code: "",
+  } as unknown as Parameters<typeof resolveRobotElectricalSupplies>[1];
+  const snapshot = {
+    componentStates: {
+      battery: { type: "battery-cell", powered: true, readings: { voltage: 4.3, current: 0.8, soc: 60 } },
+      left_motor: { type: "dc-motor", powered: true, direction: "forward", speed: 1 },
+      right_motor: { type: "dc-motor", powered: true, direction: "forward", speed: 1 },
+      servo_jaws: { type: "sg90-servo", powered: true, readings: { voltage: 4.9 } },
+    },
+  } as unknown as SimulatorSnapshot;
+  const supplies = resolveRobotElectricalSupplies(
+    ROVER_2WD,
+    project,
+    snapshot,
+    { left_wheel_joint: { status: "active" }, right_wheel_joint: { status: "active" } },
+  );
+  assert.equal(supplies.left_wheel_joint?.available, true);
+  assert.ok(Math.abs(supplies.left_wheel_joint!.voltageV - 4.3) < 1e-9, "DC motor sees actual drooped battery voltage");
+  assert.equal(supplies.left_wheel_joint?.componentType, "dc-motor");
+  assert.equal(supplies.left_wheel_joint?.ratedCurrentA, 0.35);
+
+  const gripperKey = "gripper_lift_carriage_2";
+  const gripperSupplies = resolveRobotElectricalSupplies(
+    GRIPPER_GRASP_TEST,
+    project,
+    snapshot,
+    {},
+    { [gripperKey]: { status: "active" } },
+  );
+  assert.deepEqual(gripperSupplies[gripperKey], { available: true, voltageV: 4.9 });
+  const unbound = resolveRobotElectricalSupplies(
+    GRIPPER_GRASP_TEST,
+    project,
+    snapshot,
+    {},
+    { [gripperKey]: { status: "unpowered" } },
+  );
+  assert.deepEqual(unbound[gripperKey], { available: false, voltageV: 0 });
+
+  const evaluated = evaluateRobotElectrical({
+    robot: ROVER_2WD,
+    drives: {
+      left_wheel_joint: { targetDeg: 0, targetVelocityDegPerSec: 240, enabled: true },
+      right_wheel_joint: { targetDeg: 0, targetVelocityDegPerSec: 240, enabled: true },
+    },
+    supplies: {
+      left_wheel_joint: supplies.left_wheel_joint!,
+      right_wheel_joint: supplies.right_wheel_joint!,
+    },
+    telemetry: {
+      simTimeSec: 0,
+      joints: {
+        left_wheel_joint: { angleDeg: 0, torqueNm: 0.9, angularVelocityRadPerSec: 0, enabled: true },
+        right_wheel_joint: { angleDeg: 0, torqueNm: 0.9, angularVelocityRadPerSec: 0, enabled: true },
+      },
+    },
+    circuit: project,
+  });
+  assert.equal(evaluated.motorLoads.length, 2);
+  for (const load of evaluated.motorLoads) {
+    assert.equal(load.driverId, "driver");
+    assert.equal(load.supplyPin, "VS");
+    assert.equal(load.returnPin, "GND1");
+    assert.ok(load.current > 1.3 && load.current <= 1.4, `stalled motor current ${load.current}`);
+  }
+});
+
+test("DC motor and stepper electrical models use motor current curves and driver load mapping", () => {
+  const dcDrives = {
+    left_wheel_joint: { targetDeg: 0, enabled: true, targetVelocityDegPerSec: 240 },
+    right_wheel_joint: { targetDeg: 0, enabled: true, targetVelocityDegPerSec: 240 },
+  };
+  const runaway = evaluateRobotElectrical({
+    robot: ROVER_2WD,
+    drives: dcDrives,
+    supplies: {
+      left_wheel_joint: { available: true, voltageV: 5, componentType: "dc-motor", ratedCurrentA: 0.2 },
+      right_wheel_joint: { available: true, voltageV: 5, componentType: "dc-motor", ratedCurrentA: 0.2 },
+    },
+    telemetry: {
+      simTimeSec: 0,
+      joints: {
+        left_wheel_joint: { angleDeg: 0, torqueNm: 0, angularVelocityRadPerSec: degrees(240), enabled: true },
+        right_wheel_joint: { angleDeg: 0, torqueNm: 0, angularVelocityRadPerSec: degrees(240), enabled: true },
+      },
+    },
+  });
+  assert.equal(runaway.readings.left_wheel_joint!.deviceKind, "dcMotor");
+  assert.ok(Math.abs(runaway.readings.left_wheel_joint!.currentA - 0.2) < 1e-9, "full-speed no-load draw equals full-drive current");
+  assert.equal(runaway.warnings.some((warning) => warning.code === "ROBOT_SERVO_OVERCURRENT"), false);
+
+  const stalled = evaluateRobotElectrical({
+    robot: ROVER_2WD,
+    drives: dcDrives,
+    supplies: {
+      left_wheel_joint: { available: true, voltageV: 5, componentType: "dc-motor", ratedCurrentA: 0.2 },
+      right_wheel_joint: { available: true, voltageV: 5, componentType: "dc-motor", ratedCurrentA: 0.2 },
+    },
+    telemetry: {
+      simTimeSec: 0,
+      joints: {
+        left_wheel_joint: { angleDeg: 0, torqueNm: 0.9, angularVelocityRadPerSec: 0, enabled: true },
+        right_wheel_joint: { angleDeg: 0, torqueNm: 0.9, angularVelocityRadPerSec: 0, enabled: true },
+      },
+    },
+  });
+  assert.ok(Math.abs(stalled.readings.left_wheel_joint!.currentA - 0.8) < 1e-9, "stalled motor draws stall current (4x full-drive)");
+  assert.equal(stalled.readings.left_wheel_joint!.flags.overCurrent, true);
+  assert.equal(stalled.readings.left_wheel_joint!.flags.stallCandidate, true);
+  assert.ok(stalled.warnings.some((warning) => warning.code === "ROBOT_SERVO_OVERCURRENT" && /DC motor/.test(warning.message)));
+  assert.equal(stalled.loads.length, 2);
+
+  const stepperRobot = structuredClone(ARM_3DOF);
+  stepperRobot.joints[0]!.actuator = {
+    componentId: "stepper_motor",
+    drive: "stepper",
+    direction: 1,
+    offsetDeg: 0,
+    servoModel: "generic",
+  };
+  const stepper = evaluateRobotElectrical({
+    robot: stepperRobot,
+    drives: { waist: { targetDeg: 90, enabled: true } },
+    supplies: { waist: { available: true, voltageV: 5, componentType: "stepper-28byj-48", ratedCurrentA: 0.24 } },
+    telemetry: {
+      simTimeSec: 0,
+      joints: { waist: { angleDeg: 0, targetDeg: 90, torqueNm: 1.5, angularVelocityRadPerSec: 0, enabled: true } },
+    },
+  });
+  assert.equal(stepper.readings.waist!.deviceKind, "stepper");
+  assert.ok(Math.abs(stepper.readings.waist!.currentA - 0.36) < 1e-9, "stepper stall current is 1.5x rated phase current");
+  assert.equal(stepper.readings.waist!.flags.overCurrent, true);
+  assert.equal(stepper.readings.waist!.flags.stallCandidate, true);
+  const stepperStalled = evaluateRobotElectrical({
+    robot: stepperRobot,
+    drives: { waist: { targetDeg: 90, enabled: true } },
+    supplies: { waist: { available: true, voltageV: 5, componentType: "stepper-28byj-48", ratedCurrentA: 0.24 } },
+    telemetry: {
+      simTimeSec: 0.3,
+      joints: { waist: { angleDeg: 0, targetDeg: 90, torqueNm: 1.5, angularVelocityRadPerSec: 0, enabled: true } },
+    },
+    tracker: stepper.tracker,
+  });
+  assert.equal(stepperStalled.readings.waist!.flags.stalled, true);
+  assert.ok(stepperStalled.warnings.some((warning) => warning.code === "ROBOT_SERVO_STALL" && /stepper/.test(warning.message)));
+
+  const tinyCircuit: Parameters<typeof evaluateRobotElectrical>[0]["circuit"] = {
+    schemaVersion: 1,
+    id: "driver-map",
+    name: "Driver map",
+    description: "",
+    board: "arduino-uno",
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Uno", x: 0, y: 0, properties: {} },
+      { id: "driver", type: "uln2003-stepper-driver", label: "ULN2003", x: 0, y: 0, properties: {} },
+      { id: "stepper_motor", type: "stepper-28byj-48", label: "28BYJ-48", x: 0, y: 0, properties: {} },
+    ],
+    connections: [
+      { id: "w1", from: { componentId: "driver", pin: "OUT1" }, to: { componentId: "stepper_motor", pin: "A" }, color: "#000" },
+      { id: "w2", from: { componentId: "driver", pin: "OUT2" }, to: { componentId: "stepper_motor", pin: "B" }, color: "#000" },
+      { id: "w3", from: { componentId: "driver", pin: "OUT3" }, to: { componentId: "stepper_motor", pin: "C" }, color: "#000" },
+      { id: "w4", from: { componentId: "driver", pin: "OUT4" }, to: { componentId: "stepper_motor", pin: "D" }, color: "#000" },
+    ],
+    code: "",
+  } as unknown as Parameters<typeof evaluateRobotElectrical>[0]["circuit"];
+  const stepperWithCircuit = evaluateRobotElectrical({
+    robot: stepperRobot,
+    drives: { waist: { targetDeg: 90, enabled: true } },
+    supplies: { waist: { available: true, voltageV: 5, componentType: "stepper-28byj-48", ratedCurrentA: 0.24 } },
+    telemetry: {
+      simTimeSec: 0,
+      joints: { waist: { angleDeg: 0, targetDeg: 90, torqueNm: 1.5, angularVelocityRadPerSec: 0, enabled: true } },
+    },
+    circuit: tinyCircuit,
+  });
+  const stepperLoad = stepperWithCircuit.loads.find((load) => load.componentId === "driver");
+  assert.ok(stepperLoad && stepperLoad.supplyPin === "COM" && stepperLoad.returnPin === "GND");
+  assert.ok(Math.abs(stepperLoad.currentA - 0.36) < 1e-9);
 });

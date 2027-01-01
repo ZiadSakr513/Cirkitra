@@ -159,8 +159,12 @@ export class PowerRuntime {
     }
     for (const load of servoLoads) {
       const servo = project.components.find(c => c.id === load.componentId);
-      if (!servo || !SERVO_TYPES.has(servo.type) || !Number.isFinite(load.currentA) || load.currentA <= 0) continue;
-      currents.push({ id: `servo:${servo.id}`, a: node(servo.id, "VCC"), b: node(servo.id, "GND"), value: Math.min(20, load.currentA) });
+      if (!servo || !Number.isFinite(load.currentA) || load.currentA <= 0) continue;
+      if (SERVO_TYPES.has(servo.type)) {
+        currents.push({ id: `servo:${servo.id}`, a: node(servo.id, "VCC"), b: node(servo.id, "GND"), value: Math.min(20, load.currentA) });
+      } else if (load.supplyPin && load.returnPin) {
+        currents.push({ id: `load:${servo.id}`, a: node(servo.id, load.supplyPin), b: node(servo.id, load.returnPin), value: Math.min(20, load.currentA) });
+      }
     }
     // Only grounded connected subgraphs are solvable; isolated nodes remain floating.
     const graph = new Map<string, Set<string>>();

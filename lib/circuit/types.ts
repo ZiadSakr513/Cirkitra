@@ -1,4 +1,5 @@
 import type { RoboticsProject } from "../robotics/schema.ts";
+import type { RoboticsScene } from "../robotics/scene.ts";
 
 /** The on-disk/API schema version for CircuitProject. */
 export const CIRCUIT_PROJECT_SCHEMA_VERSION = 1 as const;
@@ -79,6 +80,8 @@ export interface CircuitProject {
   activeBoardId?: string;
   /** Optional mechanical 3D robot attached to this circuit, compiled to MuJoCo MJCF. */
   robotics?: RoboticsProject;
+  /** Optional multi-robot scene. Legacy single-robot projects migrate to a one-robot scene. */
+  roboticsScene?: RoboticsScene;
 }
 
 export type CircuitProjectInput = Omit<CircuitProject, "schemaVersion"> & {

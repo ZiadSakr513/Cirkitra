@@ -1,6 +1,7 @@
 import { CIRCUIT_PROJECT_SCHEMA_VERSION, type CircuitProject } from "./types.ts";
 import { isBoardType } from "./boards.ts";
 import { safeParseRoboticsProject } from "../robotics/schema.ts";
+import { safeParseRoboticsScene, sceneFromRobot } from "../robotics/scene.ts";
 
 export type ValidationIssueCode =
   | "invalid_type"
@@ -318,11 +319,30 @@ export function safeParseCircuitProject(
     }
   }
 
+  if (value.roboticsScene !== undefined) {
+    const scene = safeParseRoboticsScene(value.roboticsScene);
+    if (!scene.success) {
+      for (const issue of scene.issues) {
+        issues.push({
+          code: "invalid_value",
+          path: `$.roboticsScene${issue.path.slice(1)}`,
+          message: issue.message,
+          received: value.roboticsScene,
+        });
+      }
+    }
+  }
+
   if (issues.length > 0) {
     return { success: false, issues };
   }
 
-  return { success: true, data: value as unknown as CircuitProject };
+  const data = value as unknown as CircuitProject;
+  // Project migration: legacy single-robot projects become one-robot scenes.
+  const migrated = data.robotics && data.roboticsScene === undefined
+    ? { ...data, roboticsScene: sceneFromRobot(data.robotics) }
+    : data;
+  return { success: true, data: migrated };
 }
 
 export function parseCircuitProject(value: unknown): CircuitProject {

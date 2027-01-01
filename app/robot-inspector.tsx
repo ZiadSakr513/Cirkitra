@@ -24,9 +24,13 @@ import {
   jointServoModel,
 } from "../lib/robotics/inspector.ts";
 import { MATERIAL_IDS, MATERIALS } from "../lib/robotics/materials.ts";
+import { buildMeshProjectFromAsset, MESH_LIMITS } from "../lib/robotics/mesh.ts";
 import { jointHomeValue, jointLimits, type RoboticsProject } from "../lib/robotics/schema.ts";
+import { importMeshAssetFile } from "./robot-mesh-import.ts";
 import { SERVO_MODEL_IDS, SERVO_SPECS } from "../lib/robotics/servos.ts";
 import { exportRobotUrdfZip, exportRos2Package, robotSlug } from "../lib/robotics/urdf.ts";
+import { exportRoboticsSceneBundle } from "../lib/robotics/scene-export.ts";
+import type { RoboticsScene } from "../lib/robotics/scene.ts";
 import { importUrdfZip, MAX_URDF_ZIP_BYTES } from "../lib/robotics/urdf-import.ts";
 
 export interface RobotSensorComponentOption {
@@ -42,6 +46,8 @@ export interface RobotInspectorProps {
   onNotice: (notice: string | null) => void;
   /** Angle-sensor components available in the current circuit (AS5600). */
   sensorComponents?: readonly RobotSensorComponentOption[];
+  /** Owning project scene for the combined scene export bundle. */
+  scene?: RoboticsScene | null;
 }
 
 function formatNumber(value: number): string {
@@ -69,12 +75,14 @@ function bytesForDownload(bytes: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
-export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorComponents = [] }: RobotInspectorProps) {
+export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorComponents = [], scene = null }: RobotInspectorProps) {
   const [error, setError] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
+  const [importingMesh, setImportingMesh] = useState(false);
   const [selectedSensorJoint, setSelectedSensorJoint] = useState("");
   const [selectedSensorComponent, setSelectedSensorComponent] = useState("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const meshInputRef = useRef<HTMLInputElement | null>(null);
   const setNotice = onNotice;
   const sensorBindings = model.sensors ?? [];
   const availableSensorJoints = model.joints.filter((joint) => !sensorBindings.some((sensor) => sensor.jointId === joint.id));
@@ -153,6 +161,19 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
     }
   };
 
+  const handleExportScene = () => {
+    if (!scene) return;
+    try {
+      const bundle = exportRoboticsSceneBundle(scene);
+      downloadFile(bundle.fileName, bytesForDownload(bundle.zip), "application/zip");
+      setError(null);
+      setNotice(`Exported ${bundle.fileName} (${bundle.robotIds.length} robot URDF + ROS 2 bundles).`);
+    } catch (caught) {
+      setNotice(null);
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  };
+
   const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.currentTarget.files?.[0];
     event.currentTarget.value = "";
@@ -182,6 +203,35 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
     }
   };
 
+  const handleImportMeshFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    if (!onModelCommit) {
+      setError("This robot is read-only, so mesh import is disabled.");
+      return;
+    }
+    if (file.size > MESH_LIMITS.maxFileBytes) {
+      setNotice(null);
+      setError(`Mesh file is too large (${(file.size / 1024 / 1024).toFixed(1)} MiB); the limit is ${MESH_LIMITS.maxFileBytes / 1024 / 1024} MiB.`);
+      return;
+    }
+    setImportingMesh(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const asset = await importMeshAssetFile(file.name, bytes);
+      const built = buildMeshProjectFromAsset(asset);
+      onModelCommit(built.robot);
+      setNotice(`Imported ${file.name} as a ${asset.format.toUpperCase()} mesh robot (${asset.triangleCount} triangles).`);
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setImportingMesh(false);
+    }
+  };
+
   const editable = Boolean(onModelCommit);
 
   return (
@@ -192,8 +242,8 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
       <section className="robot-inspector-section" aria-label="Link properties">
         <p className="robot-settings-heading">Links</p>
         {model.links.map((link) => {
-          const effectiveMass = effectiveLinkMassKg(link);
-          const effectiveFriction = effectiveLinkFriction(link);
+          const effectiveMass = effectiveLinkMassKg(link, model.meshAssets);
+          const effectiveFriction = effectiveLinkFriction(link, model.meshAssets);
           const commonMaterial = commonLinkMaterial(link);
           const massDisplay = formatNumber(effectiveMass);
           const frictionDisplay = formatNumber(effectiveFriction);
@@ -508,6 +558,11 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
           <button type="button" className="robot-inspector-action" onClick={handleExportMjcf}>Download MJCF</button>
           <button type="button" className="robot-inspector-action" onClick={handleExportUrdf}>Download URDF (.zip)</button>
           <button type="button" className="robot-inspector-action" onClick={handleExportRos2}>Download ROS 2 package (.zip)</button>
+          {scene && (
+            <button type="button" className="robot-inspector-action" onClick={handleExportScene}>
+              Download scene bundle (.zip)
+            </button>
+          )}
           <button
             type="button"
             className="robot-inspector-action"
@@ -524,6 +579,23 @@ export function RobotInspector({ model, onModelCommit, notice, onNotice, sensorC
             aria-label="Import URDF archive ZIP file"
             disabled={!editable || importing}
             onChange={(event) => { void handleImportFile(event); }}
+          />
+          <button
+            type="button"
+            className="robot-inspector-action"
+            disabled={!editable || importingMesh}
+            onClick={() => meshInputRef.current?.click()}
+          >
+            {importingMesh ? "Importing mesh..." : "Import mesh (STL/OBJ/GLB/STEP)"}
+          </button>
+          <input
+            ref={meshInputRef}
+            className="robot-import-input"
+            type="file"
+            accept=".stl,.obj,.glb,.step,.stp"
+            aria-label="Import mesh or STEP file"
+            disabled={!editable || importingMesh}
+            onChange={(event) => { void handleImportMeshFile(event); }}
           />
         </div>
         <p className="robot-settings-note">

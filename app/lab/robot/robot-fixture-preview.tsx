@@ -13,6 +13,7 @@ import {
   PAN_TILT_2DOF,
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
+  ROBOT_HAND_3FINGER,
   ROVER_2WD,
   ROVER_4WD,
   SCARA_4DOF,
@@ -39,6 +40,7 @@ const FIXTURES: ReadonlyArray<{ id: string; label: string; model: RoboticsProjec
   { id: "mobile-manipulator", label: "Mobile Manipulator", model: MOBILE_MANIPULATOR },
   { id: "parallelogram-arm", label: "Parallelogram Arm", model: PARALLELOGRAM_ARM_4DOF },
   { id: "quadruped", label: "Quadruped 8-DOF", model: QUADRUPED_8DOF },
+  { id: "three-finger-hand", label: "3-Finger Hand", model: ROBOT_HAND_3FINGER },
   { id: "imported-mesh", label: "Imported Mesh", model: IMPORTED_MESH_BRACKET },
 ];
 
@@ -135,6 +137,30 @@ export default function RobotFixturePreview() {
     at(3800, () => setGraspPlaying(false));
   };
 
+  const playHandDemo = () => {
+    clearGraspDemo();
+    setGraspPlaying(true);
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    const at = (ms: number, action: () => void) => {
+      timersRef.current.push(setTimeout(action, ms));
+    };
+    const fingerDrives = (close: boolean): Record<string, PreviewDrive> => {
+      const next: Record<string, PreviewDrive> = { lift: { targetDeg: 0, enabled: true } };
+      for (const tag of ["finger_a", "finger_b", "finger_c"]) {
+        next[`${tag}_base`] = { targetDeg: close ? 15 : 0, enabled: true };
+        next[`${tag}_tip`] = { targetDeg: close ? 25 : 0, enabled: true };
+      }
+      return next;
+    };
+    setGraspDrives(fingerDrives(false));
+    at(900, () => setGraspDrives(fingerDrives(true)));
+    at(1900, () => setGraspDrives({ ...fingerDrives(true), lift: { targetDeg: 0.075, enabled: true } }));
+    at(4400, () => setGraspDrives({ ...fingerDrives(false), lift: { targetDeg: 0.075, enabled: true } }));
+    at(5600, () => setGraspDrives(fingerDrives(false)));
+    at(6800, () => setGraspPlaying(false));
+  };
+
   const playQuadrupedDemo = () => {
     clearGraspDemo();
     setGraspPlaying(true);
@@ -186,7 +212,8 @@ export default function RobotFixturePreview() {
   const isGraspFixture = active.id === "grasp-test";
   const isParallelogramFixture = active.id === "parallelogram-arm";
   const isQuadrupedFixture = active.id === "quadruped";
-  const usesDemoDrives = isGraspFixture || isParallelogramFixture || isQuadrupedFixture;
+  const isHandFixture = active.id === "three-finger-hand";
+  const usesDemoDrives = isGraspFixture || isParallelogramFixture || isQuadrupedFixture || isHandFixture;
   const isRover = activeModel.joints.some((joint) => (joint.actuator?.drive ?? "servo") === "dcMotor");
   const roverDrives = useMemo(() => {
     if (!isRover || driveMode === "stop") return undefined;
@@ -305,6 +332,17 @@ export default function RobotFixturePreview() {
               style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
             >
               {graspPlaying ? "Gait running…" : "Show gait"}
+            </button>
+          )}
+          {isHandFixture && (
+            <button
+              type="button"
+              onClick={playHandDemo}
+              disabled={graspPlaying}
+              data-hand-demo={graspPlaying ? "playing" : "idle"}
+              style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
+            >
+              {graspPlaying ? "Hand grasp running…" : "Play grasp demo"}
             </button>
           )}
           {isRover && (["forward", "reverse", "spin"] as const).map((mode) => (

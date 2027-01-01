@@ -303,7 +303,7 @@ export function compileRobotToMjcf(
   const physicalLinks: Record<string, LinkPhysical> = {};
   let totalMassKg = 0;
   for (const link of project.links) {
-    const physical = computeLinkPhysical(link);
+    const physical = computeLinkPhysical(link, project.meshAssets);
     physicalLinks[link.id] = physical;
     totalMassKg += physical.massKg;
   }
@@ -313,6 +313,7 @@ export function compileRobotToMjcf(
   const bodies: CompiledRobotBody[] = [];
   const joints: CompiledRobotJoint[] = [];
   const worldLines: string[] = [];
+  const assetLines: string[] = [];
   let qposCursor = mobile ? 7 : 0;
   let dofCursor = mobile ? 6 : 0;
   let actuatorCursor = 0;
@@ -333,7 +334,7 @@ export function compileRobotToMjcf(
   const emitGeom = (
     indent: string,
     geomName: string,
-    shape: CollisionShape,
+    shape: Exclude<CollisionShape, { type: "convex" }>,
     friction: number,
     contype: number,
     conaffinity: number,
@@ -478,11 +479,24 @@ export function compileRobotToMjcf(
         emitGeom(childIndent, geomName, gripperPalmShape(part), physicalLink.friction, geomContype, geomConaffinity);
         continue;
       }
-      const shapes = partCollisionShapes(part);
+      const shapes = partCollisionShapes(part, project.meshAssets);
       for (let shapeIndex = 0; shapeIndex < shapes.length; shapeIndex += 1) {
         const geomName = `geom_${link.id}_${partIndex}_${shapeIndex}`;
         geomNames.push(geomName);
-        emitGeom(childIndent, geomName, shapes[shapeIndex], physicalLink.friction, geomContype, geomConaffinity);
+        const shape = shapes[shapeIndex]!;
+        if (shape.type === "convex") {
+          const meshName = `mesh_${link.id}_${partIndex}_${shapeIndex}`;
+          const vertexText = shape.vertices
+            .flatMap((vertex) => [formatNumber(vertex[0], 9), formatNumber(vertex[1], 9), formatNumber(vertex[2], 9)])
+            .join(" ");
+          assetLines.push(`    <mesh name="${meshName}" vertex="${vertexText}"/>`);
+          const frictionText = `${formatNumber(physicalLink.friction)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionHz)} ${formatNumber(ROBOTICS_COMPILE_DEFAULTS.contactFrictionRoll)}`;
+          worldLines.push(
+            `${childIndent}<geom name="${geomName}" type="mesh" mesh="${meshName}" pos="${vecText(shape.origin)}" quat="${quatText(shape.quaternion)}" contype="${geomContype}" conaffinity="${geomConaffinity}" friction="${frictionText}"/>`,
+          );
+        } else {
+          emitGeom(childIndent, geomName, shape, physicalLink.friction, geomContype, geomConaffinity);
+        }
       }
     }
 
@@ -760,8 +774,11 @@ export function compileRobotToMjcf(
     `<mujoco model="${escapeXmlAttribute(project.name)}">`,
     `  <compiler angle="degree" inertiafromgeom="false"/>`,
     `  <option timestep="${formatNumber(timeStepSeconds)}" gravity="0 0 ${formatNumber(gravity)}" integrator="implicitfast"/>`,
-    `  <worldbody>`,
   ];
+  if (assetLines.length > 0) {
+    lines.push(`  <asset>`, ...assetLines, `  </asset>`);
+  }
+  lines.push(`  <worldbody>`);
 
   let floorGeomName: string | null = null;
   if (includeFloor) {

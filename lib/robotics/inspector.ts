@@ -38,20 +38,20 @@ function nearlyEqual(a: number, b: number): boolean {
   return Math.abs(a - b) <= Math.max(EPSILON, Math.max(Math.abs(a), Math.abs(b)) * 1e-12);
 }
 
-export function derivedLinkMassKg(link: RobotLink): number {
-  return computeLinkPhysical({ ...link, massKg: undefined }).massKg;
+export function derivedLinkMassKg(link: RobotLink, meshAssets?: RoboticsProject["meshAssets"]): number {
+  return computeLinkPhysical({ ...link, massKg: undefined }, meshAssets).massKg;
 }
 
-export function effectiveLinkMassKg(link: RobotLink): number {
-  return link.massKg ?? derivedLinkMassKg(link);
+export function effectiveLinkMassKg(link: RobotLink, meshAssets?: RoboticsProject["meshAssets"]): number {
+  return link.massKg ?? derivedLinkMassKg(link, meshAssets);
 }
 
-export function derivedLinkFriction(link: RobotLink): number {
-  return computeLinkPhysical({ ...link, friction: undefined }).friction;
+export function derivedLinkFriction(link: RobotLink, meshAssets?: RoboticsProject["meshAssets"]): number {
+  return computeLinkPhysical({ ...link, friction: undefined }, meshAssets).friction;
 }
 
-export function effectiveLinkFriction(link: RobotLink): number {
-  return link.friction ?? derivedLinkFriction(link);
+export function effectiveLinkFriction(link: RobotLink, meshAssets?: RoboticsProject["meshAssets"]): number {
+  return link.friction ?? derivedLinkFriction(link, meshAssets);
 }
 
 export function linkMaterials(link: RobotLink): MaterialId[] {

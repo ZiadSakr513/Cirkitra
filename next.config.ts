@@ -8,7 +8,7 @@ const nextConfig: NextConfig = {
   // The API route's headless validation probe loads the MuJoCo Wasm loader at
   // runtime on Node. Keep it external so the loader resolves its sibling
   // mujoco.wasm file from node_modules instead of a server chunk directory.
-  serverExternalPackages: ["@mujoco/mujoco"],
+  serverExternalPackages: ["@mujoco/mujoco", "occt-import-js"],
   turbopack: {
     resolveAlias: {
       // @mujoco/mujoco's Emscripten loader mentions Node builtins inside dead

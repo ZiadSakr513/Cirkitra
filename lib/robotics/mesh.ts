@@ -1,5 +1,6 @@
+import { computeConvexHull } from "./convex-hull.ts";
 import type { MaterialId } from "./materials.ts";
-import { mat3FromQuat, mat3Vec, vecAdd } from "./math.ts";
+import { mat3FromEulerDeg, mat3FromQuat, mat3Vec, vecAdd } from "./math.ts";
 import { partCollisionShapes, type CollisionShape } from "./parts.ts";
 import type { RoboticsProject, RobotPart, Vec3 } from "./schema.ts";
 
@@ -70,7 +71,18 @@ function stlFromTriangles(triangles: Triangle[], headerText: string): Uint8Array
 
 /** Build binary STL bytes for one part in link-local coordinates (proxy geometry, including mesh parts). */
 export function buildPartStl(part: RobotPart): Uint8Array {
-  const triangles = partCollisionShapes(part).flatMap((shape) => shape.type === "box" ? boxTriangles(shape) : cylinderTriangles(shape));
+  const triangles = partCollisionShapes(part).flatMap((shape) => {
+    if (shape.type === "box") return boxTriangles(shape);
+    if (shape.type === "cylinder") return cylinderTriangles(shape);
+    // Convex shapes only arise when mesh assets are supplied; this helper is
+    // used for primitive parts, but keep a deterministic fallback triangulation.
+    const rotation = mat3FromQuat(shape.quaternion);
+    return shape.faces.map(([a, b, c]): Triangle => [
+      vecAdd(shape.origin, mat3Vec(rotation, shape.vertices[a]!)),
+      vecAdd(shape.origin, mat3Vec(rotation, shape.vertices[b]!)),
+      vecAdd(shape.origin, mat3Vec(rotation, shape.vertices[c]!)),
+    ]);
+  });
   return stlFromTriangles(triangles, "Cirkitra mechanical part binary STL");
 }
 
@@ -79,16 +91,18 @@ export function stlTriangleCount(bytes: Uint8Array): number {
   return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(80, true);
 }
 
-/** Build STL bytes from an imported mesh asset (visual triangle soup, scaled). */
-export function buildMeshAssetStl(asset: RobotMeshAsset, scale = 1): Uint8Array {
+/** Build STL bytes from an imported mesh asset (visual triangle soup, scaled and optionally placed in link-local coordinates). */
+export function buildMeshAssetStl(asset: RobotMeshAsset, scale = 1, placement?: { origin: Vec3; rotationDeg?: Vec3 }): Uint8Array {
   const positions = decodeMeshPositions(asset);
+  const rotation = placement ? mat3FromEulerDeg(placement.rotationDeg ?? [0, 0, 0]) : undefined;
+  const point = (i: number): Vec3 => {
+    const local: Vec3 = [positions[i]! * scale, positions[i + 1]! * scale, positions[i + 2]! * scale];
+    if (!placement || !rotation) return local;
+    return vecAdd(placement.origin, mat3Vec(rotation, local));
+  };
   const triangles: Triangle[] = [];
   for (let i = 0; i < positions.length; i += 9) {
-    triangles.push([
-      [positions[i]! * scale, positions[i + 1]! * scale, positions[i + 2]! * scale],
-      [positions[i + 3]! * scale, positions[i + 4]! * scale, positions[i + 5]! * scale],
-      [positions[i + 6]! * scale, positions[i + 7]! * scale, positions[i + 8]! * scale],
-    ]);
+    triangles.push([point(i), point(i + 3), point(i + 6)]);
   }
   return stlFromTriangles(triangles, `Cirkitra mesh asset ${asset.id} binary STL`);
 }
@@ -98,9 +112,72 @@ export const MESH_LIMITS = {
   maxTriangles: 1500,
   maxVertices: 4500,
   maxAssets: 16,
+  /** Hull vertex cap for the convex collision proxy; larger hulls fall back to the deterministic box proxy. */
+  maxProxyHullVertices: 256,
+  maxProxyHullFaces: 512,
 } as const;
 
-export type MeshAssetFormat = "stl" | "obj" | "glb";
+export type MeshCollisionProxy =
+  | {
+    kind: "convex";
+    vertices: Vec3[];
+    faces: Array<[number, number, number]>;
+    volume: number;
+    centroid: Vec3;
+  }
+  | {
+    /** Deterministic primitive fallback when the hull is degenerate or exceeds the cap. */
+    kind: "box";
+    size: Vec3;
+    center: Vec3;
+    volume: number;
+  };
+
+const proxyCache = new WeakMap<RobotMeshAsset, MeshCollisionProxy>();
+
+const MIN_FALLBACK_PROXY_EXTENT_M = 0.001;
+
+function boxProxyForAsset(asset: RobotMeshAsset): MeshCollisionProxy {
+  const size: Vec3 = [
+    Math.max(MIN_FALLBACK_PROXY_EXTENT_M, asset.bounds.max[0] - asset.bounds.min[0]),
+    Math.max(MIN_FALLBACK_PROXY_EXTENT_M, asset.bounds.max[1] - asset.bounds.min[1]),
+    Math.max(MIN_FALLBACK_PROXY_EXTENT_M, asset.bounds.max[2] - asset.bounds.min[2]),
+  ];
+  const center: Vec3 = [
+    (asset.bounds.min[0] + asset.bounds.max[0]) / 2,
+    (asset.bounds.min[1] + asset.bounds.max[1]) / 2,
+    (asset.bounds.min[2] + asset.bounds.max[2]) / 2,
+  ];
+  return { kind: "box", size, center, volume: size[0] * size[1] * size[2] };
+}
+
+/**
+ * Deterministic collision proxy for a mesh asset: simplified convex hull
+ * when the geometry is a valid 3D polyhedron within the hull caps, otherwise
+ * a primitive box proxy built from the asset bounds.
+ */
+export function meshAssetCollisionProxy(asset: RobotMeshAsset): MeshCollisionProxy {
+  const cached = proxyCache.get(asset);
+  if (cached) return cached;
+  const positions = decodeMeshPositions(asset);
+  const points: Vec3[] = [];
+  for (let i = 0; i < positions.length; i += 3) points.push([positions[i]!, positions[i + 1]!, positions[i + 2]!]);
+  const hull = computeConvexHull(points);
+  let proxy: MeshCollisionProxy;
+  if (
+    hull
+    && hull.vertices.length <= MESH_LIMITS.maxProxyHullVertices
+    && hull.faces.length <= MESH_LIMITS.maxProxyHullFaces
+  ) {
+    proxy = { kind: "convex", vertices: hull.vertices, faces: hull.faces, volume: hull.volume, centroid: hull.centroid };
+  } else {
+    proxy = boxProxyForAsset(asset);
+  }
+  proxyCache.set(asset, proxy);
+  return proxy;
+}
+
+export type MeshAssetFormat = "stl" | "obj" | "glb" | "step";
 
 export interface RobotMeshAsset {
   id: string;
@@ -204,7 +281,7 @@ export function decodeMeshPositions(asset: RobotMeshAsset): Float32Array {
 export function validateMeshAsset(asset: RobotMeshAsset): string[] {
   const issues: string[] = [];
   if (!/^[a-z][a-z0-9_]*$/.test(asset.id)) issues.push("Mesh asset id must be a lowercase slug.");
-  if (!["stl", "obj", "glb"].includes(asset.format)) issues.push("Unsupported mesh asset format.");
+  if (!["stl", "obj", "glb", "step"].includes(asset.format)) issues.push("Unsupported mesh asset format.");
   if (asset.encoding !== "int16-base64") issues.push("Unsupported mesh asset encoding.");
   if (!Number.isInteger(asset.triangleCount) || asset.triangleCount < 1 || asset.triangleCount > MESH_LIMITS.maxTriangles) {
     issues.push(`Mesh asset "${asset.id}" triangleCount must be 1..${MESH_LIMITS.maxTriangles}.`);
@@ -368,7 +445,7 @@ export function importMeshFile(fileName: string, bytes: Uint8Array): ImportedMes
   }
   const extension = fileName.toLowerCase().split(".").pop() ?? "";
   if (extension === "step" || extension === "stp") {
-    throw new Error("STEP import requires the isolated CAD converter, which is not enabled in this build. Import STL, OBJ, or GLB instead.");
+    throw new Error("STEP files are converted asynchronously via the isolated CAD converter; use importStepFile() (or the STEP import endpoint) instead of importMeshFile().");
   }
   if (extension === "gltf") throw new Error("Plain .gltf JSON files are not supported; export a binary .glb instead.");
   let parsed: { format: MeshAssetFormat; positions: number[] };
@@ -381,14 +458,20 @@ export function importMeshFile(fileName: string, bytes: Uint8Array): ImportedMes
   return { asset, positions: parsed.positions };
 }
 
-/** Create a mechanical `mesh` part (box proxy + visual asset reference) from an imported asset. */
+/** Build a validated, quantized mesh asset from raw triangle-soup positions (used by STEP conversion). */
+export function createMeshAssetFromPositions(id: string, format: MeshAssetFormat, positions: number[]): RobotMeshAsset {
+  return triangleSoupToAsset(id, format, positions);
+}
+
+/** Create a mechanical `mesh` part (convex proxy + visual asset reference) from an imported asset. */
 export function buildMeshPartFromAsset(
   asset: RobotMeshAsset,
-  options: { assetId?: string; scale?: number; origin?: Vec3; rotationDeg?: Vec3; material?: MaterialId } = {},
+  options: { assetId?: string; scale?: number; origin?: Vec3; rotationDeg?: Vec3; material?: MaterialId; massKg?: number } = {},
 ): Extract<RobotPart, { kind: "mesh" }> {
   const scale = options.scale ?? 1;
-  const size = asset.bounds.max.map((value, axis) => (value - asset.bounds.min[axis]!) * scale) as Vec3;
-  const center = asset.bounds.min.map((value, axis) => (value + (size[axis]! / scale) / 2) * scale) as Vec3;
+  const center = asset.bounds.min.map((value, axis) => ((value + asset.bounds.max[axis]!) / 2) * scale) as Vec3;
+  const size = asset.bounds.max.map((value, axis) =>
+    Math.max(MIN_FALLBACK_PROXY_EXTENT_M * scale, (value - asset.bounds.min[axis]!) * scale)) as Vec3;
   return {
     kind: "mesh",
     assetId: options.assetId ?? asset.id,
@@ -398,22 +481,27 @@ export function buildMeshPartFromAsset(
     origin: options.origin ?? [0, 0, 0],
     rotationDeg: options.rotationDeg ?? [0, 0, 0],
     material: options.material ?? "aluminum",
+    ...(options.massKg !== undefined ? { massKg: options.massKg } : {}),
   };
+}
+
+/** Build a self-contained grounded RoboticsProject displaying one imported mesh asset. */
+export function buildMeshProjectFromAsset(asset: RobotMeshAsset, assetKey = asset.id): { robot: RoboticsProject; asset: RobotMeshAsset; project: RoboticsProject } {
+  const part = buildMeshPartFromAsset(asset, { assetId: assetKey });
+  // Ground the mesh so the robot root rests on z=0.
+  part.origin = [-(part.proxyCenter?.[0] ?? 0), -(part.proxyCenter?.[1] ?? 0), -asset.bounds.min[2] * (part.scale ?? 1)];
+  const robot: RoboticsProject = {
+    schemaVersion: 1,
+    name: `Imported ${asset.format.toUpperCase()} part`,
+    links: [{ id: "base", name: "Imported mesh part", parts: [{ ...part, assetId: assetKey }] }],
+    joints: [],
+    meshAssets: { [assetKey]: asset },
+  };
+  return { robot, asset, project: robot };
 }
 
 /** Build a self-contained RoboticsProject holding a single imported mesh part on a grounded base. */
 export function buildMeshSampleProject(fileName: string, bytes: Uint8Array): { robot: RoboticsProject; asset: RobotMeshAsset; project: RoboticsProject } {
   const imported = importMeshFile(fileName, bytes);
-  const tiny = 1e-6;
-  const part = buildMeshPartFromAsset(imported.asset, { assetId: "imported_part" });
-  // Ground the mesh so the robot root rests on z=0.
-  part.origin = [-(part.proxyCenter?.[0] ?? 0), -(part.proxyCenter?.[1] ?? 0), -imported.asset.bounds.min[2] * (part.scale ?? 1) + tiny];
-  const robot: RoboticsProject = {
-    schemaVersion: 1,
-    name: `Imported ${imported.asset.format.toUpperCase()} part`,
-    links: [{ id: "base", name: "Imported mesh part", parts: [{ ...part, assetId: imported.asset.id }] }],
-    joints: [],
-    meshAssets: { [imported.asset.id]: imported.asset },
-  };
-  return { robot, asset: imported.asset, project: robot };
+  return buildMeshProjectFromAsset(imported.asset);
 }

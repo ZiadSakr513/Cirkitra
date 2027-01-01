@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
+import loadMujoco from "@mujoco/mujoco";
 
 import { compileRobotToMjcf } from "./compiler.ts";
-import { buildMeshPartFromAsset, buildMeshSampleProject, decodeMeshPositions, importMeshFile, MESH_LIMITS, stlTriangleCount } from "./mesh.ts";
+import { RobotPhysicsSession, type MujocoRuntime } from "./simulation.ts";
+import { POST as importStepRoute } from "../../app/api/robot/import-step/route.ts";
+import { buildMeshPartFromAsset, buildMeshProjectFromAsset, buildMeshSampleProject, decodeMeshPositions, importMeshFile, MESH_LIMITS, meshAssetCollisionProxy, stlTriangleCount } from "./mesh.ts";
+import { computeConvexHull } from "./convex-hull.ts";
+import { importStepFile, STEP_LIMITS } from "./step-import.ts";
 import { computeLinkPhysical } from "./parts.ts";
 import { safeParseRoboticsProject } from "./schema.ts";
 import { exportRobotUrdfBundle } from "./urdf.ts";
@@ -60,6 +67,9 @@ function tinyGlb(): Uint8Array {
   return out;
 }
 
+const mujoco = await loadMujoco();
+const runtime = mujoco as unknown as MujocoRuntime;
+
 const TWO_TRIANGLES: Array<[[number, number, number], [number, number, number], [number, number, number]]> = [
   [[0, 0, 0], [0.04, 0, 0], [0, 0.03, 0]],
   [[0, 0, 0], [0, 0, 0.025], [0.04, 0, 0]],
@@ -100,7 +110,7 @@ test("STL (binary + ascii), OBJ and GLB imports decode to size-limited quantized
 });
 
 test("mesh import enforces security and size limits with clear errors", () => {
-  assert.throws(() => importMeshFile("part.step", new Uint8Array([1, 2, 3])), /STEP import requires the isolated CAD converter/);
+  assert.throws(() => importMeshFile("part.step", new Uint8Array([1, 2, 3])), /importStepFile/);
   assert.throws(() => importMeshFile("part.gltf", new Uint8Array([1])), /binary \.glb/);
   assert.throws(() => importMeshFile("part.xyz", new Uint8Array([1])), /Unsupported mesh format/);
   assert.throws(() => importMeshFile("empty.stl", new Uint8Array(0)), /empty/);
@@ -113,7 +123,63 @@ test("mesh import enforces security and size limits with clear errors", () => {
   assert.throws(() => importMeshFile("bad.stl", new Uint8Array([1, 2, 3, 4])), /truncated|no readable|invalid/i);
 });
 
-test("mesh parts validate, compile with box collision proxy/mass, and export STL meshes in URDF", () => {
+test("STEP import converts an isolated CAD sample, enforces size/header/format limits, and plugs into mesh projects", async () => {
+  const sample = new Uint8Array(readFileSync(join(process.cwd(), "node_modules", "occt-import-js", "test", "testfiles", "cax-if", "sg1-c5-214.stp")));
+  const result = await importStepFile("sg1-c5-214.stp", sample);
+  assert.equal(result.asset.format, "step");
+  assert.ok(result.asset.triangleCount > 100 && result.asset.triangleCount <= STEP_LIMITS.maxOutputTriangles, `tessellated ${result.asset.triangleCount} triangles`);
+  assert.ok(result.elapsedMs < STEP_LIMITS.timeLimitMs);
+  assert.equal(result.positions.length, result.asset.triangleCount * 9);
+  const project = buildMeshProjectFromAsset(result.asset);
+  assert.equal(safeParseRoboticsProject(project.robot).success, true);
+  const compiled = compileRobotToMjcf(project.robot);
+  assert.match(compiled.xml, /<asset>[\s\S]*<mesh name="mesh_base_0_0" vertex=/);
+  assert.match(compiled.xml, /type="mesh" mesh="mesh_base_0_0"/);
+  assert.equal(exportRobotUrdfBundle(project.robot).meshes.length, 1);
+  const session = new RobotPhysicsSession(runtime, project.robot);
+  try {
+    for (let step = 0; step < 150; step += 1) session.step();
+    const snapshot = session.getSnapshot();
+    assert.ok(snapshot.bodies.base!.position.every(Number.isFinite), "STEP-derived convex mesh model simulates");
+    assert.ok(snapshot.bodies.base!.quaternion.every(Number.isFinite));
+  } finally {
+    session.dispose();
+  }
+
+  const apiResponse = await importStepRoute(new Request("http://localhost/api/robot/import-step", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ fileName: "sg1.stp", dataBase64: Buffer.from(sample).toString("base64") }),
+  }));
+  assert.equal(apiResponse.status, 200);
+  const apiBody = await apiResponse.json() as { asset?: { format?: string; triangleCount?: number } };
+  assert.equal(apiBody.asset?.format, "step");
+  assert.ok((apiBody.asset?.triangleCount ?? 0) > 100);
+  const badResponse = await importStepRoute(new Request("http://localhost/api/robot/import-step", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ fileName: "bad.txt", dataBase64: "AAAA" }),
+  }));
+  assert.equal(badResponse.status, 400);
+
+  await assert.rejects(() => importStepFile("part.step", new Uint8Array([1, 2, 3])), /ISO-10303-21 header/);
+  await assert.rejects(() => importStepFile("part.step", new Uint8Array(STEP_LIMITS.maxFileBytes + 1)), /limit/);
+  await assert.rejects(() => importStepFile("part.step", new TextEncoder().encode("ISO-10303-21;\nthis is not valid step data\nEND-ISO-10303-21;")), /STEP conversion failed|no solid/);
+  await assert.rejects(() => importStepFile("part.txt", sample), /extension/);
+});
+
+test("convex hull computes exact polyhedron volume and falls back for degenerate input", () => {
+  const cube: Array<[number, number, number]> = [];
+  for (const x of [0, 0.02]) for (const y of [0, 0.03]) for (const z of [0, 0.04]) cube.push([x, y, z]);
+  const hull = computeConvexHull(cube);
+  assert.ok(hull);
+  assert.ok(Math.abs(hull.volume - 0.02 * 0.03 * 0.04) < 1e-12, `cube volume ${hull.volume}`);
+  assert.ok(Math.abs(hull.centroid[0] - 0.01) < 1e-12);
+  assert.equal(computeConvexHull([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]]), null, "coplanar input is degenerate");
+  assert.equal(computeConvexHull([[0, 0, 0], [1, 0, 0]]), null);
+});
+
+test("mesh parts validate, compile with convex hull proxy/mass, and export STL meshes in URDF", () => {
   const { asset, robot } = buildMeshSampleProject("bracket.stl", binaryStl(TWO_TRIANGLES));
   assert.equal(safeParseRoboticsProject(robot).success, true);
   const part = robot.links[0]!.parts[0]!;
@@ -122,13 +188,26 @@ test("mesh parts validate, compile with box collision proxy/mass, and export STL
   assert.ok(Math.abs(part.proxySize[0]! - 0.04) < 1e-6);
   assert.ok(Math.abs(part.proxySize[2]! - 0.025) < 1e-6);
   assert.ok(Math.abs(part.origin?.[2] ?? 1) < 0.001, "mesh visual geometry is grounded so its lowest vertex sits at z=0");
-  const physical = computeLinkPhysical(robot.links[0]!);
-  assert.ok(Math.abs(physical.massKg - 0.04 * 0.03 * 0.025 * 2700) < 1e-4, "mesh proxy volume drives mass");
+  const proxy = meshAssetCollisionProxy(asset);
+  assert.equal(proxy.kind, "convex");
+  const physical = computeLinkPhysical(robot.links[0]!, robot.meshAssets);
+  assert.ok(Math.abs(physical.massKg - 2700 * (proxy.kind === "convex" ? proxy.volume : 0)) < 1e-9, "convex-hull volume x density drives mass");
   const compiled = compileRobotToMjcf(robot);
-  assert.match(compiled.xml, /<geom name="geom_base_0_0" type="box" pos="0 0 0\.0125\d*" quat="1 0 0 0" size="0\.01999\d+ 0\.01499\d+ 0\.01250000\d+"/);
+  assert.match(compiled.xml, /<asset>[\s\S]*<mesh name="mesh_base_0_0" vertex=/);
+  assert.match(compiled.xml, /<geom name="geom_base_0_0" type="mesh" mesh="mesh_base_0_0" pos="-0\.01999\d+ -0\.01499\d+ 0"/);
   const bundle = exportRobotUrdfBundle(robot);
   assert.equal(bundle.meshes.length, 1);
   assert.equal(stlTriangleCount(bundle.meshes[0]!.data), 2, "URDF exports the imported triangle mesh, not the box proxy");
+
+  // Mass override wins over density x hull volume; a planar mesh falls back to the deterministic box proxy.
+  const overridden = structuredClone(robot);
+  (overridden.links[0]!.parts[0] as { massKg?: number }).massKg = 0.25;
+  assert.equal(safeParseRoboticsProject(overridden).success, true);
+  assert.equal(computeLinkPhysical(overridden.links[0]!, overridden.meshAssets).massKg, 0.25);
+  const planar = buildMeshSampleProject("flat.stl", binaryStl([[[0, 0, 0], [0.05, 0, 0], [0, 0.04, 0]]]));
+  assert.equal(meshAssetCollisionProxy(planar.asset).kind, "box");
+  assert.equal(safeParseRoboticsProject(planar.robot).success, true);
+  assert.match(compileRobotToMjcf(planar.robot).xml, /type="box"/);
 
   const missingAsset = structuredClone(robot);
   (missingAsset.links[0]!.parts[0] as { assetId: string }).assetId = "ghost";

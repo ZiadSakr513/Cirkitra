@@ -1,5 +1,8 @@
 import { clampNumber, degreesToRadians } from "./math.ts";
 
+/** Gripper jaws use a stiff position controller so blocked jaws reach the pinch force limit (and stall current) instead of only a fraction of it. */
+export const GRIPPER_JAW_POSITION_KP = 2400;
+
 export const ROBOT_SERVO_CONTROLLER_DEFAULTS = {
   /** Proportional position gain (N·m/rad). */
   kp: 30,

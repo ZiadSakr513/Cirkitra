@@ -7,7 +7,7 @@ import {
   type RobotCompilationMetadata,
 } from "./compiler.ts";
 import { clampNumber, degreesToRadians, radiansToDegrees } from "./math.ts";
-import { servoControlForce, servoControlTorque, servoVelocityTorque } from "./servo-controller.ts";
+import { GRIPPER_JAW_POSITION_KP, servoControlForce, servoControlTorque, servoVelocityTorque } from "./servo-controller.ts";
 import type { RoboticsProject, RobotJointType, Vec3 } from "./schema.ts";
 
 /** Minimal surface of @mujoco/mujoco used by the simulation session. */
@@ -344,8 +344,9 @@ export class RobotPhysicsSession {
           maxForceN: gripper.jawForceLimitN * torqueScale,
           noLoadSpeedMPerSec: gripper.noLoadSpeedMPerSec * speedScale,
           enabled,
-          // Linear jaw velocities are ~0.1 m/s; the rotational default (400)
-          // would over-brake and chatter against the speed limiter.
+          // Stiff enough to reach the pinch force limit on an obstruction;
+          // linear jaw velocities are ~0.1 m/s so keep speed damping low.
+          kp: GRIPPER_JAW_POSITION_KP,
           speedDamping: 8,
         });
       }

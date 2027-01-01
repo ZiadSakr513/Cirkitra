@@ -1,9 +1,12 @@
 import type { CircuitProject } from "../circuit/types.ts";
+import type { MotorSupplyLoad } from "../simulator/motor-loads.ts";
+import { resolveMotorSupplyChannel, resolveStepperDriverSupply } from "../simulator/motor-loads.ts";
 import type { ServoSupplyLoad } from "../simulator/servo-loads.ts";
 import type { SimulatorSnapshot } from "../simulator/types.ts";
 import { resolveComponentBoardPinEndpoints } from "../simulator/circuit-state.ts";
 import { getBoardProfile } from "../circuit/boards.ts";
-import { jointHomeValue, type RoboticsProject } from "./schema.ts";
+import { GRIPPER_JAW_LEVER_ARM_M } from "./parts.ts";
+import { gripperActuatorKey, jointHomeValue, type RoboticsProject } from "./schema.ts";
 import { resolveServoSpec, type EffectiveServoSpec, type ServoModelId } from "./servos.ts";
 
 export const SERVO_ELECTRICAL_DEFAULTS = {
@@ -56,9 +59,15 @@ export interface ServoElectricalEvaluation {
   stallDurationSec: number;
 }
 
+export type RobotElectricalDeviceKind = "servo" | "dcMotor" | "stepper" | "gripper";
+
 export interface RobotElectricalSupply {
   available: boolean;
   voltageV: number;
+  /** Circuit component type for motor/stepper current model selection. */
+  componentType?: string;
+  /** Rated/full-drive current for a DC motor or rated phase current for a stepper. */
+  ratedCurrentA?: number;
 }
 
 export interface RobotJointTelemetrySample {
@@ -69,15 +78,25 @@ export interface RobotJointTelemetrySample {
   enabled?: boolean;
 }
 
+export interface RobotGripperTelemetrySample {
+  openFraction: number;
+  targetFraction?: number;
+  jawForceN?: number;
+  enabled?: boolean;
+}
+
 export interface RobotElectricalTelemetry {
   simTimeSec: number;
   joints: Readonly<Record<string, RobotJointTelemetrySample>>;
+  grippers?: Readonly<Record<string, RobotGripperTelemetrySample>>;
 }
 
 export interface RobotElectricalTrackerState {
   lastSimTimeSec: number;
   stallSinceSec: Record<string, number>;
   brownoutUntilSec: Record<string, number>;
+  /** Last measured gripper opening per gripper key, used to estimate jaw speed. */
+  gripperSamples: Record<string, { timeSec: number; openFraction: number }>;
 }
 
 export interface RobotElectricalReading extends ServoElectricalEvaluation {
@@ -91,13 +110,21 @@ export interface RobotElectricalReading extends ServoElectricalEvaluation {
   torqueNm: number;
   angularVelocityRadPerSec: number;
   enabled: boolean;
+  /** Actuator family; gripper readings are keyed by gripperActuatorKey. */
+  deviceKind: RobotElectricalDeviceKind;
+  gripperKey?: string;
+  jawForceN?: number;
 }
 
 export type RobotElectricalWarningCode =
   | "ROBOT_WEAK_SUPPLY"
   | "ROBOT_SERVO_BROWNOUT"
   | "ROBOT_SERVO_OVERCURRENT"
-  | "ROBOT_SERVO_STALL";
+  | "ROBOT_SERVO_STALL"
+  | "ROBOT_GRIPPER_WEAK_SUPPLY"
+  | "ROBOT_GRIPPER_BROWNOUT"
+  | "ROBOT_GRIPPER_OVERCURRENT"
+  | "ROBOT_GRIPPER_STALL";
 
 export interface RobotElectricalWarning {
   code: RobotElectricalWarningCode;
@@ -105,11 +132,15 @@ export interface RobotElectricalWarning {
   jointId: string;
   componentId: string;
   message: string;
+  deviceKind?: RobotElectricalDeviceKind;
+  gripperKey?: string;
 }
 
 export interface RobotElectricalResult {
   readings: Record<string, RobotElectricalReading>;
   loads: ServoSupplyLoad[];
+  /** Current demand for DC motor drivers (used by the simulator DC motor load override). */
+  motorLoads: MotorSupplyLoad[];
   warnings: RobotElectricalWarning[];
   totalCurrentA: number;
   minSupplyVoltageV: number | null;
@@ -117,7 +148,58 @@ export interface RobotElectricalResult {
 }
 
 export function createRobotElectricalTrackerState(): RobotElectricalTrackerState {
-  return { lastSimTimeSec: 0, stallSinceSec: {}, brownoutUntilSec: {} };
+  return { lastSimTimeSec: 0, stallSinceSec: {}, brownoutUntilSec: {}, gripperSamples: {} };
+}
+
+const DEFAULT_DC_MOTOR_FULL_DRIVE_A = 0.2;
+const STEPPER_RATED_CURRENT_A: Readonly<Record<string, number>> = {
+  "stepper-28byj-48": 0.24,
+  "bipolar-stepper-motor": 1.0,
+  "nema17-stepper-17hs4401s": 1.2,
+};
+
+function stepperRatedCurrentA(componentType: string | undefined): number {
+  return (componentType && STEPPER_RATED_CURRENT_A[componentType]) || STEPPER_RATED_CURRENT_A["stepper-28byj-48"]!;
+}
+
+function electricalSpecForActuator(
+  actuator: NonNullable<RoboticsProject["joints"][number]["actuator"]>,
+  supply: RobotElectricalSupply | undefined,
+): EffectiveServoSpec {
+  const base = resolveServoSpec(actuator.servoModel ?? "generic", {
+    maxTorqueNm: actuator.maxTorqueNm,
+    maxSpeedDegPerSec: actuator.maxSpeedDegPerSec,
+  });
+  const drive = actuator.drive ?? "servo";
+  if (drive === "dcMotor") {
+    const rated = Math.max(0.001, Math.min(20,
+      typeof supply?.ratedCurrentA === "number" && Number.isFinite(supply.ratedCurrentA)
+        ? supply.ratedCurrentA
+        : DEFAULT_DC_MOTOR_FULL_DRIVE_A));
+    return {
+      ...base,
+      noLoadCurrentA: rated,
+      holdingCurrentA: 0,
+      stallCurrentA: rated * 4,
+    };
+  }
+  if (drive === "stepper") {
+    const rated = Math.max(0.001, Math.min(20,
+      typeof supply?.ratedCurrentA === "number" && Number.isFinite(supply.ratedCurrentA)
+        ? supply.ratedCurrentA
+        : stepperRatedCurrentA(supply?.componentType)));
+    return {
+      ...base,
+      noLoadCurrentA: rated * 0.5,
+      holdingCurrentA: rated * 0.8,
+      stallCurrentA: rated * 1.5,
+    };
+  }
+  return base;
+}
+
+function actuatorDeviceKind(drive: "servo" | "dcMotor" | "stepper" | undefined): RobotElectricalDeviceKind {
+  return drive ?? "servo";
 }
 
 export function brownoutFloorFor(spec: Pick<EffectiveServoSpec, "minVoltageV">): number {
@@ -234,18 +316,66 @@ function railFallbackVoltage(
   return spec.nominalVoltageV;
 }
 
-/** Resolve each actuated joint's supply presence and terminal voltage from the live circuit. */
+function sourceVoltageForPin(
+  circuit: CircuitProject | null | undefined,
+  snapshot: SimulatorSnapshot | null | undefined,
+  componentId: string,
+  pin: string,
+): number | undefined {
+  if (!circuit) return undefined;
+  const parent = new Map<string, string>();
+  const find = (value: string): string => {
+    if (!parent.has(value)) parent.set(value, value);
+    const current = parent.get(value)!;
+    if (current === value) return value;
+    const root = find(current);
+    parent.set(value, root);
+    return root;
+  };
+  const join = (a: string, b: string) => {
+    const rootA = find(a), rootB = find(b);
+    if (rootA !== rootB) parent.set(rootB, rootA);
+  };
+  for (const wire of circuit.connections) {
+    join(`${wire.from.componentId}:${wire.from.pin}`, `${wire.to.componentId}:${wire.to.pin}`);
+  }
+  const target = find(`${componentId}:${pin}`);
+  for (const source of circuit.components) {
+    if (!["dc-supply", "battery-9v", "battery-cell"].includes(source.type)) continue;
+    if (find(`${source.id}:+`) !== target) continue;
+    const measured = snapshot?.componentStates?.[source.id]?.readings?.voltage;
+    if (typeof measured === "number" && Number.isFinite(measured) && measured > 0) return measured;
+    const configured = Number(source.properties?.voltage);
+    if (Number.isFinite(configured) && configured > 0) return configured;
+  }
+  return undefined;
+}
+
+function ratedCurrentForMotorComponent(type: string | undefined, properties: CircuitProject["components"][number]["properties"] | undefined): number | undefined {
+  if (type === "dc-motor") {
+    const configured = Number(properties?.currentAtFullDrive ?? DEFAULT_DC_MOTOR_FULL_DRIVE_A);
+    return Number.isFinite(configured) ? Math.max(0, Math.min(20, configured)) : DEFAULT_DC_MOTOR_FULL_DRIVE_A;
+  }
+  if (type && STEPPER_RATED_CURRENT_A[type] !== undefined) return STEPPER_RATED_CURRENT_A[type];
+  if (type && type.startsWith("stepper-")) return stepperRatedCurrentA(type);
+  if (type?.includes("stepper")) return stepperRatedCurrentA(type);
+  return undefined;
+}
+
+/** Resolve each actuated joint's (and gripper's) supply presence and terminal voltage from the live circuit. */
 export function resolveRobotElectricalSupplies(
   robot: RoboticsProject,
   circuit: CircuitProject | null | undefined,
   snapshot: SimulatorSnapshot | null | undefined,
   bindings: Readonly<Record<string, { status: string }>> | null | undefined,
+  gripperBindings?: Readonly<Record<string, { status: string }>> | null,
 ): Record<string, RobotElectricalSupply> {
   const supplies: Record<string, RobotElectricalSupply> = {};
   for (const joint of robot.joints) {
     const actuator = joint.actuator;
     if (!actuator) continue;
-    const spec = resolveServoSpec(actuator.servoModel ?? "generic", {
+    const drive = actuator.drive ?? "servo";
+    const baseSpec = resolveServoSpec(actuator.servoModel ?? "generic", {
       maxTorqueNm: actuator.maxTorqueNm,
       maxSpeedDegPerSec: actuator.maxSpeedDegPerSec,
     });
@@ -261,11 +391,52 @@ export function resolveRobotElectricalSupplies(
       supplies[joint.id] = { available: false, voltageV: 0 };
       continue;
     }
+    const motorExtras: Partial<RobotElectricalSupply> = {};
+    if (drive === "dcMotor" || drive === "stepper") {
+      if (component?.type) motorExtras.componentType = component.type;
+      const rated = ratedCurrentForMotorComponent(component?.type, component?.properties);
+      if (rated !== undefined) motorExtras.ratedCurrentA = rated;
+    }
     const measured = state?.readings?.voltage;
-    const voltageV = typeof measured === "number" && Number.isFinite(measured) && measured > 0
+    let voltageV = typeof measured === "number" && Number.isFinite(measured) && measured > 0
       ? measured
-      : railFallbackVoltage(circuit, actuator.componentId, spec);
-    supplies[joint.id] = { available: true, voltageV };
+      : undefined;
+    if (voltageV === undefined && circuit && (drive === "dcMotor" || drive === "stepper")) {
+      const driverSupply = drive === "dcMotor"
+        ? resolveMotorSupplyChannel(circuit, actuator.componentId)
+        : resolveStepperDriverSupply(circuit, actuator.componentId);
+      if (driverSupply) {
+        const sourceVoltage = sourceVoltageForPin(circuit, snapshot, driverSupply.driverId, driverSupply.supplyPin);
+        if (sourceVoltage !== undefined) voltageV = sourceVoltage;
+      }
+    }
+    if (voltageV === undefined) voltageV = railFallbackVoltage(circuit, actuator.componentId, baseSpec);
+    supplies[joint.id] = { available: true, voltageV, ...motorExtras };
+  }
+
+  for (const link of robot.links) {
+    link.parts.forEach((part, partIndex) => {
+      if (part.kind !== "gripper" || !part.actuator) return;
+      const key = gripperActuatorKey(link.id, partIndex);
+      const actuator = part.actuator;
+      const spec = resolveServoSpec(actuator.servoModel ?? "generic", {});
+      const component = circuit?.components.find((candidate) => candidate.id === actuator.componentId);
+      const state = snapshot?.componentStates?.[actuator.componentId];
+      if (gripperBindings) {
+        if (gripperBindings[key]?.status !== "active" || !component) {
+          supplies[key] = { available: false, voltageV: 0 };
+          return;
+        }
+      } else if (state && !state.powered) {
+        supplies[key] = { available: false, voltageV: 0 };
+        return;
+      }
+      const measured = state?.readings?.voltage;
+      const voltageV = typeof measured === "number" && Number.isFinite(measured) && measured > 0
+        ? measured
+        : railFallbackVoltage(circuit, actuator.componentId, spec);
+      supplies[key] = { available: true, voltageV };
+    });
   }
   return supplies;
 }
@@ -277,10 +448,12 @@ export function resolveRobotElectricalSupplies(
  */
 export function evaluateRobotElectrical(input: {
   robot: RoboticsProject;
-  drives?: Readonly<Record<string, { targetDeg: number; enabled: boolean }>> | null;
+  drives?: Readonly<Record<string, { targetDeg: number; enabled: boolean; targetVelocityDegPerSec?: number }>> | null;
   supplies: Readonly<Record<string, RobotElectricalSupply>>;
   telemetry?: RobotElectricalTelemetry | null;
   tracker?: RobotElectricalTrackerState;
+  /** Circuit context enables motor driver load mapping and stepper driver currents. */
+  circuit?: CircuitProject | null;
 }): RobotElectricalResult {
   const { robot, telemetry } = input;
   const timeSec = telemetry ? finiteOr(telemetry.simTimeSec, 0) : 0;
@@ -288,13 +461,16 @@ export function evaluateRobotElectrical(input: {
   const timeReset = timeSec + 1e-9 < previous.lastSimTimeSec;
   const previousStall = timeReset ? {} : previous.stallSinceSec;
   const previousBrownout = timeReset ? {} : previous.brownoutUntilSec;
+  const previousGripperSamples = timeReset ? {} : (previous.gripperSamples ?? {});
   const tracker: RobotElectricalTrackerState = {
     lastSimTimeSec: timeSec,
     stallSinceSec: {},
     brownoutUntilSec: {},
+    gripperSamples: {},
   };
   const readings: Record<string, RobotElectricalReading> = {};
   const loads: ServoSupplyLoad[] = [];
+  const motorLoads: MotorSupplyLoad[] = [];
   const warnings: RobotElectricalWarning[] = [];
   let totalCurrentA = 0;
   let minSupplyVoltageV: number | null = null;
@@ -302,10 +478,9 @@ export function evaluateRobotElectrical(input: {
   for (const joint of robot.joints) {
     const actuator = joint.actuator;
     if (!actuator) continue;
-    const spec = resolveServoSpec(actuator.servoModel ?? "generic", {
-      maxTorqueNm: actuator.maxTorqueNm,
-      maxSpeedDegPerSec: actuator.maxSpeedDegPerSec,
-    });
+    const jointDriveKind = actuatorDeviceKind(actuator.drive);
+    const supply = input.supplies[joint.id] ?? { available: false, voltageV: 0 };
+    const spec = electricalSpecForActuator(actuator, supply);
     const home = jointHomeValue(joint);
     const drive = input.drives?.[joint.id];
     const sample = telemetry?.joints[joint.id];
@@ -315,17 +490,26 @@ export function evaluateRobotElectrical(input: {
     const angularVelocityRadPerSec = finiteOr(sample?.angularVelocityRadPerSec, 0);
     const commandedEnabled = drive ? drive.enabled : true;
     const enabled = commandedEnabled && (sample?.enabled ?? true);
-    const supply = input.supplies[joint.id] ?? { available: false, voltageV: 0 };
     const available = supply.available && enabled;
-    const raw = evaluateServoElectrical({
+    const rawBase = evaluateServoElectrical({
       spec,
       supplyAvailable: supply.available,
       supplyVoltageV: supply.voltageV,
       enabled,
-      targetErrorDeg: targetDeg - angleDeg,
+      targetErrorDeg: jointDriveKind === "dcMotor" ? 0 : targetDeg - angleDeg,
       torqueNm,
       angularVelocityRadPerSec,
     });
+    const stallSpeedRad = (SERVO_ELECTRICAL_DEFAULTS.stallSpeedDegPerSec * Math.PI) / 180;
+    const motorStallCandidate = jointDriveKind === "dcMotor"
+      && available
+      && rawBase.availableTorqueNm > 0
+      && Math.abs(torqueNm) >= rawBase.availableTorqueNm * SERVO_ELECTRICAL_DEFAULTS.stallTorqueFraction - 1e-9
+      && Math.abs(angularVelocityRadPerSec) <= stallSpeedRad + 1e-9
+      && Math.abs(drive?.targetVelocityDegPerSec ?? 0) > 1;
+    const raw = jointDriveKind === "dcMotor"
+      ? { ...rawBase, flags: { ...rawBase.flags, stallCandidate: motorStallCandidate } }
+      : rawBase;
 
     let effective = raw;
     let stallDurationSec = 0;
@@ -368,6 +552,14 @@ export function evaluateRobotElectrical(input: {
       }
     }
 
+    const steeringKind = jointDriveKind;
+    const driveLabel = steeringKind === "dcMotor" ? "DC motor" : steeringKind === "stepper" ? "stepper" : "servo";
+    const stepperChannel = steeringKind === "stepper" && input.circuit
+      ? resolveStepperDriverSupply(input.circuit, actuator.componentId)
+      : null;
+    const motorChannel = steeringKind === "dcMotor" && input.circuit
+      ? resolveMotorSupplyChannel(input.circuit, actuator.componentId)
+      : null;
     const reading: RobotElectricalReading = {
       ...effective,
       jointId: joint.id,
@@ -380,10 +572,11 @@ export function evaluateRobotElectrical(input: {
       torqueNm,
       angularVelocityRadPerSec,
       enabled,
+      deviceKind: steeringKind,
     };
     readings[joint.id] = reading;
     loads.push({
-      componentId: actuator.componentId,
+      componentId: stepperChannel?.driverId ?? actuator.componentId,
       currentA: effective.currentA,
       status: effective.status,
       stalled: effective.flags.stalled,
@@ -391,7 +584,17 @@ export function evaluateRobotElectrical(input: {
       brownout: effective.flags.brownout,
       weakSupply: effective.flags.weakSupply,
       availableTorqueNm: effective.availableTorqueNm,
+      ...(stepperChannel ? { supplyPin: stepperChannel.supplyPin, returnPin: stepperChannel.returnPin } : {}),
     });
+    if (available && steeringKind === "dcMotor" && motorChannel && effective.currentA > 0) {
+      motorLoads.push({
+        motorId: actuator.componentId,
+        driverId: motorChannel.driverId,
+        supplyPin: motorChannel.supplyPin,
+        returnPin: motorChannel.returnPin,
+        current: effective.currentA,
+      });
+    }
     if (available) {
       totalCurrentA += effective.currentA;
       minSupplyVoltageV = minSupplyVoltageV === null
@@ -403,7 +606,8 @@ export function evaluateRobotElectrical(input: {
           severity: "warning",
           jointId: joint.id,
           componentId: actuator.componentId,
-          message: `${joint.name}: brownout at ${effective.supplyVoltageV.toFixed(2)} V (floor ${effective.brownoutFloorV.toFixed(2)} V). Torque removed.`,
+          deviceKind: steeringKind,
+          message: `${joint.name}: ${driveLabel} brownout at ${effective.supplyVoltageV.toFixed(2)} V (floor ${effective.brownoutFloorV.toFixed(2)} V). Torque removed.`,
         });
       } else if (effective.flags.weakSupply) {
         warnings.push({
@@ -411,6 +615,7 @@ export function evaluateRobotElectrical(input: {
           severity: "warning",
           jointId: joint.id,
           componentId: actuator.componentId,
+          deviceKind: steeringKind,
           message: `${joint.name}: weak supply ${effective.supplyVoltageV.toFixed(2)} V (needs ${spec.minVoltageV} V). Torque and speed reduced to ${(effective.torqueScale * 100).toFixed(0)}%.`,
         });
       }
@@ -420,7 +625,8 @@ export function evaluateRobotElectrical(input: {
           severity: "warning",
           jointId: joint.id,
           componentId: actuator.componentId,
-          message: `${joint.name}: over-current ${effective.currentA.toFixed(2)} A (stall rated ${spec.stallCurrentA.toFixed(2)} A).`,
+          deviceKind: steeringKind,
+          message: `${joint.name}: ${driveLabel} over-current ${effective.currentA.toFixed(2)} A (stall rated ${spec.stallCurrentA.toFixed(2)} A).`,
         });
       }
       if (effective.flags.stalled) {
@@ -429,15 +635,163 @@ export function evaluateRobotElectrical(input: {
           severity: "warning",
           jointId: joint.id,
           componentId: actuator.componentId,
-          message: `${joint.name}: servo stalled for ${stallDurationSec.toFixed(2)} s at ${Math.abs(torqueNm).toFixed(2)} N·m and ${effective.currentA.toFixed(2)} A.`,
+          deviceKind: steeringKind,
+          message: `${joint.name}: ${driveLabel} stalled for ${stallDurationSec.toFixed(2)} s at ${Math.abs(torqueNm).toFixed(2)} N·m and ${effective.currentA.toFixed(2)} A.`,
         });
       }
     }
   }
 
+  // Gripper servos: physical jaw force maps back to servo torque through the
+  // rack-and-pinion lever arm, so pinching an object/base/floor draws stall
+  // current and feeds the same brownout/over-current/circuit-load pipeline.
+  for (const link of robot.links) {
+    link.parts.forEach((part, partIndex) => {
+      if (part.kind !== "gripper" || !part.actuator) return;
+      const key = gripperActuatorKey(link.id, partIndex);
+      const actuator = part.actuator;
+      const spec = resolveServoSpec(actuator.servoModel ?? "generic", {});
+      const supply = input.supplies[key] ?? { available: false, voltageV: 0 };
+      const sample = telemetry?.grippers?.[key];
+      const enabled = sample ? (sample.enabled ?? true) : true;
+      const openFraction = clamp(sample?.openFraction ?? 1, 0, 1);
+      const targetFraction = clamp(sample?.targetFraction ?? 1, 0, 1);
+      const jawForceN = finiteOr(sample?.jawForceN, 0);
+      const torqueNm = Math.abs(jawForceN) * GRIPPER_JAW_LEVER_ARM_M;
+      const previousSample = previousGripperSamples[key];
+      const dt = previousSample ? timeSec - previousSample.timeSec : 0;
+      const angularVelocityRadPerSec = previousSample && dt > 1e-6
+        ? ((openFraction - previousSample.openFraction) * Math.PI) / dt
+        : 0;
+      tracker.gripperSamples[key] = { timeSec, openFraction };
+      const available = supply.available && enabled;
+      const raw = evaluateServoElectrical({
+        spec,
+        supplyAvailable: supply.available,
+        supplyVoltageV: supply.voltageV,
+        enabled,
+        targetErrorDeg: Math.abs(targetFraction - openFraction) * 180,
+        torqueNm,
+        angularVelocityRadPerSec,
+      });
+      let effective = raw;
+      let stallDurationSec = 0;
+      if (available) {
+        let brownoutUntil = previousBrownout[key];
+        if (raw.flags.brownout) {
+          brownoutUntil = Math.max(brownoutUntil ?? timeSec, timeSec + SERVO_ELECTRICAL_DEFAULTS.brownoutHoldoffSec);
+        }
+        const latched = brownoutUntil !== undefined && brownoutUntil > timeSec + 1e-9;
+        if (latched) {
+          effective = {
+            ...raw,
+            status: "brownout",
+            flags: { ...raw.flags, weakSupply: raw.flags.weakSupply, brownout: true, overCurrent: false, stalled: false, stallCandidate: false },
+            torqueScale: 0,
+            speedScale: 0,
+            availableTorqueNm: 0,
+            availableSpeedDegPerSec: 0,
+            torqueLoadFraction: 0,
+            speedFraction: 0,
+            currentA: 0,
+          };
+          tracker.brownoutUntilSec[key] = brownoutUntil!;
+        }
+        const stallCandidate = available && effective.torqueScale > 0 && effective.flags.stallCandidate;
+        if (stallCandidate) {
+          const since = previousStall[key] ?? timeSec;
+          stallDurationSec = Math.max(0, timeSec - since);
+          tracker.stallSinceSec[key] = since;
+          effective = { ...effective, stallDurationSec };
+          if (stallDurationSec >= SERVO_ELECTRICAL_DEFAULTS.stallDurationSec - 1e-9) {
+            effective = { ...effective, status: "stalled", flags: { ...effective.flags, stalled: true } };
+          }
+        }
+      }
+      const label = `${link.name} gripper`;
+      const reading: RobotElectricalReading = {
+        ...effective,
+        jointId: key,
+        jointName: label,
+        componentId: actuator.componentId,
+        servoModel: spec.baseModel,
+        spec,
+        targetDeg: targetFraction * 180,
+        angleDeg: openFraction * 180,
+        torqueNm,
+        angularVelocityRadPerSec,
+        enabled,
+        deviceKind: "gripper",
+        gripperKey: key,
+        jawForceN,
+      };
+      readings[key] = reading;
+      loads.push({
+        componentId: actuator.componentId,
+        currentA: effective.currentA,
+        status: effective.status,
+        stalled: effective.flags.stalled,
+        overCurrent: effective.flags.overCurrent,
+        brownout: effective.flags.brownout,
+        weakSupply: effective.flags.weakSupply,
+        availableTorqueNm: effective.availableTorqueNm,
+      });
+      if (available) {
+        totalCurrentA += effective.currentA;
+        minSupplyVoltageV = minSupplyVoltageV === null
+          ? effective.supplyVoltageV
+          : Math.min(minSupplyVoltageV, effective.supplyVoltageV);
+        if (effective.flags.brownout) {
+          warnings.push({
+            code: "ROBOT_GRIPPER_BROWNOUT",
+            severity: "warning",
+            jointId: key,
+            componentId: actuator.componentId,
+            deviceKind: "gripper",
+            gripperKey: key,
+            message: `${label}: brownout at ${effective.supplyVoltageV.toFixed(2)} V (floor ${effective.brownoutFloorV.toFixed(2)} V). Jaw torque removed.`,
+          });
+        } else if (effective.flags.weakSupply) {
+          warnings.push({
+            code: "ROBOT_GRIPPER_WEAK_SUPPLY",
+            severity: "warning",
+            jointId: key,
+            componentId: actuator.componentId,
+            deviceKind: "gripper",
+            gripperKey: key,
+            message: `${label}: weak supply ${effective.supplyVoltageV.toFixed(2)} V (needs ${spec.minVoltageV} V). Jaw force reduced to ${(effective.torqueScale * 100).toFixed(0)}%.`,
+          });
+        }
+        if (effective.flags.overCurrent) {
+          warnings.push({
+            code: "ROBOT_GRIPPER_OVERCURRENT",
+            severity: "warning",
+            jointId: key,
+            componentId: actuator.componentId,
+            deviceKind: "gripper",
+            gripperKey: key,
+            message: `${label}: over-current ${effective.currentA.toFixed(2)} A at ${jawForceN.toFixed(2)} N jaw force (stall rated ${spec.stallCurrentA.toFixed(2)} A).`,
+          });
+        }
+        if (effective.flags.stalled) {
+          warnings.push({
+            code: "ROBOT_GRIPPER_STALL",
+            severity: "warning",
+            jointId: key,
+            componentId: actuator.componentId,
+            deviceKind: "gripper",
+            gripperKey: key,
+            message: `${label}: stalled for ${stallDurationSec.toFixed(2)} s holding ${jawForceN.toFixed(2)} N at ${effective.currentA.toFixed(2)} A.`,
+          });
+        }
+      }
+    });
+  }
+
   return {
     readings,
     loads,
+    motorLoads,
     warnings,
     totalCurrentA,
     minSupplyVoltageV,

@@ -4,7 +4,7 @@ import loadMujoco from "@mujoco/mujoco";
 
 import { validateGeneratedRobot } from "./ai/validate.ts";
 import { compileRobotToMjcf } from "./compiler.ts";
-import { PARALLELOGRAM_ARM_4DOF, QUADRUPED_8DOF } from "./fixtures.ts";
+import { PARALLELOGRAM_ARM_4DOF, QUADRUPED_8DOF, ROBOT_HAND_3FINGER } from "./fixtures.ts";
 import { mat3FromQuat, mat3Vec, vecAdd, type Quat } from "./math.ts";
 import { safeParseRoboticsProject, type Vec3 } from "./schema.ts";
 import { RobotPhysicsSession, type MujocoRuntime } from "./simulation.ts";
@@ -281,6 +281,114 @@ test("headless quadruped stands level on four feet and cycles a stable stepping 
   } finally {
     session.dispose();
   }
+});
+
+test("three-finger hand fixture compiles articulated fingers and stays attached across full joint ranges", () => {
+  const parsed = safeParseRoboticsProject(ROBOT_HAND_3FINGER);
+  assert.equal(parsed.success, true, parsed.success ? "" : JSON.stringify(parsed.issues));
+  assert.equal(ROBOT_HAND_3FINGER.links.length, 8, "base + carriage + 3 fingers x 2 phalanges");
+  assert.equal(ROBOT_HAND_3FINGER.joints.length, 7, "lift + 3 fingers x 2 joints");
+  assert.equal(ROBOT_HAND_3FINGER.props?.length, 1);
+  assert.equal(ROBOT_HAND_3FINGER.props?.[0]?.shape, "sphere");
+  const fingerJoints = ROBOT_HAND_3FINGER.joints.filter((joint) => joint.id !== "lift");
+  assert.equal(fingerJoints.length, 6);
+  assert.ok(fingerJoints.every((joint) => joint.type === "revolute" && joint.actuator));
+  assert.equal(new Set(ROBOT_HAND_3FINGER.joints.map((joint) => joint.actuator!.componentId)).size, 7);
+
+  const compiled = compileRobotToMjcf(ROBOT_HAND_3FINGER);
+  assert.equal(compiled.metadata.joints.length, 7);
+  assert.equal(compiled.metadata.props.length, 1);
+  assert.match(compiled.xml, /<geom name="geom_prop_grasp_ball" type="sphere"/);
+
+  // Full-range attachment/stability sweep without the ball (fingers free to
+  // reach their mechanical limits) checks every revolute joint at 0/mid/max
+  // plus the prismatic lift at min/max.
+  const noProp = structuredClone(ROBOT_HAND_3FINGER);
+  delete noProp.props;
+  const session = new RobotPhysicsSession(runtime, noProp);
+  try {
+    const attachmentResidual = (compiledBody: typeof compiled.metadata, snapshot: ReturnType<RobotPhysicsSession["getSnapshot"]>, jointId: string) => {
+      const joint = compiledBody.joints.find((candidate) => candidate.jointId === jointId)!;
+      const parent = snapshot.bodies[joint.parentLinkId]!;
+      const child = snapshot.bodies[joint.childLinkId]!;
+      const travel = joint.jointType === "prismatic" ? snapshot.joints[jointId]!.positionMeters! : 0;
+      const localOrigin: Vec3 = [
+        joint.origin[0] + joint.normalizedAxis[0] * travel,
+        joint.origin[1] + joint.normalizedAxis[1] * travel,
+        joint.origin[2] + joint.normalizedAxis[2] * travel,
+      ];
+      const expected = worldPoint(parent, localOrigin);
+      return Math.hypot(child.position[0] - expected[0], child.position[1] - expected[1], child.position[2] - expected[2]);
+    };
+    for (const joint of fingerJoints) {
+      const maxDeg = joint.type === "revolute" ? joint.limits.maxDeg : 0;
+      for (const targetDeg of [0, (maxDeg / 2), maxDeg]) {
+        session.reset();
+        session.setJointDrives({ [joint.id]: { targetDeg, enabled: true } });
+        for (let step = 0; step < 700; step += 1) session.step();
+        const snapshot = session.getSnapshot();
+        assert.ok(Number.isFinite(snapshot.joints[joint.id]!.angleDeg));
+        assert.ok(Math.abs(snapshot.joints[joint.id]!.angleDeg - targetDeg) < 2.5,
+          `${joint.id} reaches ${targetDeg} deg (got ${snapshot.joints[joint.id]!.angleDeg.toFixed(2)})`);
+        for (const state of Object.values(snapshot.bodies)) {
+          assert.ok(state.position.every(Number.isFinite) && state.quaternion.every(Number.isFinite));
+        }
+        assert.ok(attachmentResidual(compiled.metadata, snapshot, joint.id) < 1e-4,
+          `${joint.id} stays attached at ${targetDeg} deg`);
+      }
+    }
+    for (const targetMeters of [0, 0.05, 0.1]) {
+      session.reset();
+      session.setJointDrives({ lift: { targetDeg: targetMeters, enabled: true } });
+      for (let step = 0; step < 900; step += 1) session.step();
+      const snapshot = session.getSnapshot();
+      assert.ok(Number.isFinite(snapshot.joints.lift!.positionMeters));
+      assert.ok(Math.abs(snapshot.joints.lift!.positionMeters! - targetMeters) < 0.025,
+        `lift tracks ${targetMeters} m (got ${snapshot.joints.lift!.positionMeters!.toFixed(3)} m)`);
+      assert.ok(attachmentResidual(compiled.metadata, snapshot, "lift") < 1e-4);
+    }
+  } finally {
+    session.dispose();
+  }
+});
+
+test("three-finger hand physically grasps, lifts and releases the ball prop", () => {
+  const closed: Record<string, { targetDeg: number; enabled: boolean }> = {};
+  for (const tag of ["finger_a", "finger_b", "finger_c"]) {
+    closed[`${tag}_base`] = { targetDeg: 15, enabled: true };
+    closed[`${tag}_tip`] = { targetDeg: 25, enabled: true };
+  }
+  const session = new RobotPhysicsSession(runtime, ROBOT_HAND_3FINGER, { drives: closed });
+  try {
+    for (let step = 0; step < 900; step += 1) session.step();
+    let snapshot = session.getSnapshot();
+    assert.ok(snapshot.contacts >= 4, `fingers/ball/floor contacts (${snapshot.contacts})`);
+    assert.ok(snapshot.props.grasp_ball!.position[2] > 0.024, `closing fingers captures the ball (z=${snapshot.props.grasp_ball!.position[2].toFixed(4)})`);
+    const capturedZ = snapshot.props.grasp_ball!.position[2]!;
+
+    session.setJointDrives({ ...closed, lift: { targetDeg: 0.075, enabled: true } });
+    for (let step = 0; step < 1600; step += 1) session.step();
+    snapshot = session.getSnapshot();
+    assert.ok(snapshot.joints.lift!.positionMeters! > 0.035, `lift rises (${snapshot.joints.lift!.positionMeters!.toFixed(3)})`);
+    assert.ok(snapshot.props.grasp_ball!.position[2] > capturedZ + 0.02, `ball lifts with the hand (z=${snapshot.props.grasp_ball!.position[2].toFixed(4)})`);
+    assert.ok(snapshot.props.grasp_ball!.position[2] > 0.05, `ball is held above the floor (${snapshot.props.grasp_ball!.position[2].toFixed(4)})`);
+    assert.ok(Math.abs(snapshot.props.grasp_ball!.position[0] - 0.13) < 0.02, "ball stays centered in the three fingers");
+
+    const opened: Record<string, { targetDeg: number; enabled: boolean }> = { lift: { targetDeg: 0.075, enabled: true } };
+    for (const tag of ["finger_a", "finger_b", "finger_c"]) {
+      opened[`${tag}_base`] = { targetDeg: 0, enabled: true };
+      opened[`${tag}_tip`] = { targetDeg: 0, enabled: true };
+    }
+    session.setJointDrives(opened);
+    for (let step = 0; step < 1200; step += 1) session.step();
+    snapshot = session.getSnapshot();
+    assert.ok(snapshot.props.grasp_ball!.position[2] < 0.04, `opening releases the ball back to the floor (z=${snapshot.props.grasp_ball!.position[2].toFixed(4)})`);
+    assert.ok(snapshot.joints.finger_a_base!.angleDeg < 2, "fingers reopen");
+  } finally {
+    session.dispose();
+  }
+  const names = ROBOT_HAND_3FINGER.links.flatMap((link) => [link.id, link.name]).map((name) => name.toLowerCase());
+  assert.ok(!names.some((name) => /\b(head|neck|face)\b/.test(name)), "hand fixture has no head/neck geometry");
 });
 
 test("quadruped fixture stays headless and reference-grounded", () => {

@@ -59,8 +59,6 @@ export function safeParseRoboticsScene(value: unknown): SceneParseResult {
       const parsed = safeParseRoboticsProject(raw.robot);
       if (!parsed.success) {
         for (const issue of parsed.issues.slice(0, 10)) issues.push({ path: `${path}.robot${issue.path.slice(1)}`, message: issue.message });
-      } else if (parsed.data.mobile === true) {
-        issues.push({ path: `${path}.robot.mobile`, message: `Robot "${String(raw.id)}" is mobile; mobile free-root robots are not yet supported inside multi-robot scenes (use a fixed-root robot).` });
       }
     });
   }
@@ -145,7 +143,7 @@ function extractInner(xml: string, open: string, close: string): string {
 function prefixSnippet(snippet: string, prefix: string): string {
   return snippet
     .replace(/\bname="([^"]+)"/g, (_, name: string) => `name="${prefix}${name}"`)
-    .replace(/\b(body1|body2|joint1|joint2|joint)="([^"]+)"/g, (_, attr: string, ref: string) => `${attr}="${prefix}${ref}"`);
+    .replace(/\b(body1|body2|joint1|joint2|joint|mesh)="([^"]+)"/g, (_, attr: string, ref: string) => `${attr}="${prefix}${ref}"`);
 }
 
 function propVolumeAndInertia(prop: RobotProp): { volume: number; unit: Vec3 } {
@@ -178,6 +176,7 @@ export function compileSceneToMjcf(scene: RoboticsScene, options: { timeStepSeco
   const floorConaffinity = allRobotBits | 32;
 
   const robotWorld: string[] = [];
+  const assetLines: string[] = [];
   const contactLines: string[] = [];
   const equalityLines: string[] = [];
   const actuatorLines: string[] = [];
@@ -201,13 +200,18 @@ export function compileSceneToMjcf(scene: RoboticsScene, options: { timeStepSeco
     const bit = robotBits[robotIndex]!;
     const affinity = 1 | 32 | (allRobotBits & ~bit);
     const rootBodyName = metadata.bodies[0]!.bodyName;
+    const rootIsMobile = entry.robot.mobile === true;
     let world = extractInner(compiled.xml, "<worldbody>", "</worldbody>");
     const rootLine = `<body name="${rootBodyName}" pos="0 0 0">`;
     if (!world.includes(rootLine)) throw new Error(`Scene robot "${entry.id}" has an unexpected root body layout.`);
-    world = world.replace(rootLine, `<body name="${rootBodyName}" pos="${entry.position.map((v) => Number(v.toFixed(9))).join(" ")}" quat="${quat.map((v) => Number(v.toFixed(9))).join(" ")}">`);
+    if (!rootIsMobile) {
+      world = world.replace(rootLine, `<body name="${rootBodyName}" pos="${entry.position.map((v) => Number(v.toFixed(9))).join(" ")}" quat="${quat.map((v) => Number(v.toFixed(9))).join(" ")}">`);
+    }
     world = prefixSnippet(world, prefix).replace(/contype="\d+" conaffinity="\d+"/g, `contype="${bit}" conaffinity="${affinity}"`);
     robotWorld.push(world.split("\n").map((line) => `    ${line}`).join("\n"));
 
+    const asset = extractInner(compiled.xml, "<asset>", "</asset>");
+    if (asset) assetLines.push(prefixSnippet(asset, prefix));
     const contact = extractInner(compiled.xml, "<contact>", "</contact>");
     if (contact) contactLines.push(prefixSnippet(contact, prefix));
     const equality = extractInner(compiled.xml, "<equality>", "</equality>");
@@ -217,12 +221,23 @@ export function compileSceneToMjcf(scene: RoboticsScene, options: { timeStepSeco
 
     const keyframeMatch = compiled.xml.match(/<key name="[^"]+" qpos="([^"]*)"\/>/);
     const qposValues = keyframeMatch ? keyframeMatch[1]!.trim().split(/\s+/).filter(Boolean).map(Number) : [];
+    if (rootIsMobile) {
+      if (qposValues.length < 7) throw new Error(`Scene robot "${entry.id}" is mobile but has no free-root keyframe.`);
+      qposValues[0] = entry.position[0];
+      qposValues[1] = entry.position[1];
+      qposValues[2] = entry.position[2];
+      qposValues[3] = quat[0];
+      qposValues[4] = quat[1];
+      qposValues[5] = quat[2];
+      qposValues[6] = quat[3];
+    }
     const robotQposOffset = qposCursor;
     const robotDofOffset = dofCursor;
     const robotActuatorOffset = actuatorCursor;
     for (const value of qposValues) homeQpos.push(value);
     qposCursor += qposValues.length;
-    dofCursor += qposValues.length; // fixed-root robots: every qpos coordinate has one dof
+    // A free root consumes 7 qpos coordinates but 6 DOFs; every other qpos coordinate has one DOF.
+    dofCursor += qposValues.length - (rootIsMobile ? 1 : 0);
     actuatorCursor += metadata.joints.filter((joint) => joint.actuator).length;
 
     for (const body of metadata.bodies) {
@@ -306,6 +321,7 @@ export function compileSceneToMjcf(scene: RoboticsScene, options: { timeStepSeco
     `<mujoco model="${data.name.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;")}">`,
     `  <compiler angle="degree" inertiafromgeom="false"/>`,
     `  <option timestep="${timeStepSeconds}" gravity="0 0 ${gravity}" integrator="implicitfast"/>`,
+    ...(assetLines.length > 0 ? [`  <asset>`, ...assetLines.flatMap((line) => line.split("\n").map((l) => `    ${l}`)), `  </asset>`] : []),
     `  <worldbody>`,
     `    <geom name="floor" type="plane" size="3 3 0.1" contype="1" conaffinity="${floorConaffinity}" friction="0.8 0.005 0.0001"/>`,
     ...robotWorld,

@@ -81,6 +81,7 @@ import {
 } from "../lib/robotics/electrical.ts";
 import { applyRobotSensorFeedback } from "../lib/robotics/sensors.ts";
 import { safeParseRoboticsProject, type RoboticsProject } from "../lib/robotics/schema.ts";
+import { resolveSceneJointDrives, safeParseRoboticsScene, sceneFromRobot, type RoboticsScene } from "../lib/robotics/scene.ts";
 import {
   POT_DEFAULT,
   applyPotOverrides,
@@ -98,6 +99,11 @@ import {
 const RobotViewport = dynamic(() => import("./robot-viewport"), {
   ssr: false,
   loading: () => <div className="robot-fallback" role="status">Loading 3D view…</div>,
+});
+
+const RobotSceneViewport = dynamic(() => import("./robot-scene-viewport"), {
+  ssr: false,
+  loading: () => <div className="robot-fallback" role="status">Loading 3D scene…</div>,
 });
 
 const LAYOUT_STORAGE_KEY = "ai-circuit-studio.layout.v1";
@@ -333,6 +339,13 @@ function restoreProjectSnapshot(target: CircuitProject, current: CircuitProject)
     JSON.stringify(restored.robotics) === JSON.stringify(current.robotics)
   ) {
     restored.robotics = current.robotics;
+  }
+  if (
+    restored.roboticsScene &&
+    current.roboticsScene &&
+    JSON.stringify(restored.roboticsScene) === JSON.stringify(current.roboticsScene)
+  ) {
+    restored.roboticsScene = current.roboticsScene;
   }
   return restored;
 }
@@ -658,7 +671,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   const ultrasonicEchoPinsRef = useRef<Set<string>>(new Set());
   const [simulator] = useState(() => new MultiBoardSimulator(initialProject.code));
   const [snapshot, setSnapshot] = useState<SimulatorSnapshot>(() => simulator.getSnapshot());
-  const [workspaceView, setWorkspaceView] = useState<"schematic" | "robot">("schematic");
+  const [workspaceView, setWorkspaceView] = useState<"schematic" | "robot" | "scene">("schematic");
   const [robotViewportStatus, setRobotViewportStatus] = useState<RobotViewportStatus>("loading");
   const [robotResetToken, setRobotResetToken] = useState(0);
   const [robotElectricalState, setRobotElectricalState] = useState<{ model: RoboticsProject; result: RobotElectricalResult } | null>(null);
@@ -690,8 +703,25 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     () => (project.robotics ? safeParseRoboticsProject(project.robotics) : null),
     [project.robotics],
   );
-  const robotModel = parsedRobotics?.success ? parsedRobotics.data : devRobotPreview ? DEV_ROBOT_FIXTURE : null;
+  const parsedScene = useMemo(
+    () => (project.roboticsScene ? safeParseRoboticsScene(project.roboticsScene) : null),
+    [project.roboticsScene],
+  );
+  const robotModel = parsedRobotics?.success
+    ? parsedRobotics.data
+    : parsedScene?.success
+      ? parsedScene.data.robots[0]?.robot ?? null
+      : devRobotPreview
+        ? DEV_ROBOT_FIXTURE
+        : null;
+  const sceneModel: RoboticsScene | null = parsedScene?.success
+    ? parsedScene.data
+    : robotModel
+      ? sceneFromRobot(robotModel)
+      : null;
   const showRobotView = workspaceView === "robot" && robotModel !== null;
+  const showSceneView = workspaceView === "scene" && sceneModel !== null;
+  const show3DView = showRobotView || showSceneView;
   const robotElectrical = showRobotView && robotModel && robotElectricalState?.model === robotModel
     ? robotElectricalState.result
     : null;
@@ -750,10 +780,11 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       getModel: () => robotModel,
       getViewportState: () => ({
         status: robotViewportStatus,
-        view: showRobotView ? "robot" : "schematic",
+        view: showSceneView ? "scene" : showRobotView ? "robot" : "schematic",
         hasModel: Boolean(robotModel),
         links: robotModel?.links.length ?? 0,
         joints: robotModel?.joints.length ?? 0,
+        sceneRobots: sceneModel?.robots.length ?? 0,
         devPreview: devRobotPreview,
       }),
       getElectricalState: () => robotElectricalRef.current,
@@ -763,7 +794,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     return () => {
       if (target.__cirkitraRobot === api) delete target.__cirkitraRobot;
     };
-  }, [robotModel, robotViewportStatus, showRobotView, devRobotPreview]);
+  }, [robotModel, robotViewportStatus, showRobotView, showSceneView, sceneModel, devRobotPreview]);
 
   useEffect(() => {
     const previous = lastObservedProjectRef.current;
@@ -870,7 +901,18 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
   }, [historyIndex, initialProject.id, setBuildState]);
 
   const commitRobotModel = useCallback((nextRobotics: RoboticsProject) => {
-    commitProject({ ...projectRef.current, robotics: nextRobotics });
+    const current = projectRef.current;
+    const singleRobotScene = current.roboticsScene?.robots.length === 1
+      ? {
+        ...current.roboticsScene,
+        robots: [{ ...current.roboticsScene.robots[0]!, robot: nextRobotics }],
+      }
+      : current.roboticsScene;
+    commitProject({
+      ...current,
+      ...(current.robotics ? { robotics: nextRobotics } : {}),
+      ...(singleRobotScene ? { roboticsScene: singleRobotScene } : {}),
+    });
   }, [commitProject]);
 
   useEffect(() => {
@@ -1282,6 +1324,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     () => (robotModel ? resolveRobotJointDrives(robotModel, circuitProject, snapshot) : null),
     [robotModel, circuitProject, snapshot],
   );
+  const sceneDriveResolution = useMemo(
+    () => (sceneModel ? resolveSceneJointDrives(sceneModel, circuitProject, snapshot) : null),
+    [sceneModel, circuitProject, snapshot],
+  );
   const robotSensorComponents = useMemo(
     () => project.components
       .filter((component) => component.type === "as5600-magnetic-encoder")
@@ -1289,7 +1335,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     [project.components],
   );
   const robotSupplies = useMemo(
-    () => (robotModel ? resolveRobotElectricalSupplies(robotModel, project, snapshot, robotBindings?.joints) : null),
+    () => (robotModel ? resolveRobotElectricalSupplies(robotModel, project, snapshot, robotBindings?.joints, robotBindings?.grippers) : null),
     [robotModel, project, snapshot, robotBindings],
   );
   const robotDrives = useMemo(() => {
@@ -1304,10 +1350,18 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     }
     return next;
   }, [robotBindings, robotElectrical]);
-  const robotGripperDrives = useMemo(
-    () => robotBindings?.gripperDrives,
-    [robotBindings],
-  );
+  const robotGripperDrives = useMemo(() => {
+    if (!robotBindings) return undefined;
+    if (!robotElectrical) return robotBindings.gripperDrives;
+    const next: Record<string, { openFraction: number; enabled: boolean; torqueScale?: number; speedScale?: number }> = {};
+    for (const [gripperKey, drive] of Object.entries(robotBindings.gripperDrives)) {
+      const reading = robotElectrical.readings[gripperKey];
+      next[gripperKey] = reading
+        ? { ...drive, torqueScale: reading.torqueScale, speedScale: reading.speedScale }
+        : drive;
+    }
+    return next;
+  }, [robotBindings, robotElectrical]);
 
   const handleRobotTelemetry = (telemetry: RobotViewportTelemetry) => {
     if (!robotModel) return;
@@ -1315,9 +1369,10 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     const result = evaluateRobotElectrical({
       robot: robotModel,
       drives: robotBindings?.drives,
-      supplies: robotSupplies ?? resolveRobotElectricalSupplies(robotModel, baseProject, snapshot, robotBindings?.joints),
-      telemetry: { simTimeSec: telemetry.simTimeSec, joints: telemetry.joints },
+      supplies: robotSupplies ?? resolveRobotElectricalSupplies(robotModel, baseProject, snapshot, robotBindings?.joints, robotBindings?.grippers),
+      telemetry: { simTimeSec: telemetry.simTimeSec, joints: telemetry.joints, grippers: telemetry.grippers },
       tracker: robotElectricalTrackerRef.current,
+      circuit: baseProject,
     });
     robotElectricalTrackerRef.current = result.tracker;
     robotElectricalRef.current = result;
@@ -1335,6 +1390,7 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
       setRobotElectricalState({ model: robotModel, result });
     }
     simulator.setRobotServoLoads(result.loads);
+    simulator.setRobotMotorLoads(result.motorLoads);
     const jointAngles = Object.fromEntries(
       Object.entries(telemetry.joints).map(([jointId, joint]) => [jointId, joint.angleDeg]),
     );
@@ -1348,10 +1404,12 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
     robotElectricalRef.current = null;
     if (!showRobotView) {
       simulator.setRobotServoLoads([]);
+      simulator.setRobotMotorLoads([]);
       simulator.updateProjectLive(projectRef.current);
     }
     return () => {
       simulator.setRobotServoLoads([]);
+      simulator.setRobotMotorLoads([]);
       simulator.updateProjectLive(projectRef.current);
     };
   }, [showRobotView, robotModel, simulator]);
@@ -2428,9 +2486,9 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
 
         <section className="canvas-column">
           <div className="canvas-toolbar">
-            {showRobotView ? (
+            {show3DView ? (
               <div className="tool-group robot-tool-group">
-                <span className="robot-tool-group-note">Live 3D physics</span>
+                <span className="robot-tool-group-note">Live 3D physics{showSceneView ? " · Scene" : ""}</span>
               </div>
             ) : (
               <div className="tool-group">
@@ -2452,8 +2510,8 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={!showRobotView}
-                  className={!showRobotView ? "active" : ""}
+                  aria-selected={!show3DView}
+                  className={!show3DView ? "active" : ""}
                   onClick={() => setWorkspaceView("schematic")}
                 >
                   Schematic
@@ -2469,11 +2527,26 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                     3D Robot
                   </button>
                 )}
+                {sceneModel && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={showSceneView}
+                    className={showSceneView ? "active" : ""}
+                    onClick={() => setWorkspaceView("scene")}
+                  >
+                    3D Scene
+                  </button>
+                )}
               </div>
-              <span>{showRobotView && robotModel ? `${robotModel.links.length} links · ${robotModel.joints.length} joints` : `${project.components.length} parts · ${project.connections.length} wires`}</span>
-              {!showRobotView && wireRoutingError && <small className="wire-routing-error" role="status" aria-live="polite">{wireRoutingError}</small>}
+              <span>{showRobotView && robotModel
+                ? `${robotModel.links.length} links · ${robotModel.joints.length} joints`
+                : showSceneView && sceneModel
+                  ? `${sceneModel.robots.length} robots · ${sceneModel.props?.length ?? 0} props`
+                  : `${project.components.length} parts · ${project.connections.length} wires`}</span>
+              {!show3DView && wireRoutingError && <small className="wire-routing-error" role="status" aria-live="polite">{wireRoutingError}</small>}
             </div>
-            {showRobotView ? (
+            {show3DView ? (
               <div className="zoom-controls robot-zoom-placeholder" aria-hidden="true" />
             ) : (
               <div className="zoom-controls">
@@ -2501,6 +2574,15 @@ export function CircuitStudio({ initialProject: loadedProject, projectUpdatedAt,
                 sensorComponents={robotSensorComponents}
                 potentiometers={robotPotentiometers}
                 potHandlers={robotPotHandlers}
+                scene={sceneModel}
+              />
+            </div>
+          ) : showSceneView && sceneModel ? (
+            <div className="canvas-viewport robot-view-host">
+              <RobotSceneViewport
+                scene={sceneModel}
+                drives={sceneDriveResolution?.drives}
+                gripperDrives={sceneDriveResolution?.gripperDrives}
               />
             </div>
           ) : (

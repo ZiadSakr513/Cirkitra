@@ -1,6 +1,7 @@
 import { compileRobotToMjcf } from "./compiler.ts";
 import { clampNumber, radiansToDegrees } from "./math.ts";
 import { MATERIAL_IDS, isMaterialId, type MaterialId } from "./materials.ts";
+import { buildMeshPartFromAsset, importMeshFile, type RobotMeshAsset } from "./mesh.ts";
 import { linkAabb } from "./parts.ts";
 import {
   ROBOTICS_LIMITS,
@@ -196,6 +197,28 @@ function validateMeshReference(filename: string, context: ImportContext, label: 
   }
 }
 
+function resolveMeshEntryPath(filename: string, context: ImportContext): string | undefined {
+  const entries = context.meshEntries;
+  if (!entries) return undefined;
+  const candidates: string[] = [];
+  if (filename.startsWith("package://")) {
+    const segments = safePathSegments(filename.slice("package://".length));
+    if (!segments || segments.length < 2) return undefined;
+    const relative = segments.slice(1).join("/");
+    for (const path of entries.keys()) if (path === relative || path.endsWith(`/${relative}`)) candidates.push(path);
+  } else if (!filename.startsWith("/") && !/^[A-Za-z]:/.test(filename)) {
+    const baseDir = context.urdfPath ? context.urdfPath.replace(/[^/]+$/, "") : "";
+    const segments = safePathSegments(`${baseDir}${filename}`);
+    if (segments) {
+      const candidate = segments.join("/");
+      if (entries.has(candidate)) return candidate;
+      candidates.push(candidate);
+    }
+    for (const path of entries.keys()) if (path === filename || path.endsWith(`/${filename}`)) candidates.push(path);
+  }
+  return [...new Set(candidates)].find((path) => entries.has(path));
+}
+
 type GeometryInfo =
   | { type: "box"; size: Vec3 }
   | { type: "cylinder"; radius: number; length: number }
@@ -387,7 +410,7 @@ function groundImportedRobot(robot: RoboticsProject, warnings: string[]): void {
   const roots = robot.links.filter((link) => !childIds.has(link.id));
   if (roots.length !== 1) return;
   const root = roots[0]!;
-  const bounds = linkAabb(root);
+  const bounds = linkAabb(root, robot.meshAssets);
   const delta = -bounds.min[2];
   if (Math.abs(delta) <= ROBOTICS_LIMITS.groundToleranceMeters) return;
   for (const part of root.parts) {
@@ -452,17 +475,31 @@ export function parseUrdfRobot(source: string, context: ImportContext = { warnin
   }
 
   const links: RobotLink[] = [];
+  const meshAssets: Record<string, RobotMeshAsset> = {};
+  const meshAssetByPath = new Map<string, { assetId: string; asset: RobotMeshAsset }>();
   for (const [urdfLinkName, linkElement] of linkElementsByName) {
     const visuals = parseGeometryOccurrences(linkElement, urdfLinkName, "visual", materialMap, knownMaterials, context);
     const collisions = parseGeometryOccurrences(linkElement, urdfLinkName, "collision", materialMap, knownMaterials, context);
 
     const primitiveCollisions = collisions.filter((occurrence) => occurrence.geometry.type !== "mesh");
     const primitiveVisuals = visuals.filter((occurrence) => occurrence.geometry.type !== "mesh");
-    const sourceOccurrences = primitiveCollisions.length > 0 ? primitiveCollisions : primitiveVisuals;
-    const meshOccurrences = [...collisions, ...visuals].filter((occurrence) => occurrence.geometry.type === "mesh");
+    const meshCollisions = collisions.filter((occurrence) => occurrence.geometry.type === "mesh");
+    const meshVisuals = visuals.filter((occurrence) => occurrence.geometry.type === "mesh");
+    const hasMeshEntries = context.meshEntries !== undefined && context.meshEntries.size > 0;
+    // Prefer explicit mesh collisions (round-trips mesh parts). Primitive
+    // collisions win over visual-only meshes (round-trips Cirkitra primitives,
+    // whose visuals are generated STL previews). Mesh-only visuals import as
+    // mesh parts when archive meshes are available.
+    const meshOccurrences = meshCollisions.length > 0
+      ? meshCollisions
+      : (primitiveCollisions.length === 0 && primitiveVisuals.length === 0 ? meshVisuals : []);
+    const useMesh = meshOccurrences.length > 0 && hasMeshEntries;
+    const sourceOccurrences = useMesh
+      ? meshOccurrences
+      : (primitiveCollisions.length > 0 ? primitiveCollisions : primitiveVisuals);
     if (sourceOccurrences.length === 0) {
       if (meshOccurrences.length > 0) {
-        throw new UrdfImportError(`Link "${urdfLinkName}" uses mesh-only geometry, which cannot be converted into Cirkitra mechanical parts. Provide box or cylinder collision geometry.`);
+        throw new UrdfImportError(`Link "${urdfLinkName}" uses mesh-only geometry but no mesh files were provided in the archive. Import a URDF zip package containing the referenced meshes.`);
       }
       throw new UrdfImportError(`Link "${urdfLinkName}" has no visual or collision geometry.`);
     }
@@ -481,6 +518,40 @@ export function parseUrdfRobot(source: string, context: ImportContext = { warnin
           ?? matchingVisual?.material
           ?? visualByIndex[index]?.material
           ?? "aluminum";
+      }
+      if (useMesh && occurrence.geometry.type === "mesh") {
+        const entryPath = resolveMeshEntryPath(occurrence.geometry.filename, context);
+        if (!entryPath) throw new UrdfImportError(`Link "${urdfLinkName}" references mesh "${occurrence.geometry.filename}", which is not present in the archive.`);
+        let cached = meshAssetByPath.get(entryPath);
+        if (!cached) {
+          const extension = entryPath.toLowerCase().split(".").pop() ?? "";
+          if (extension === "step" || extension === "stp") {
+            throw new UrdfImportError(`Mesh "${entryPath}" is a STEP file; URDF archives must embed STL, OBJ, or GLB meshes. Convert STEP separately with importStepFile.`);
+          }
+          const bytes = context.meshEntries!.get(entryPath)!;
+          let imported;
+          try {
+            imported = importMeshFile(entryPath, bytes);
+          } catch (error) {
+            throw new UrdfImportError(`Link "${urdfLinkName}" mesh "${entryPath}" could not be imported: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          const baseId = sanitizeId(imported.asset.id || "mesh", "mesh", ROBOTICS_LIMITS.maxIdLength);
+          let assetId = baseId;
+          let suffix = 2;
+          while (meshAssets[assetId]) assetId = `${baseId.slice(0, 40)}_${suffix++}`;
+          const asset: RobotMeshAsset = { ...imported.asset, id: assetId };
+          meshAssets[assetId] = asset;
+          cached = { assetId, asset };
+          meshAssetByPath.set(entryPath, cached);
+        }
+        const rotationDeg = rotationDegFromRpy(occurrence.origin.rpy);
+        parts.push(buildMeshPartFromAsset(cached.asset, {
+          assetId: cached.assetId,
+          origin: occurrence.origin.xyz,
+          ...(rotationDeg ? { rotationDeg } : {}),
+          material,
+        }));
+        return;
       }
       parts.push(partFromGeometry(occurrence, material, urdfLinkName));
     });
@@ -591,6 +662,7 @@ export function parseUrdfRobot(source: string, context: ImportContext = { warnin
     name: robotName,
     links,
     joints,
+    ...(Object.keys(meshAssets).length > 0 ? { meshAssets } : {}),
   };
   groundImportedRobot(candidate, warnings);
 

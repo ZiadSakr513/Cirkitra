@@ -122,6 +122,52 @@ test("legacy v0 migration is unaffected and keeps explicitly present robotics", 
   }
 });
 
+test("legacy single-robot projects migrate to one-robot scenes and multi-robot scenes round-trip", () => {
+  const project = circuitWithRobot();
+  const parsed = parseCircuitProject(project);
+  assert.ok(parsed.roboticsScene);
+  assert.equal(parsed.roboticsScene.robots.length, 1);
+  assert.equal(parsed.roboticsScene.robots[0]!.id, "robot1");
+  assert.deepEqual(parsed.roboticsScene.robots[0]!.robot, PAN_TILT_2DOF);
+  assert.deepEqual(parsed.roboticsScene.robots[0]!.position, [0, 0, 0]);
+  assert.deepEqual(parsed.robotics, PAN_TILT_2DOF, "legacy robotics stays readable");
+
+  const sceneProject: CircuitProject = {
+    ...createDefaultBlinkProject(),
+    id: "scene-project",
+    name: "Workcell",
+    roboticsScene: {
+      schemaVersion: 1,
+      name: "Two-Robot Workcell",
+      robots: [
+        { id: "left", robot: cloneRobotFixture(PAN_TILT_2DOF), position: [-0.25, 0, 0] },
+        { id: "right", robot: cloneRobotFixture(ARM_4DOF_GRIPPER), position: [0.25, 0, 0], rotationDeg: [0, 0, 180] },
+      ],
+      props: [{ id: "block", shape: "box", size: [0.04, 0.04, 0.04], position: [0, 0, 0.02], massKg: 0.05 }],
+    },
+  };
+  const sceneParsed = safeParseCircuitProject(sceneProject);
+  assert.equal(sceneParsed.success, true, sceneParsed.success ? "" : JSON.stringify(sceneParsed.issues));
+  const exported = exportCircuitProject(sceneProject);
+  const imported = importCircuitProject(exported);
+  assert.equal(imported.ok, true, imported.ok ? "" : JSON.stringify(imported.issues));
+  if (imported.ok) {
+    assert.equal(imported.project.roboticsScene?.robots.length, 2);
+    assert.deepEqual(imported.project.roboticsScene?.robots[1]!.position, [0.25, 0, 0]);
+    assert.equal(imported.project.roboticsScene?.props?.[0]?.id, "block");
+  }
+
+  const broken: CircuitProject = {
+    ...sceneProject,
+    roboticsScene: { ...sceneProject.roboticsScene!, robots: [] },
+  };
+  const brokenParsed = safeParseCircuitProject(broken);
+  assert.equal(brokenParsed.success, false);
+  if (!brokenParsed.success) {
+    assert.ok(brokenParsed.issues.some((issue) => issue.path.startsWith("$.roboticsScene")), JSON.stringify(brokenParsed.issues));
+  }
+});
+
 test("removing a circuit component keeps the robotics model attached for binding checks", () => {
   const project = circuitWithRobot();
   const componentId = project.components[0].id;

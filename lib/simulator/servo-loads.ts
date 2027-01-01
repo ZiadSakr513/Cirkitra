@@ -13,4 +13,7 @@ export interface ServoSupplyLoad {
   brownout?: boolean;
   weakSupply?: boolean;
   availableTorqueNm?: number;
+  /** Non-servo loads (for example a stepper driver carrier) draw from explicit supply pins. */
+  supplyPin?: string;
+  returnPin?: string;
 }

@@ -3,7 +3,7 @@ import test from "node:test";
 import loadMujoco from "@mujoco/mujoco";
 
 import { compileRobotToMjcf } from "./compiler.ts";
-import { ARM_3DOF, ARM_4DOF_GRIPPER, PAN_TILT_2DOF, cloneRobotFixture } from "./fixtures.ts";
+import { ARM_3DOF, ARM_4DOF_GRIPPER, IMPORTED_MESH_BRACKET, PAN_TILT_2DOF, cloneRobotFixture } from "./fixtures.ts";
 import { createRoboticsArmDemoProject } from "./demo-project.ts";
 import { resolveRobotJointDrives } from "./bindings.ts";
 import { MultiBoardSimulator } from "../simulator/multi-board.ts";
@@ -234,6 +234,49 @@ test("standalone URDF bundle import also works and external primitive URDF auto-
     data.delete();
     model.delete();
   }
+});
+
+test("URDF and ROS export/import round-trips mesh parts and includes mesh assets", async () => {
+  const original = cloneRobotFixture(IMPORTED_MESH_BRACKET);
+  const originalPart = original.links[0]!.parts[0]!;
+  assert.equal(originalPart.kind, "mesh");
+  const originalAsset = original.meshAssets![originalPart.kind === "mesh" ? originalPart.assetId : ""]!;
+  for (const zip of [exportRobotUrdfZip(original), exportRos2Package(original).zip]) {
+    const imported = await importUrdfZip(zip);
+    assert.equal(imported.robot.links.length, 1);
+    const part = imported.robot.links[0]!.parts[0]!;
+    assert.equal(part.kind, "mesh");
+    const importedAsset = imported.robot.meshAssets?.[part.kind === "mesh" ? part.assetId : ""];
+    assert.equal(importedAsset?.format, "stl");
+    assert.equal(importedAsset?.triangleCount, originalAsset.triangleCount);
+    const compiled = compileRobotToMjcf(imported.robot);
+    const model = mujoco.MjModel.from_xml_string(compiled.xml);
+    const data = new mujoco.MjData(model);
+    try {
+      mujoco.mj_resetDataKeyframe(model, data, 0);
+      mujoco.mj_forward(model, data);
+      for (let index = 0; index < 100; index += 1) mujoco.mj_step(model, data);
+      assert.ok(Number.isFinite(data.qpos[0] ?? 0));
+    } finally {
+      data.delete();
+      model.delete();
+    }
+  }
+
+  // External URDF with only visual mesh + archive mesh imports as a mesh part.
+  const external = `<?xml version="1.0"?><robot name="Mesh Bot"><link name="base"><visual><geometry><mesh filename="meshes/bracket.stl"/></geometry></visual></link></robot>`;
+  const meshBytes = new Uint8Array(84 + 50);
+  const meshView = new DataView(meshBytes.buffer);
+  meshBytes.set(new TextEncoder().encode("solid visual"), 0);
+  meshView.setUint32(80, 1, true);
+  // One triangle in binary STL layout.
+  const values = [0, 0, 1, 0, 0, 0, 0.05, 0, 0, 0, 0.05, 0.05];
+  values.forEach((value, index) => meshView.setFloat32(84 + index * 4, value, true));
+  const parsed = await importUrdfZip(writeZip([
+    { path: "robot.urdf", data: external },
+    { path: "meshes/bracket.stl", data: meshBytes },
+  ]));
+  assert.equal(parsed.robot.links[0]!.parts[0]!.kind, "mesh");
 });
 
 test("URDF import reports clear errors for unsafe or unsupported constructs", async () => {

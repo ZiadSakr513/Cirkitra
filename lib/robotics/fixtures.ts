@@ -1130,6 +1130,161 @@ function buildQuadruped(): RoboticsProject {
 
 const QUADRUPED_8DOF: RoboticsProject = buildQuadruped();
 
+/**
+ * Phase 9C proof fixture: three-finger articulated hand (three fingers at
+ * 120 degrees, each with proximal and distal hinge joints) on a vertical
+ * test-stand lift, grasping a rubber ball prop.
+ * References: BarrettHand BH8-280 (three fingers at 120 degrees with two
+ * phalanges per finger) and Robotiq 3-Finger Adaptive Robot Gripper
+ * (three-finger, two-link underactuated grasp geometry). The hand itself has
+ * no wrist/arm-mounted head or camera pod; the prismatic lift is only the
+ * verification stand that lets the grasp be lifted and released.
+ */
+function buildThreeFingerHand(): RoboticsProject {
+  const fingerTags = ["finger_a", "finger_b", "finger_c"] as const;
+  const fingerAnglesDeg = [90, 210, 330] as const;
+  const baseRadius = 0.048;
+  const proximalLength = 0.030;
+  const distalLength = 0.026;
+  const palmCenterX = 0.07;
+  const palmCenterZ = -0.07;
+  const palmThickness = 0.012;
+  const jointZ = palmCenterZ - palmThickness / 2;
+  const links: RoboticsProject["links"] = [
+    {
+      id: "base",
+      name: "Hand test stand",
+      parts: [
+        { kind: "plate", size: [0.20, 0.16, 0.014], cornerRadius: 0.008, holes: "grid", material: "aluminum", origin: [0, 0, 0.007] },
+        { kind: "plate", size: [0.04, 0.04, 0.10], cornerRadius: 0.004, holes: "none", material: "aluminum", origin: [-0.075, 0, 0.064] },
+        { kind: "plate", size: [0.16, 0.045, 0.016], cornerRadius: 0.004, holes: "none", material: "aluminum", origin: [0, 0, 0.122] },
+        { kind: "rail", length: 0.11, width: 0.024, height: 0.012, material: "steel", rotationDeg: [0, 90, 0], origin: [0.005, 0, 0.136] },
+        { kind: "rail", length: 0.13, width: 0.022, height: 0.022, material: "steel", origin: [0.06, 0, 0.13] },
+      ],
+    },
+    {
+      id: "lift_carriage",
+      name: "Lift carriage and palm",
+      parts: [
+        { kind: "plate", size: [0.09, 0.06, 0.016], cornerRadius: 0.004, holes: "corners", material: "aluminum", origin: [0.035, 0, 0.008] },
+        { kind: "plate", size: [0.016, 0.012, 0.10], cornerRadius: 0.002, holes: "none", material: "steel", origin: [0.07, 0, -0.04] },
+        { kind: "plate", size: [0.12, 0.12, palmThickness], cornerRadius: 0.012, holes: "corners", material: "aluminum", origin: [palmCenterX, 0, palmCenterZ] },
+        { kind: "disc", radius: 0.024, thickness: 0.008, holes: "center", material: "plastic", origin: [palmCenterX, 0, palmCenterZ - palmThickness / 2 - 0.004] },
+      ],
+    },
+  ];
+  const joints: RoboticsProject["joints"] = [
+    {
+      id: "lift",
+      name: "Grasp lift axis",
+      type: "prismatic",
+      parentLinkId: "base",
+      childLinkId: "lift_carriage",
+      origin: [0.06, 0, 0.142],
+      axis: [0, 0, 1],
+      limits: { minMeters: 0, maxMeters: 0.10 },
+      homeMeters: 0,
+      damping: 0.05,
+      armature: 0.02,
+      frictionLoss: 0.01,
+      actuator: {
+        componentId: "servo_lift",
+        direction: 1,
+        offsetDeg: 0,
+        metersPerDeg: 0.001,
+        offsetMeters: -0.09,
+        servoModel: "generic",
+        maxTorqueNm: 30,
+      },
+    },
+  ];
+  fingerTags.forEach((tag, fingerIndex) => {
+    const angleRad = (fingerAnglesDeg[fingerIndex]! * Math.PI) / 180;
+    const radial = [Math.cos(angleRad), Math.sin(angleRad), 0] as [number, number, number];
+    const tangent = [-Math.sin(angleRad), Math.cos(angleRad), 0] as [number, number, number];
+    const baseOrigin: [number, number, number] = [
+      Number((palmCenterX + baseRadius * radial[0]).toFixed(9)),
+      Number((baseRadius * radial[1]).toFixed(9)),
+      Number(jointZ.toFixed(9)),
+    ];
+    const axis: [number, number, number] = [
+      Number(tangent[0].toFixed(9)),
+      Number(tangent[1].toFixed(9)),
+      0,
+    ];
+    links.push(
+      {
+        id: `${tag}_proximal`,
+        name: `${tag} proximal phalanx`,
+        parts: [
+          { kind: "link", length: proximalLength, width: 0.011, thickness: 0.011, lighteningHoles: false, material: "aluminum", rotationDeg: [180, 0, 0] },
+        ],
+      },
+      {
+        id: `${tag}_distal`,
+        name: `${tag} distal phalanx`,
+        parts: [
+          { kind: "link", length: distalLength, width: 0.010, thickness: 0.010, lighteningHoles: false, material: "aluminum", rotationDeg: [180, 0, 0] },
+          { kind: "fastener", style: "foot", radius: 0.007, length: 0.008, material: "rubber", origin: [0, 0, -distalLength] },
+        ],
+      },
+    );
+    const proximalJointId = `${tag}_base`;
+    const distalJointId = `${tag}_tip`;
+    joints.push(
+      {
+        id: proximalJointId,
+        name: `${tag} base joint`,
+        type: "revolute",
+        parentLinkId: "lift_carriage",
+        childLinkId: `${tag}_proximal`,
+        origin: baseOrigin,
+        axis,
+        limits: { minDeg: 0, maxDeg: 15 },
+        homeDeg: 0,
+        damping: 0.015,
+        armature: 0.004,
+        frictionLoss: 0.003,
+        actuator: servoActuator(`servo_${proximalJointId}`, { servoModel: "mg996r", offsetDeg: -90 }),
+      },
+      {
+        id: distalJointId,
+        name: `${tag} distal joint`,
+        type: "revolute",
+        parentLinkId: `${tag}_proximal`,
+        childLinkId: `${tag}_distal`,
+        origin: [0, 0, -proximalLength],
+        axis,
+        limits: { minDeg: 0, maxDeg: 25 },
+        homeDeg: 0,
+        damping: 0.012,
+        armature: 0.003,
+        frictionLoss: 0.002,
+        actuator: servoActuator(`servo_${distalJointId}`, { servoModel: "mg996r", offsetDeg: -90 }),
+      },
+    );
+  });
+  return {
+    schemaVersion: ROBOTICS_SCHEMA_VERSION,
+    name: "3-Finger Articulated Hand",
+    links,
+    joints,
+    props: [
+      {
+        id: "grasp_ball",
+        shape: "sphere",
+        radius: 0.022,
+        position: [0.13, 0, 0.022],
+        massKg: 0.03,
+        friction: 0.9,
+        material: "rubber",
+      },
+    ],
+  };
+}
+
+const ROBOT_HAND_3FINGER: RoboticsProject = buildThreeFingerHand();
+
 function objBox(min: [number, number, number], max: [number, number, number], start: number): string {
   const [x0, y0, z0] = min;
   const [x1, y1, z1] = max;
@@ -1154,6 +1309,7 @@ export const PHASE9_FIXTURES: readonly RoboticsProject[] = [
 export const PHASE9C_FIXTURES: readonly RoboticsProject[] = [
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
+  ROBOT_HAND_3FINGER,
 ];
 
 /**
@@ -1203,6 +1359,7 @@ export {
   MOBILE_MANIPULATOR,
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
+  ROBOT_HAND_3FINGER,
   IMPORTED_MESH_BRACKET,
   TWO_ARM_WORKCELL_SCENE,
 };

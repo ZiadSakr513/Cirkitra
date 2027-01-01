@@ -147,9 +147,13 @@ test("physical gripper jaws close on the block, lift it, and release it", () => 
     session.writeGripperStateBuffer(buffer);
     assert.equal(buffer.length, ROBOT_STATE_FLOATS_PER_GRIPPER);
     const closedFraction = snapshot.grippers[GRASP_KEY]!.openFraction;
-    assert.ok(closedFraction > 0.5 && closedFraction < 0.75, `jaws stop on the 22 mm block (got ${closedFraction.toFixed(3)})`);
+    assert.ok(closedFraction > 0.3 && closedFraction < 0.75, `jaws stop on the 22 mm block (got ${closedFraction.toFixed(3)})`);
     assert.equal(snapshot.grippers[GRASP_KEY]!.targetFraction, 0);
-    assert.ok(snapshot.grippers[GRASP_KEY]!.jawForceN > 1, "jaws apply clamping force");
+    const closedForce = snapshot.grippers[GRASP_KEY]!.jawForceN;
+    assert.ok(closedForce > 1, "jaws apply clamping force");
+    const compiled = compileRobotToMjcf(GRIPPER_GRASP_TEST);
+    const forceLimit = compiled.metadata.grippers[0]!.jawForceLimitN;
+    assert.ok(closedForce > forceLimit * 0.95, `blocked jaws reach pinch force limit (${closedForce.toFixed(2)} / ${forceLimit.toFixed(2)} N)`);
     assert.ok(Math.abs(snapshot.props.block!.position[2] - 0.015) < 0.003, "block stays on the floor while pinched");
 
     // Lift the carriage; friction carries the block with the jaws.
@@ -162,7 +166,8 @@ test("physical gripper jaws close on the block, lift it, and release it", () => 
     assert.ok(liftedBlockZ > 0.04, `block is lifted off the floor (got z=${liftedBlockZ.toFixed(3)} m)`);
     assert.ok(Math.abs(liftedBlockZ - (0.015 + liftHeight)) < 0.01, "block rises with the carriage");
     const stillClosed = snapshot.grippers[GRASP_KEY]!.openFraction;
-    assert.ok(stillClosed > 0.5 && stillClosed < 0.75, "jaws stay clamped on the lifted block");
+    assert.ok(stillClosed > 0.3 && stillClosed < 0.75, "jaws stay clamped on the lifted block");
+    assert.ok(snapshot.grippers[GRASP_KEY]!.jawForceN > 1, "jaws keep applying force while lifted");
 
     // Open jaws: the block drops back to the floor and the jaws reach full open.
     session.setGripperDrives({ [GRASP_KEY]: { openFraction: 1, enabled: true } });

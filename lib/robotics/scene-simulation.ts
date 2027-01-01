@@ -1,7 +1,7 @@
 import type { MjData, MjModel } from "@mujoco/mujoco";
 import { compileSceneToMjcf, type CompiledScene, type RoboticsScene } from "./scene.ts";
 import { clampNumber, degreesToRadians, radiansToDegrees } from "./math.ts";
-import { servoControlForce, servoControlTorque, servoVelocityTorque } from "./servo-controller.ts";
+import { GRIPPER_JAW_POSITION_KP, servoControlForce, servoControlTorque, servoVelocityTorque } from "./servo-controller.ts";
 import type { MujocoRuntime } from "./simulation.ts";
 import type { Vec3 } from "./schema.ts";
 
@@ -92,10 +92,15 @@ export class RobotScenePhysicsSession {
       const drive = drives[joint.key];
       if (!drive) continue;
       if (typeof drive.targetDeg === "number" && Number.isFinite(drive.targetDeg)) {
-        const target = joint.jointType === "prismatic"
-          ? clampNumber(drive.targetDeg, joint.limitsMeters!.minMeters, joint.limitsMeters!.maxMeters)
-          : clampNumber(drive.targetDeg, joint.limitsDeg!.minDeg, joint.limitsDeg!.maxDeg);
-        this.targets.set(joint.key, joint.jointType === "prismatic" ? target : degreesToRadians(target));
+        if (joint.jointType === "prismatic") {
+          const target = clampNumber(drive.targetDeg, joint.limitsMeters!.minMeters, joint.limitsMeters!.maxMeters);
+          this.targets.set(joint.key, target);
+        } else if (joint.jointType === "continuous") {
+          this.targets.set(joint.key, degreesToRadians(drive.targetDeg));
+        } else {
+          const target = clampNumber(drive.targetDeg, joint.limitsDeg!.minDeg, joint.limitsDeg!.maxDeg);
+          this.targets.set(joint.key, degreesToRadians(target));
+        }
       }
       if (typeof drive.targetVelocityDegPerSec === "number" && Number.isFinite(drive.targetVelocityDegPerSec)) this.velocityTargets.set(joint.key, drive.targetVelocityDegPerSec);
       if (typeof drive.enabled === "boolean") this.jointEnabled.set(joint.key, drive.enabled);
@@ -163,6 +168,7 @@ export class RobotScenePhysicsSession {
           maxForceN: gripper.jawForceLimitN,
           noLoadSpeedMPerSec: gripper.noLoadSpeedMPerSec,
           enabled,
+          kp: GRIPPER_JAW_POSITION_KP,
           speedDamping: 8,
         });
       }

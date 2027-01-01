@@ -166,7 +166,9 @@ function buildUrdf(
       const meshAsset = part.kind === "mesh" ? robot.meshAssets?.[part.assetId] : undefined;
       meshes.push({
         fileName: meshFileName(link.id, partIndex),
-        data: meshAsset && part.kind === "mesh" ? buildMeshAssetStl(meshAsset, part.scale ?? 1) : buildPartStl(part),
+        data: meshAsset && part.kind === "mesh"
+          ? buildMeshAssetStl(meshAsset, part.scale ?? 1, { origin: part.origin ?? [0, 0, 0], rotationDeg: part.rotationDeg ?? [0, 0, 0] })
+          : buildPartStl(part),
       });
     });
   }
@@ -216,6 +218,7 @@ function buildUrdf(
     link.parts.forEach((part, partIndex) => {
       const materialId = defaultPartMaterial(part);
       const fileName = meshFileName(link.id, partIndex);
+      const meshAsset = part.kind === "mesh" ? robot.meshAssets?.[part.assetId] : undefined;
       lines.push(
         `    <visual name="part_${partIndex}">`,
         `      <origin xyz="0 0 0" rpy="0 0 0"/>`,
@@ -225,18 +228,28 @@ function buildUrdf(
         `      <material name="${materialId}"/>`,
         `    </visual>`,
       );
-      partCollisionShapes(part).forEach((shape, shapeIndex) => {
-        const rpy = rpyRadFromQuat(shape.quaternion);
-        const geometry = shape.type === "box"
-          ? `<box size="${vecText(shape.size)}"/>`
-          : `<cylinder radius="${formatNumber(shape.radius)}" length="${formatNumber(shape.height)}"/>`;
+      if (part.kind === "mesh" && meshAsset) {
         lines.push(
-          `    <collision name="part_${partIndex}_c${shapeIndex}">`,
-          `      <origin xyz="${vecText(shape.origin)}" rpy="${vecText(rpy)}"/>`,
-          `      <geometry>${geometry}</geometry>`,
+          `    <collision name="part_${partIndex}_c0">`,
+          `      <origin xyz="0 0 0" rpy="0 0 0"/>`,
+          `      <geometry><mesh filename="${escapeXml(`${options.meshUriPrefix}/${fileName}`)}"/></geometry>`,
           `    </collision>`,
         );
-      });
+      } else {
+        partCollisionShapes(part).forEach((shape, shapeIndex) => {
+          if (shape.type === "convex") return;
+          const rpy = rpyRadFromQuat(shape.quaternion);
+          const geometry = shape.type === "box"
+            ? `<box size="${vecText(shape.size)}"/>`
+            : `<cylinder radius="${formatNumber(shape.radius)}" length="${formatNumber(shape.height)}"/>`;
+          lines.push(
+            `    <collision name="part_${partIndex}_c${shapeIndex}">`,
+            `      <origin xyz="${vecText(shape.origin)}" rpy="${vecText(rpy)}"/>`,
+            `      <geometry>${geometry}</geometry>`,
+            `    </collision>`,
+          );
+        });
+      }
     });
     lines.push(`  </link>`);
   }
@@ -447,8 +460,8 @@ Visualization Manager:
 `;
 }
 
-/** Build a ROS 2 description package archive with URDF, meshes, ros2_control, launch, and RViz config. */
-export function exportRos2Package(robot: RoboticsProject): Ros2PackageExport {
+/** Build the ROS 2 package files without zipping (for combined scene bundles). */
+export function exportRos2PackageFiles(robot: RoboticsProject): Omit<Ros2PackageExport, "zip"> {
   const slug = robotSlug(robot.name);
   const packageName = ros2PackageName(robot);
   const { urdf, meshes } = buildUrdf(robot, {
@@ -472,10 +485,15 @@ export function exportRos2Package(robot: RoboticsProject): Ros2PackageExport {
     packageName,
     slug,
     files,
-    zip: writeZip(files),
     urdf,
     meshCount: meshes.length,
   };
+}
+
+/** Build a ROS 2 description package archive with URDF, meshes, ros2_control, launch, and RViz config. */
+export function exportRos2Package(robot: RoboticsProject): Ros2PackageExport {
+  const pkg = exportRos2PackageFiles(robot);
+  return { ...pkg, zip: writeZip(pkg.files) };
 }
 
 /** Parse our embedded metadata comment (if present) from URDF source. */

@@ -661,7 +661,7 @@ test("Phase 6 generates validated robots, isolates robot failures, and keeps the
   assert.match(generate, /reason: "provider"/);
 
   // Server runtime: keep MuJoCo external so its sibling wasm resolves on Node.
-  assert.match(nextConfig, /serverExternalPackages: \["@mujoco\/mujoco"\]/);
+  assert.match(nextConfig, /serverExternalPackages: \["@mujoco\/mujoco", "occt-import-js"\]/);
 
   // Generic servo fallback accepts ground-symbol returns like the simulator does.
   assert.match(bindings, /endpoint\.boardId === "ground"\s*\|\|\s*getBoardProfile\(endpoint\.boardId\)\?\.groundPins\.includes\(endpoint\.pin\)/);
@@ -877,7 +877,7 @@ test("Phase 8 couples servo electrical loads, supply droop, warnings, charts, an
   assert.match(studio, /const robotElectrical = showRobotView/);
   assert.match(studio, /const robotDrives = useMemo/);
   assert.match(studio, /torqueScale: reading\.torqueScale, speedScale: reading\.speedScale/);
-  assert.match(studio, /resolveRobotElectricalSupplies\(robotModel, baseProject, snapshot, robotBindings\?\.joints\)/);
+  assert.match(studio, /resolveRobotElectricalSupplies\(robotModel, baseProject, snapshot, robotBindings\?\.joints, robotBindings\?\.grippers\)/);
   assert.match(studio, /evaluateRobotElectrical\(\{/);
   assert.match(studio, /simulator\.setRobotServoLoads\(result\.loads\)/);
   assert.match(studio, /applyRobotSensorFeedback\(baseProject, robotModel, jointAngles\)/);

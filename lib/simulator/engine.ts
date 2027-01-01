@@ -125,6 +125,7 @@ export class ArduinoSimulator {
   private project?: CircuitProject;
   private motorLoads: readonly MotorSupplyLoad[] = [];
   private robotServoLoads: readonly ServoSupplyLoad[] = [];
+  private robotMotorLoads: readonly MotorSupplyLoad[] = [];
   private compiled: CompiledArduinoSketch;
   private status: SimulatorStatus = "idle";
   private phase: SimulatorPhase = "setup";
@@ -242,6 +243,11 @@ export class ArduinoSimulator {
   /** External robotics electrical demand for servo power pins (live, no reset). */
   setRobotServoLoads(loads: readonly ServoSupplyLoad[] = []) {
     this.robotServoLoads = loads.map((load) => ({ ...load }));
+  }
+
+  /** External robotics current demand for DC motor drivers (overrides circuit-derived estimates). */
+  setRobotMotorLoads(loads: readonly MotorSupplyLoad[] = []) {
+    this.robotMotorLoads = loads.map((load) => ({ ...load }));
   }
   getSnapshot = (): SimulatorSnapshot => this.snapshot;
 
@@ -595,7 +601,13 @@ export class ArduinoSimulator {
     this.devices.tick(this.timeMs, this.pins, this.motorLoads, boardPins, [...this.servos.values()], this.robotServoLoads);
     const solve = () => solveCircuit(project, { ...snapshot, pins: this.pins, boardPins, primaryBoardId: this.boardComponentId, primaryBoardType: this.boardId, timeMs: this.timeMs, componentStates: devices.states, deviceDrives: devices.drives, deviceBridges: devices.bridges });
     let solution = solve();
-    const nextMotorLoads = deriveMotorSupplyLoads(project, solution.componentStates);
+    const derivedMotorLoads = deriveMotorSupplyLoads(project, solution.componentStates);
+    const nextMotorLoads = this.robotMotorLoads.length > 0
+      ? [
+        ...derivedMotorLoads.filter((load) => !this.robotMotorLoads.some((robotLoad) => robotLoad.motorId === load.motorId)),
+        ...this.robotMotorLoads,
+      ]
+      : derivedMotorLoads;
     if (JSON.stringify(nextMotorLoads) !== JSON.stringify(this.motorLoads)) {
       this.motorLoads = nextMotorLoads;
       // Re-solve DC power at the same simulated instant so the supply meter

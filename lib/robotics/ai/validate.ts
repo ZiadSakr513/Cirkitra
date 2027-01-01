@@ -550,14 +550,14 @@ function snapSmallJointGaps(robot: RoboticsProject, warnings: string[]): void {
     // wheel into the body. Wheel seating is repaired separately below.
     if (child.parts.some((part) => part.kind === "wheel")) continue;
     try {
-      const parentBox = linkAabb(parent);
+      const parentBox = linkAabb(parent, robot.meshAssets);
       const parentDistance = distanceToAabb(joint.origin, parentBox);
       if (parentDistance > JOINT_GEOMETRY_TOLERANCE_M && parentDistance <= JOINT_AUTO_SNAP_LIMIT_M) {
         const snapped = nearestPointOnAabb(joint.origin, parentBox);
         warnings.push(`Snapped joint "${joint.id}" origin from ${formatSnapVec(joint.origin)} to ${formatSnapVec(snapped)} to meet parent link "${parent.id}" geometry.`);
         joint.origin = snapped;
       }
-      const childBox = linkAabb(child);
+      const childBox = linkAabb(child, robot.meshAssets);
       const childDistance = distanceToAabb([0, 0, 0], childBox);
       if (childDistance > JOINT_GEOMETRY_TOLERANCE_M && childDistance <= JOINT_AUTO_SNAP_LIMIT_M) {
         const nearest = nearestPointOnAabb([0, 0, 0], childBox);
@@ -638,7 +638,7 @@ function repairVerticalPrismaticForce(robot: RoboticsProject, warnings: string[]
       const link = linksById.get(current);
       if (!link) continue;
       try {
-        mass += computeLinkPhysical(link).massKg;
+        mass += computeLinkPhysical(link, robot.meshAssets).massKg;
       } catch {
         // ignore malformed links; schema validation reports those separately
       }
@@ -691,7 +691,7 @@ function alignClevisBrackets(robot: RoboticsProject, warnings: string[]): void {
       if (part.kind !== "bracket" || (part.style !== "u" && part.style !== "pan-tilt")) continue;
       let box: Aabb;
       try {
-        box = partAabb(part);
+        box = partAabb(part, robot.meshAssets);
       } catch {
         continue;
       }
@@ -732,7 +732,7 @@ function linkConnectivityIssues(robot: RoboticsProject): string[] {
     if (link.parts.length < 2) return;
     let boxes: Aabb[];
     try {
-      boxes = link.parts.map((part) => partAabb(part));
+      boxes = link.parts.map((part) => partAabb(part, robot.meshAssets));
     } catch {
       issues.push(`$.links[${linkIndex}] parts geometry bounds could not be computed for link "${link.id}".`);
       return;
@@ -874,8 +874,8 @@ function prismaticGuideIssues(robot: RoboticsProject): string[] {
     let parentBox: Aabb;
     let childBox: Aabb;
     try {
-      parentBox = linkAabb(parent);
-      childBox = linkAabb(child);
+      parentBox = linkAabb(parent, robot.meshAssets);
+      childBox = linkAabb(child, robot.meshAssets);
     } catch {
       return;
     }
@@ -918,8 +918,8 @@ function geometryIssues(robot: RoboticsProject): string[] {
       if (child.parts.some((part) => part.kind === "wheel")) {
         // Wheel links attach at the axle centre, which may sit outboard of the
         // chassis; require the wheel geometry itself to touch/overlap the parent.
-        const childBox = linkAabb(child);
-        const parentBox = linkAabb(parent);
+        const childBox = linkAabb(child, robot.meshAssets);
+        const parentBox = linkAabb(parent, robot.meshAssets);
         const placed = {
           min: [childBox.min[0] + joint.origin[0], childBox.min[1] + joint.origin[1], childBox.min[2] + joint.origin[2]] as Vec3,
           max: [childBox.max[0] + joint.origin[0], childBox.max[1] + joint.origin[1], childBox.max[2] + joint.origin[2]] as Vec3,
@@ -929,12 +929,12 @@ function geometryIssues(robot: RoboticsProject): string[] {
           issues.push(`$.joints[${index}] wheel link "${child.id}" is ${gap.toFixed(3)} m from parent link "${parent.id}" geometry; mount the wheel so it touches or overlaps the chassis (outside face of the chassis, centred at wheel radius height).`);
         }
       } else {
-        const parentDistance = distanceToAabb(joint.origin, linkAabb(parent));
+        const parentDistance = distanceToAabb(joint.origin, linkAabb(parent, robot.meshAssets));
         if (parentDistance > JOINT_GEOMETRY_TOLERANCE_M) {
           issues.push(`$.joints[${index}].origin ${formatSnapVec(joint.origin)} is ${parentDistance.toFixed(3)} m from the geometry of parent link "${parent.id}"; place the joint anchor on the parent link (within ${JOINT_GEOMETRY_TOLERANCE_M} m of its parts).`);
         }
       }
-      const childDistance = distanceToAabb([0, 0, 0], linkAabb(child));
+      const childDistance = distanceToAabb([0, 0, 0], linkAabb(child, robot.meshAssets));
       if (childDistance > JOINT_GEOMETRY_TOLERANCE_M) {
         issues.push(`$.joints[${index}] child link "${child.id}" geometry is ${childDistance.toFixed(3)} m from its local frame origin; child link parts must start at or touch (0,0,0) so the joint connects to the link.`);
       }

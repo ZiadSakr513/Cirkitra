@@ -113,6 +113,7 @@ export function migrateCircuitProject(
     connections: rawConnections.map(migrateConnection),
     code: legacyCode(input),
     ...(input.robotics === undefined ? {} : { robotics: input.robotics }),
+    ...(input.roboticsScene === undefined ? {} : { roboticsScene: input.roboticsScene }),
   };
 
   return { value: migrated, migratedFrom: 0 };

@@ -12,7 +12,10 @@ import {
   vecSub,
 } from "./math.ts";
 import type { Mat3, Quat } from "./math.ts";
+import { meshAssetCollisionProxy, type RobotMeshAsset } from "./mesh.ts";
 import type { RobotLink, RobotPart, RoboticsProject, Vec3 } from "./schema.ts";
+
+type MeshAssetMap = Readonly<Record<string, RobotMeshAsset>> | undefined;
 
 export interface PartDefaults {
   plate: {
@@ -139,7 +142,7 @@ export interface GripperJawSpec {
 }
 
 /** Palm-only collision shape of a gripper part in the link frame. */
-export function gripperPalmShape(part: Extract<RobotPart, { kind: "gripper" }>): CollisionShape {
+export function gripperPalmShape(part: Extract<RobotPart, { kind: "gripper" }>): Extract<CollisionShape, { type: "box" }> {
   const dims = resolveGripperDimensions(part);
   const translation = part.origin ?? [0, 0, 0];
   const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
@@ -319,13 +322,45 @@ function localPrimitives(part: RobotPart): LocalPrimitive[] {
 
 export type CollisionShape =
   | { type: "box"; size: Vec3; origin: Vec3; quaternion: Quat }
-  | { type: "cylinder"; radius: number; height: number; origin: Vec3; quaternion: Quat };
+  | { type: "cylinder"; radius: number; height: number; origin: Vec3; quaternion: Quat }
+  | {
+    type: "convex";
+    /** Hull vertices relative to the shape origin/frame (already scaled to meters). */
+    vertices: Vec3[];
+    faces: Array<[number, number, number]>;
+    origin: Vec3;
+    quaternion: Quat;
+  };
 
 /** Collision primitives for a part, already transformed into the link frame. */
-export function partCollisionShapes(part: RobotPart): CollisionShape[] {
+export function partCollisionShapes(part: RobotPart, meshAssets?: MeshAssetMap): CollisionShape[] {
   const translation = part.origin ?? [0, 0, 0];
   const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
   const partQuaternion = quatFromMat3(rotation);
+  if (part.kind === "mesh" && meshAssets) {
+    const asset = meshAssets[part.assetId];
+    if (asset) {
+      const proxy = meshAssetCollisionProxy(asset);
+      const scale = part.scale ?? 1;
+      if (proxy.kind === "convex") {
+        return [{
+          type: "convex",
+          vertices: proxy.vertices.map((vertex) => vecScale(vertex, scale)),
+          faces: proxy.faces,
+          origin: translation,
+          quaternion: partQuaternion,
+        }];
+      }
+      const half = vecScale(proxy.size, scale);
+      const center = vecScale(proxy.center, scale);
+      return [{
+        type: "box",
+        size: half,
+        origin: vecAdd(translation, mat3Vec(rotation, center)),
+        quaternion: partQuaternion,
+      }];
+    }
+  }
   const identity: Quat = [1, 0, 0, 0];
   return localPrimitives(part).map((primitive) => {
     const origin = vecAdd(translation, mat3Vec(rotation, primitive.center));
@@ -353,48 +388,49 @@ export interface Aabb {
   max: Vec3;
 }
 
+function expandAabbForShape(shape: CollisionShape, min: Vec3, max: Vec3): void {
+  const rotation = mat3FromQuat(shape.quaternion);
+  if (shape.type === "convex") {
+    for (const vertex of shape.vertices) {
+      const rotated = mat3Vec(rotation, vertex);
+      for (let axis = 0; axis < 3; axis += 1) {
+        const value = shape.origin[axis] + rotated[axis];
+        min[axis] = Math.min(min[axis], value);
+        max[axis] = Math.max(max[axis], value);
+      }
+    }
+    return;
+  }
+  const half: Vec3 = shape.type === "box"
+    ? [shape.size[0] / 2, shape.size[1] / 2, shape.size[2] / 2]
+    : [shape.radius, shape.radius, shape.height / 2];
+  for (let axis = 0; axis < 3; axis += 1) {
+    const row = axis * 3;
+    const extent =
+      Math.abs(rotation[row]) * half[0] +
+      Math.abs(rotation[row + 1]) * half[1] +
+      Math.abs(rotation[row + 2]) * half[2];
+    min[axis] = Math.min(min[axis], shape.origin[axis] - extent);
+    max[axis] = Math.max(max[axis], shape.origin[axis] + extent);
+  }
+}
+
 /** Axis-aligned bounds of a single part in its link frame. */
-export function partAabb(part: RobotPart): Aabb {
+export function partAabb(part: RobotPart, meshAssets?: MeshAssetMap): Aabb {
   const min: Vec3 = [Infinity, Infinity, Infinity];
   const max: Vec3 = [-Infinity, -Infinity, -Infinity];
-  for (const shape of partCollisionShapes(part)) {
-    const rotation = mat3FromQuat(shape.quaternion);
-    const half: Vec3 = shape.type === "box"
-      ? [shape.size[0] / 2, shape.size[1] / 2, shape.size[2] / 2]
-      : [shape.radius, shape.radius, shape.height / 2];
-    for (let axis = 0; axis < 3; axis += 1) {
-      const row = axis * 3;
-      const extent =
-        Math.abs(rotation[row]) * half[0] +
-        Math.abs(rotation[row + 1]) * half[1] +
-        Math.abs(rotation[row + 2]) * half[2];
-      min[axis] = Math.min(min[axis], shape.origin[axis] - extent);
-      max[axis] = Math.max(max[axis], shape.origin[axis] + extent);
-    }
-  }
+  for (const shape of partCollisionShapes(part, meshAssets)) expandAabbForShape(shape, min, max);
   return { min, max };
 }
 
 /** World/link-frame axis-aligned bounding box of all collision shapes in a link. */
-export function linkAabb(link: RobotLink): Aabb {
+export function linkAabb(link: RobotLink, meshAssets?: MeshAssetMap): Aabb {
   const min: Vec3 = [Infinity, Infinity, Infinity];
   const max: Vec3 = [-Infinity, -Infinity, -Infinity];
   let count = 0;
   for (const part of link.parts) {
-    for (const shape of partCollisionShapes(part)) {
-      const rotation = mat3FromQuat(shape.quaternion);
-      const half: Vec3 = shape.type === "box"
-        ? [shape.size[0] / 2, shape.size[1] / 2, shape.size[2] / 2]
-        : [shape.radius, shape.radius, shape.height / 2];
-      for (let axis = 0; axis < 3; axis += 1) {
-        const row = axis * 3;
-        const extent =
-          Math.abs(rotation[row]) * half[0] +
-          Math.abs(rotation[row + 1]) * half[1] +
-          Math.abs(rotation[row + 2]) * half[2];
-        min[axis] = Math.min(min[axis], shape.origin[axis] - extent);
-        max[axis] = Math.max(max[axis], shape.origin[axis] + extent);
-      }
+    for (const shape of partCollisionShapes(part, meshAssets)) {
+      expandAabbForShape(shape, min, max);
       count += 1;
     }
   }
@@ -506,11 +542,72 @@ function primitiveMassProperties(
   return { massKg, inertia: diagonalInertia(side, side, axial) };
 }
 
-function partMassComponents(part: RobotPart): MassComponent[] {
+function meshMassComponent(
+  part: Extract<RobotPart, { kind: "mesh" }>,
+  material: (typeof MATERIALS)[MaterialId],
+  translation: Vec3,
+  rotation: Mat3,
+  meshAssets?: MeshAssetMap,
+): MassComponent {
+  const scale = part.scale ?? 1;
+  const asset = meshAssets?.[part.assetId];
+  let volume: number;
+  let extent: Vec3;
+  let localCenter: Vec3;
+  if (asset) {
+    const proxy = meshAssetCollisionProxy(asset);
+    if (proxy.kind === "convex") {
+      volume = proxy.volume * scale ** 3;
+      localCenter = vecScale(proxy.centroid, scale);
+      const min: Vec3 = [Infinity, Infinity, Infinity];
+      const max: Vec3 = [-Infinity, -Infinity, -Infinity];
+      for (const vertex of proxy.vertices) {
+        for (let axis = 0; axis < 3; axis += 1) {
+          const value = vertex[axis]! * scale;
+          if (value < min[axis]) min[axis] = value;
+          if (value > max[axis]) max[axis] = value;
+        }
+      }
+      extent = [
+        Math.max(1e-4, max[0] - min[0]),
+        Math.max(1e-4, max[1] - min[1]),
+        Math.max(1e-4, max[2] - min[2]),
+      ];
+    } else {
+      volume = proxy.volume * scale ** 3;
+      localCenter = vecScale(proxy.center, scale);
+      extent = vecScale(proxy.size, scale);
+    }
+  } else {
+    // Schema-only fallback: conservative box stored on the part.
+    const size: Vec3 = [Math.max(1e-4, part.proxySize[0]), Math.max(1e-4, part.proxySize[1]), Math.max(1e-4, part.proxySize[2])];
+    volume = size[0] * size[1] * size[2];
+    extent = size;
+    localCenter = [...(part.proxyCenter ?? [0, 0, 0])] as Vec3;
+  }
+  const massKg = part.massKg ?? Math.max(Number.EPSILON, material.densityKgM3 * volume);
+  const [sx, sy, sz] = extent;
+  const localInertia = diagonalInertia(
+    (massKg * (sy * sy + sz * sz)) / 12,
+    (massKg * (sx * sx + sz * sz)) / 12,
+    (massKg * (sx * sx + sy * sy)) / 12,
+  );
+  return {
+    massKg,
+    center: vecAdd(translation, mat3Vec(rotation, localCenter)),
+    inertia: rotateInertia(localInertia, rotation),
+    friction: material.friction,
+  };
+}
+
+function partMassComponents(part: RobotPart, meshAssets?: MeshAssetMap): MassComponent[] {
   const materialId = defaultPartMaterial(part);
   const material = MATERIALS[materialId];
   const translation = part.origin ?? [0, 0, 0];
   const rotation = mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]);
+  if (part.kind === "mesh") {
+    return [meshMassComponent(part, material, translation, rotation, meshAssets)];
+  }
   return localPrimitives(part).map((primitive) => {
     const local = primitiveMassProperties(primitive, material.densityKgM3);
     const center = vecAdd(translation, mat3Vec(rotation, primitive.center));
@@ -553,8 +650,8 @@ function assertFinitePhysical(physical: LinkPhysical, linkId: string): void {
  * Holes and engraved details are visual only; collision/mass primitives use the
  * conservative outer geometry listed in localPrimitives().
  */
-export function computeLinkPhysical(link: RobotLink): LinkPhysical {
-  const components = link.parts.flatMap(partMassComponents);
+export function computeLinkPhysical(link: RobotLink, meshAssets?: MeshAssetMap): LinkPhysical {
+  const components = link.parts.flatMap((part) => partMassComponents(part, meshAssets));
   let derivedMass = 0;
   const weightedCenter: Vec3 = [0, 0, 0];
   let weightedFriction = 0;
@@ -607,15 +704,18 @@ export function summarizeRobotPhysical(robot: RoboticsProject): RobotPhysicalSum
   const links: Record<string, LinkPhysical> = {};
   let totalMassKg = 0;
   for (const link of robot.links) {
-    const physical = computeLinkPhysical(link);
+    const physical = computeLinkPhysical(link, robot.meshAssets);
     links[link.id] = physical;
     totalMassKg += physical.massKg;
   }
   return { totalMassKg, links };
 }
 
-export function partMassKg(part: RobotPart): number {
+export function partMassKg(part: RobotPart, meshAssets?: MeshAssetMap): number {
   const material = MATERIALS[defaultPartMaterial(part)];
+  if (part.kind === "mesh") {
+    return meshMassComponent(part, material, [0, 0, 0], mat3FromEulerDeg([0, 0, 0]), meshAssets).massKg;
+  }
   return localPrimitives(part).reduce(
     (sum, primitive) => sum + primitiveMassProperties(primitive, material.densityKgM3).massKg,
     0,

@@ -150,14 +150,16 @@ export type RobotPart = RobotPartBase &
       }
     | {
         kind: "mesh";
-        /** Reference into project.meshAssets (imported STL/OBJ/GLB triangle mesh). */
+        /** Reference into project.meshAssets (imported STL/OBJ/GLB/STEP triangle mesh). */
         assetId: string;
         /** Uniform visual/physical scale applied to the asset (default 1). */
         scale?: number;
-        /** Conservative box collision proxy extents in asset units * scale. */
+        /** Conservative box fallback proxy extents in asset units * scale. */
         proxySize: Vec3;
-        /** Box proxy center in part-local frame (default 0,0,0). */
+        /** Box fallback proxy center in part-local frame (default 0,0,0). */
         proxyCenter?: Vec3;
+        /** Optional mass override in kg; otherwise derived from material density x convex-hull volume. */
+        massKg?: number;
       }
   );
 
@@ -721,7 +723,7 @@ function validatePart(
     wheel: ["radius", "width", "tread", "hub"],
     rod: ["length", "radius"],
     rail: ["length", "width", "height"],
-    mesh: ["assetId", "scale", "proxySize", "proxyCenter"],
+    mesh: ["assetId", "scale", "proxySize", "proxyCenter", "massKg"],
   };
   if (kind) checkAllowedKeys(value, [...baseKeys, ...kindKeys[kind]], path, issues);
 
@@ -838,6 +840,11 @@ function validatePart(
       readVec3(value.proxyCenter, `${path}.proxyCenter`, issues, {
         min: -ROBOTICS_LIMITS.maxCoordinateMeters,
         max: ROBOTICS_LIMITS.maxCoordinateMeters,
+      });
+      readOptionalFinite(value, "massKg", path, issues, {
+        exclusiveMin: true,
+        min: ROBOTICS_LIMITS.minMassKg,
+        max: ROBOTICS_LIMITS.maxMassKg,
       });
       break;
     }
