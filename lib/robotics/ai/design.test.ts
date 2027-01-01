@@ -32,6 +32,9 @@ test("robot prompt covers the mechanical catalog, archetypes, bindings, gripper 
   assert.match(instruction, /Dobot Magician/);
   assert.match(instruction, /EEZYbotARM Mk2/);
   assert.match(instruction, /REFERENCE 4-DOF DESKTOP ARM LAYOUT/);
+  assert.match(instruction, /REFERENCE 6-DOF INDUSTRIAL ARM LAYOUT/);
+  assert.match(instruction, /REFERENCE 7-12 DOF REDUNDANT ARM EXTENSION/);
+  assert.match(instruction, /gripper is strictly STATIC \(no actuator field at all\)/);
   assert.match(instruction, /"rotationDeg": \[0, 0, 90\]/);
   assert.match(instruction, /shoulder joint origin INSIDE the clevis/);
   assert.match(instruction, /all parts within one link must touch/i);
@@ -213,6 +216,24 @@ test("empty servo schema still compiles and user content carries design data as 
   assert.equal(fresh.previousRobot, undefined);
   assert.equal(fresh.repair, undefined);
   assert.match(String(fresh.task), /^Create a new mechanical robot design/);
+
+  const eightDofCircuit = {
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Arduino Uno" },
+      ...Array.from({ length: 8 }, (_, index) => ({ id: `servo_${index + 1}`, type: "servo", label: `Joint ${index + 1} servo` })),
+    ],
+  } as unknown as Parameters<typeof listCircuitServoComponents>[0];
+  const eightDofContent = JSON.parse(buildRobotUserContent({
+    prompt: "make an 8dof robot arm",
+    mode: "generate",
+    reason: "new-robot",
+    gripperRequirement: "required",
+    servoComponents: listCircuitServoComponents(eightDofCircuit),
+  })) as Record<string, unknown>;
+  assert.match(String(eightDofContent.armBindingRule), /8-DOF robot arm/);
+  assert.match(String(eightDofContent.armBindingRule), /Build exactly 8 actuated arm joints/);
+  assert.match(String(eightDofContent.armBindingRule), /gripper MUST be static with NO actuator/i);
+  assert.match(String(eightDofContent.armBindingRule), /never bind the same servo componentId to both a joint and a gripper/i);
 });
 
 test("repair instructions target each validation failure class", () => {

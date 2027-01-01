@@ -2,6 +2,7 @@ import { MATERIAL_IDS } from "../materials.ts";
 import { ROBOT_PART_KINDS } from "../schema.ts";
 import type { RoboticsProject } from "../schema.ts";
 import type { GripperRequirement, RobotMotorComponent, RobotServoComponent, RobotStepperComponent } from "./decision.ts";
+import { isRobotArmRequest, requestedRobotArmJointCount } from "../../circuit/robot-arm.ts";
 
 export const ROBOT_GENERATION_MAX_OUTPUT_TOKENS = 24_576;
 export const ROBOT_GENERATION_MAX_REPAIR_ATTEMPTS = 3;
@@ -194,7 +195,12 @@ REFERENCE 6-DOF INDUSTRIAL ARM LAYOUT (use this concrete recipe for a 5-6 DOF / 
   5. wrist_pitch: parent wrist_roll -> wrist_pitch, origin at the top of the wrist_roll spindle (e.g. [0, 0, 0.026]), axis [0, 1, 0], limits [-90, 90], home 0. Wrist_pitch link parts: one compact hub disc (radius 0.016-0.020, thickness 0.020-0.024, origin z = thickness/2) and one short link (length 0.024-0.032, width 0.026-0.032, thickness 0.018-0.022) extending to the tool roll pivot.
   6. tool_roll: parent wrist_pitch -> tool, origin [0, 0, wristPitchLink.length], axis [0, 0, 1], limits [-180, 180], home 0. Tool link parts: one small flange disc (radius 0.018-0.022, thickness 0.006-0.010, origin z = thickness/2) and one fixed gripper part (origin [0, 0, flangeThickness], fingerLength 0.050-0.062, width 0.048-0.058, opening 0.028-0.036) with NO actuator because all six supplied servos drive the six arm joints.
 - Bind the six supplied circuit servos to the six joints in order waist, shoulder, elbow, wrist_roll, wrist_pitch, tool_roll, each with offsetDeg = homeDeg - direction * 90 and the servoModel matching its circuit component type. Do not add a seventh joint or a spare gripper actuator.
-- Every child link's geometry must touch its own origin (0,0,0), wrist joints must sit on actual hub/spindle geometry (no floating wrist), and the root base must rest on the floor at z=0.`;
+- Every child link's geometry must touch its own origin (0,0,0), wrist joints must sit on actual hub/spindle geometry (no floating wrist), and the root base must rest on the floor at z=0.
+
+REFERENCE 7-12 DOF REDUNDANT ARM EXTENSION (use for 7, 8, 9, 10, 11, or 12 DOF robot arms)
+- Start from the 6-DOF industrial chain and insert (N - 6) extra inline revolute arm segments between the elbow and the 6-DOF wrist/tool cluster. Each extra segment is a compact roll joint: axis [0, 0, 1], limits [-180, 180], homeDeg 0; child link has one hub disc (radius 0.020-0.024, thickness 0.016-0.020, origin z = thickness/2) and one short spindle/link (length 0.022-0.028, width 0.024-0.030, thickness 0.018-0.022) extending from the hub; the next joint origin is [0, 0, spindleLength] at the spindle top. Keep the geometry touching at each origin so the whole chain is one connected serial arm.
+- A 7-DOF arm therefore has waist, shoulder, elbow, one inline roll, wrist_roll, wrist_pitch, and tool_roll (7 actuated joints). An 8-DOF arm has waist, shoulder, elbow, TWO inline rolls, wrist_roll, wrist_pitch, and tool_roll (8 actuated joints). Continue the same pattern for 9-12 DOF within the 24-joint schema limit.
+- Bind every supplied circuit servo componentId to exactly one distinct arm joint (never to two joints and never to both a joint and the gripper). When the circuit provides exactly N servos for an N-DOF arm, ALL servos drive the N arm joints and the end-link gripper is strictly STATIC (no actuator field at all). Only bind a gripper actuator when a spare servo exists beyond the N arm joints.`;
 
 export const ROBOT_STRUCTURE_GUIDANCE = `GEOMETRY AND PHYSICS CONVENTIONS
 - NON-NEGOTIABLE DESIGN RULES:
@@ -238,9 +244,10 @@ export const ROBOT_BINDING_GUIDANCE = `ACTUATOR BINDINGS
 - Joint IDs and link IDs are lowercase slugs (a-z, 0-9, underscore); component IDs keep their exact supplied case.`;
 
 export const ROBOT_GRIPPER_GUIDANCE = `DEFAULT GRIPPER RULE
-- Arm-like robots (robot arm, manipulator, 3-6 DOF arm, servo arm) include exactly one mechanical gripper part on the end link unless the request explicitly excludes a gripper ("no gripper", "without a gripper", "no claw").
+- Arm-like robots (robot arm, manipulator, 3-12 DOF arm, servo arm) include exactly one mechanical gripper part on the end link unless the request explicitly excludes a gripper ("no gripper", "without a gripper", "no claw").
 - When the request explicitly excludes a gripper, include zero gripper parts and do not add a gripper joint.
 - If the circuit provides one spare servo beyond the arm joints or the user explicitly asks for the gripper to open/close, bind that spare servo on the gripper part's "actuator" (closedAngleDeg 0, openAngleDeg 180). Never bind a servo that already drives a joint.
+- If the circuit provides exactly one servo per requested arm joint (for example 6 servos for a 6-DOF arm or 8 servos for an 8-DOF arm), omit the gripper actuator entirely: the gripper is static and every servo binds to exactly one arm joint.
 - Pan-tilt mounts do not need a gripper unless the request asks for one. Never add more than one gripper part.`;
 
 export const ROBOT_OUTPUT_GUIDANCE = `OUTPUT CONTRACT
@@ -643,6 +650,15 @@ export interface RobotUserContentOptions {
 }
 
 export function buildRobotUserContent(options: RobotUserContentOptions): string {
+  const requestedArmJoints = isRobotArmRequest(options.prompt) ? requestedRobotArmJointCount(options.prompt) : undefined;
+  const servoCount = options.servoComponents.length;
+  const armBindingRule = requestedArmJoints && servoCount > 0
+    ? servoCount === requestedArmJoints
+      ? `The request asks for a ${requestedArmJoints}-DOF robot arm and the circuit supplies exactly ${servoCount} servo component(s). Build exactly ${requestedArmJoints} actuated arm joints in one connected chain (following the matching reference layout, or the redundant 7-12 DOF extension above) and bind every servo componentId exactly once across those joints. No spare servo remains, so the end-link gripper MUST be static with NO actuator field at all; never bind the same servo componentId to both a joint and a gripper.`
+      : servoCount === requestedArmJoints + 1
+        ? `The request asks for a ${requestedArmJoints}-DOF robot arm and the circuit supplies ${servoCount} servo components. Build exactly ${requestedArmJoints} actuated arm joints in one connected chain plus one spare servo bound only on the end-link gripper actuator (total ${servoCount} driven actuators); never reuse a joint's servo componentId.`
+        : `The request asks for a ${requestedArmJoints}-DOF robot arm and the circuit supplies ${servoCount} servo component(s). Build ${requestedArmJoints} actuated arm joints and bind every supplied servo componentId exactly once across arm joints or a gripper actuator; never reuse any servo componentId, and keep the gripper static when no spare servo exists.`
+    : undefined;
   const payload = {
     task: options.mode === "edit"
       ? "Update the previous mechanical robot design for the current circuit and request. Preserve its mechanical concept, dimensions, and naming where still appropriate, and fix every actuator binding to the current servo components."
@@ -651,6 +667,7 @@ export function buildRobotUserContent(options: RobotUserContentOptions): string 
     reason: options.reason,
     request: options.prompt,
     gripperRule: options.gripperRequirement,
+    ...(armBindingRule ? { armBindingRule } : {}),
     servoComponents: options.servoComponents.map((servo) => ({
       componentId: servo.componentId,
       label: servo.label,
