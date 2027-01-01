@@ -153,3 +153,23 @@ test("counts logic gates when explicitly requested", () => {
   assert.equal(counts.get("logic-and"), 1);
   assert.equal(counts.get("logic-or"), 1);
 });
+
+test("infers robot-arm servo count from DOF/axis wording and respects explicit servo variants", () => {
+  const sixDof = requestedComponentCounts("make a 6dof robot arm", definitions);
+  assert.equal(sixDof.get("servo"), 6);
+  assert.equal(sixDof.has("led"), false);
+  assert.equal(sixDof.has("resistor"), false);
+
+  assert.equal(requestedComponentCounts("Build a six-axis robot arm with MG996R servos.", definitions).get("mg996r-servo"), 6);
+  assert.equal(requestedComponentCounts("Build a six-axis robot arm with MG996R servos.", definitions).has("servo"), false);
+
+  const explicit = requestedComponentCounts("Create a 6-DOF robot arm with six SG90 servos and one potentiometer.", definitions);
+  assert.equal(explicit.get("sg90-servo"), 6);
+  assert.equal(explicit.get("potentiometer"), 1);
+  assert.equal(explicit.has("servo"), false);
+
+  assert.equal(requestedComponentCounts("Create a five-axis robot arm that moves through a pick-and-place sequence.", definitions).get("servo"), 5);
+  assert.equal(requestedComponentCounts("Build a 6-degree-of-freedom robot arm.", definitions).get("servo"), 6);
+  assert.equal(requestedComponentCounts("Make a robot arm with 2 servos.", definitions).get("servo"), 2);
+  assert.equal(requestedComponentCounts("Edit a robot arm circuit.", definitions).has("servo"), false);
+});

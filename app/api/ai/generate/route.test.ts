@@ -14,7 +14,7 @@ import { ArduinoSimulator } from "../../../../lib/simulator/index.ts";
 import { MultiBoardSimulator } from "../../../../lib/simulator/index.ts";
 import { validationCandidateWithBoardPrograms } from "./implementation.ts";
 import { createRoboticsArmDemoProject, ROBOTICS_ARM_DEMO_SKETCH } from "../../../../lib/robotics/demo-project.ts";
-import { ARM_3DOF, PAN_TILT_2DOF } from "../../../../lib/robotics/fixtures.ts";
+import { ARM_3DOF, ARM_6DOF, PAN_TILT_2DOF } from "../../../../lib/robotics/fixtures.ts";
 
 let testReservationId = 0;
 let testAiReservations = 0;
@@ -4685,6 +4685,60 @@ function mg996rPanTiltRobot() {
   return robot;
 }
 
+function sixDofArmCircuit() {
+  const servos = [
+    ["servo_waist", "Waist servo", "D3"],
+    ["servo_shoulder", "Shoulder servo", "D5"],
+    ["servo_elbow", "Elbow servo", "D6"],
+    ["servo_wrist_roll", "Wrist roll servo", "D9"],
+    ["servo_wrist_pitch", "Wrist pitch servo", "D10"],
+    ["servo_tool_roll", "Tool roll servo", "D11"],
+  ] as const;
+  return {
+    schemaVersion: 1,
+    id: "six-dof-robot-arm",
+    name: "6-DOF Robot Arm",
+    description: "Arduino Uno drives six joint servos for a 6-DOF robot arm.",
+    board: "arduino-uno",
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Arduino Uno", x: 60, y: 160, properties: { clockHz: 16_000_000 } },
+      ...servos.map(([id, label], index) => ({ id, type: "servo", label, x: 600, y: 40 + index * 80, properties: { angle: 90 } })),
+    ],
+    connections: servos.flatMap(([id, , pin]) => [
+      { id: `wire-${id}-sig`, from: { componentId: id, pin: "SIG" }, to: { componentId: "uno", pin }, color: "#ffb547" },
+      { id: `wire-${id}-vcc`, from: { componentId: id, pin: "VCC" }, to: { componentId: "uno", pin: "5V" }, color: "#ff6b6b" },
+      { id: `wire-${id}-gnd`, from: { componentId: id, pin: "GND" }, to: { componentId: "uno", pin: "GND" }, color: "#334155" },
+    ]),
+    code: `#include <Servo.h>
+Servo waistServo;
+Servo shoulderServo;
+Servo elbowServo;
+Servo wristRollServo;
+Servo wristPitchServo;
+Servo toolRollServo;
+
+void setup() {
+  waistServo.attach(3);
+  shoulderServo.attach(5);
+  elbowServo.attach(6);
+  wristRollServo.attach(9);
+  wristPitchServo.attach(10);
+  toolRollServo.attach(11);
+  waistServo.write(90);
+  shoulderServo.write(90);
+  elbowServo.write(90);
+  wristRollServo.write(90);
+  wristPitchServo.write(90);
+  toolRollServo.write(90);
+}
+
+void loop() {
+  delay(50);
+}
+`,
+  } as unknown as ReturnType<typeof createRoboticsArmDemoProject>;
+}
+
 function isRobotDesignRequest(init?: RequestInit): boolean {
   try {
     const body = JSON.parse(String(init?.body)) as { systemInstruction?: { parts?: Array<{ text?: string }> } };
@@ -4773,6 +4827,64 @@ test("streamed Build generates a circuit and a bound 3-DOF robot, reports robot 
   assert.equal(finalization.succeeded, true);
   assert.equal(finalization.inputTokens, 250, "circuit and robot prompt tokens are both accounted");
   assert.equal(finalization.outputTokens, 400, "circuit and robot output tokens are both accounted");
+});
+
+test("make a 6dof robot arm requests six servos, avoids LED demo parts, and binds a 6-DOF robot", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  const circuitRequests: Array<{ system: string; data: Record<string, unknown> }> = [];
+  const robotRequests: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input, init) => {
+    if (isRobotDesignRequest(init)) {
+      robotRequests.push(parseGenerationBody(init));
+      return modelResponse(JSON.stringify({
+        robot: structuredClone(ARM_6DOF),
+        explanation: "Six-axis industrial arm.",
+        warnings: [],
+      }));
+    }
+    const body = JSON.parse(String(init?.body)) as { systemInstruction?: { parts?: Array<{ text?: string }> } };
+    circuitRequests.push({
+      system: body.systemInstruction?.parts?.[0]?.text ?? "",
+      data: parseGenerationBody(init),
+    });
+    return modelResponse(JSON.stringify({
+      project: sixDofArmCircuit(),
+      explanation: "Built the six-servo robot arm circuit.",
+      assumptions: [],
+      warnings: [],
+    }));
+  };
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "make a 6dof robot arm" }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(circuitRequests.length, 1);
+  assert.equal(robotRequests.length, 1);
+  const content = circuitRequests[0]!.data;
+  assert.deepEqual(content.requiredComponentCounts, [{ type: "servo", count: 6 }]);
+  assert.deepEqual([...(content.availableComponentTypes as string[])].sort(), ["ground", "servo"]);
+  assert.ok(content.requiredComponentCounts && Array.isArray(content.requiredComponentCounts) && !(content.requiredComponentCounts as Array<{ type: string }>).some(part => ["led", "resistor", "ground"].includes(part.type)));
+  assert.match(circuitRequests[0]!.system, /6-axis \(6-DOF\) servo robot arm circuit/);
+  assert.match(circuitRequests[0]!.system, /exactly 6 hobby servos/);
+  assert.match(circuitRequests[0]!.system, /Never substitute a single-servo demonstration/);
+  const components = body.project.components as Array<{ type: string; properties?: Record<string, unknown> }>;
+  assert.equal(components.filter(component => component.type === "servo").length, 6);
+  assert.equal(components.some(component => ["led", "resistor"].includes(component.type)), false, JSON.stringify(components));
+  assert.equal(components.some(component => component.type === "ground" && component.properties?.automatic !== true), false, "only automatic ground returns are allowed");
+  assert.deepEqual(body.project.robotics, ARM_6DOF);
+  const robotServos = (robotRequests[0]!.servoComponents as Array<{ componentId: string; type: string; requiredServoModel: string }>);
+  assert.equal(robotServos.length, 6);
+  assert.ok(robotServos.every(servo => servo.type === "servo" && servo.requiredServoModel === "generic"));
 });
 
 test("a rejected robot design is repaired once and the repaired robot is validated with real MuJoCo", async (context) => {
@@ -4897,7 +5009,7 @@ test("robot prompt without servo components skips the robot stage with a clear w
   const response = await POST(new Request("http://localhost/api/ai/generate", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ prompt: "Create a 3-DOF robot arm" }),
+    body: JSON.stringify({ prompt: "Create a decorative robot LED blinker with no servos" }),
   }));
   const body = await response.json();
   assert.equal(response.status, 200, JSON.stringify(body));

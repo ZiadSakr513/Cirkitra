@@ -3,7 +3,7 @@ import test from "node:test";
 
 import type { CircuitProject } from "../../circuit/types.ts";
 import { createRoboticsArmDemoProject } from "../demo-project.ts";
-import { ARM_3DOF, ARM_4DOF_GRIPPER, PAN_TILT_2DOF } from "../fixtures.ts";
+import { ARM_3DOF, ARM_4DOF_GRIPPER, ARM_6DOF, PAN_TILT_2DOF } from "../fixtures.ts";
 import type { RoboticsProject } from "../schema.ts";
 import {
   probeRobotPhysics,
@@ -52,6 +52,14 @@ const arm5Circuit = circuitFrom([
   ["servo_wrist", "sg90-servo"],
   ["servo_gripper", "sg90-servo"],
 ]);
+const arm6Circuit = circuitFrom([
+  ["servo_waist", "servo"],
+  ["servo_shoulder", "servo"],
+  ["servo_elbow", "servo"],
+  ["servo_wrist_roll", "servo"],
+  ["servo_wrist_pitch", "servo"],
+  ["servo_tool_roll", "servo"],
+]);
 
 function stubProbe(result: { ok: boolean; issues?: string[] } = { ok: true }): RobotProbe {
   return async () => ({ ok: result.ok, issues: result.issues ?? [], steps: result.ok ? 400 : 0 });
@@ -73,6 +81,7 @@ test("real MuJoCo probe and validation accept the pan-tilt, 3-DOF, and 4-DOF gri
     [PAN_TILT_2DOF, panTiltCircuit, "Build a 2-DOF pan-tilt mount with two servos"],
     [ARM_3DOF, arm3Circuit, "Create a 3-DOF robot arm"],
     [ARM_4DOF_GRIPPER, arm4Circuit, "Create a 4-DOF robot arm with a gripper"],
+    [ARM_6DOF, arm6Circuit, "make a 6dof robot arm"],
   ] as const) {
     const result = await validateGeneratedRobot(robot, { circuitProject, prompt });
     assert.equal(result.ok, true, `${robot.name}: ${JSON.stringify(result.ok ? [] : result.issues)}`);

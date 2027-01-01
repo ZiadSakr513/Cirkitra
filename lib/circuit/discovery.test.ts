@@ -56,6 +56,32 @@ test("robot-arm discovery does not add potentiometers unless explicitly requeste
   assert.ok(requested.has("potentiometer"));
 });
 
+test("6-DOF robot-arm discovery keeps only relevant parts and selects named servo variants", () => {
+  const plain = new Set(selectGenerationComponents("make a 6dof robot arm", "simulation").map(part => part.id));
+  assert.ok(plain.has("arduino-uno"));
+  assert.ok(plain.has("servo"));
+  for (const generic of ["led", "resistor", "potentiometer"]) {
+    assert.equal(plain.has(generic), false, `plain 6-DOF arm should not include ${generic}`);
+  }
+
+  const mg = new Set(selectGenerationComponents("make a 6dof robot arm with MG996R servos", "simulation").map(part => part.id));
+  assert.ok(mg.has("mg996r-servo"));
+  assert.ok(!mg.has("servo"));
+  assert.ok(!mg.has("led"));
+
+  const led = new Set(selectGenerationComponents("make a 6dof robot arm with a status LED", "simulation").map(part => part.id));
+  assert.ok(led.has("servo"));
+  assert.ok(led.has("led"));
+  assert.ok(led.has("resistor"), "an explicitly requested LED keeps its supporting resistor available");
+
+  const auxiliary = new Set(selectGenerationComponents(
+    "Build a three-axis robot arm with three SG90 servos for the joints and one separate generic Servo named Auxiliary Servo.",
+    "simulation",
+  ).map(part => part.id));
+  assert.ok(auxiliary.has("sg90-servo"));
+  assert.ok(auxiliary.has("servo"), "an explicitly requested generic auxiliary servo stays discoverable beside SG90 joints");
+});
+
 test("negated servo and motor requests exclude all servo variants and motors", () => {
   for (const prompt of [
     "Create a robot-themed LED blinker with one LED and one resistor, with no servos or motors.",

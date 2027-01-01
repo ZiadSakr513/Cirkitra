@@ -12,6 +12,7 @@ import {
 import { ArduinoSimulator, MultiBoardSimulator, compileArduinoSketch, solveCircuit } from "../../../../lib/simulator/index.ts";
 
 import { selectGenerationComponents, type GenerationTarget } from "../../../../lib/circuit/discovery.ts";
+import { isRobotArmRequest, requestedRobotArmJointCount, ROBOT_ARM_SERVO_TYPES } from "../../../../lib/circuit/robot-arm.ts";
 import { COMPONENT_EXAMPLES, KY040_CONTROL_EXAMPLE_CODE } from "../../../../lib/circuit/component-examples.ts";
 import { repairDualBmeI2cMuxWiring, repairExplicitA4988ControlWiring, repairExplicitA4988ModeStraps, repairExplicitCommonGroundWiring, repairExplicitI2cPeripheralBus, repairExplicitMotorSupplyConnections, repairExplicitTb6612StandbyWiring, repairFloatingI2cModeStraps, repairMissingPowerConnections, repairMotorDriverOutputConnections, repairUnsafeSupplyConnections, validatePartWiring } from "../../../../lib/circuit/electrical-metadata.ts";
 import type { ComponentPropertyDefinition } from "../../../../lib/circuit/catalog.ts";
@@ -1155,6 +1156,25 @@ function generationSchema(context: GenerationContext, mode: GenerationMode = "cr
   };
 }
 
+const ROBOT_ARM_JOINT_NAMES = ["base", "shoulder", "elbow", "wrist_roll", "wrist_pitch", "tool_roll"] as const;
+
+function robotArmBuildContract(context: GenerationContext): string {
+  if (!isRobotArmRequest(context.prompt)) return "";
+  const counts = requestedComponentCounts(context.prompt, context.components);
+  const explicitServos = ROBOT_ARM_SERVO_TYPES.reduce((sum, type) => sum + (counts.get(type) ?? 0), 0);
+  const reportedJointCount = requestedRobotArmJointCount(context.prompt);
+  const jointCount = Math.max(1, Math.min(12, explicitServos || reportedJointCount || 4));
+  const jointNames = Array.from({ length: jointCount }, (_, index) =>
+    ROBOT_ARM_JOINT_NAMES[index] ?? `joint_${index + 1}`,
+  );
+  const potCount = counts.get("potentiometer") ?? 0;
+  const controlRule = potCount > 0
+    ? `Use exactly ${potCount} potentiometer${potCount === 1 ? "" : "s"}; label each after the joint it controls and wire each to its matching analog input.`
+    : "Do not add potentiometers or infer manual controls; implement only the movement and controls explicitly requested.";
+  return `
+ROBOT ARM BUILD CONTRACT: Generate a focused ${jointCount}-axis (${jointCount}-DOF) servo robot arm circuit. Use exactly ${jointCount} hobby servos, labeled and assigned in this order: ${jointNames.join(", ")}. ${controlRule} Give every servo a distinct supported digital output pin on the selected board (prefer PWM-capable pins), wire every servo's VCC/GND, and match every Servo.attach() pin constant to the schematic. Declare one Servo object per joint, attach every servo in setup(), and command a simple safe pose cycle in loop() so every joint moves visibly. Do not add LEDs, resistors, ground-symbol demos, sensors, displays, buzzers, DC motors, H-bridge drivers, or other unrequested parts. Never substitute a single-servo demonstration or LED circuit for the robot arm.${jointCount > 1 ? " Include a warning that multiple hobby servos should be powered from a separate suitable 5V supply sized for their combined current, with the supply ground joined to controller ground." : ""}`;
+}
+
 const systemPrompt = (context: GenerationContext, mode: GenerationMode = "create") => `You are the circuit-design engine for Cirkitra.
 Generate a complete, electrically sensible circuit and executable Arduino program for the supported development board(s) requested. Use the explicitly requested board when provided; otherwise choose Arduino Uno.
 Return the complete Arduino C++ sketch as a string in project.code. For an explicitly requested multi-board design, also return project.boardPrograms as [{ boardId: placed board component ID, code: complete Arduino C++ sketch }], one entry per board; project.code must exactly equal the sketch for the board named by project.board. Do not return a structured SketchProgram or AST. Cirkitra compiles and simulates every sketch before publishing the project.
@@ -1163,6 +1183,7 @@ Format every sketch as readable multiline C++ with two-space indentation. Put se
 The request payload includes mode: "create" or mode: "edit".
 - In create mode, generate a completely fresh circuit containing only parts relevant to the request. Do not retain or infer unrelated parts from any prior design.
 - In edit mode, use currentProject as the circuit to modify, preserve relevant existing behavior, and apply only the requested changes.
+${mode === "create" ? robotArmBuildContract(context) : ""}
 ${mode === "edit" ? `
 EDIT RESPONSE CONTRACT (this contract overrides the full-project output contract below): Return a targeted patch in operations, NEVER a replacement project or a complete component/wire list. The server applies operations to a clone of currentProject and validates the complete result. Use only these minimal operations:
 - add_component: { type, component: { id, type, label, x, y, rotation, properties } }
@@ -4847,9 +4868,13 @@ function requestedPartCoverageIssues(value: GeneratedEnvelope, context: Generati
     if (!requestedBoards.includes(board.type)) issues.push(`project.components contains unrequested board type ${board.type}`);
   }
   const requestedCounts = requestedComponentCounts(context.prompt, context.components);
+  const robotArm = isRobotArmRequest(context.prompt);
   for (const [type, required] of requestedCounts) {
     const actualCount = components.filter(component => component.type === type).length;
     if (actualCount < required) issues.push(`project.components contains ${actualCount} ${type} components but the request requires ${required}`);
+    if (robotArm && (ROBOT_ARM_SERVO_TYPES as readonly string[]).includes(type) && actualCount > required) {
+      issues.push(`project.components contains ${actualCount} ${type} components but the robot-arm design requires exactly ${required}`);
+    }
   }
   issues.push(...preservedWiringIssues(value, currentProject, context.prompt));
   return [...new Set(issues)];

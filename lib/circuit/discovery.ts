@@ -1,6 +1,7 @@
 import { COMPONENT_CATALOG, componentMatchesSearch, simulationCapability, type ComponentDefinition } from "./catalog.ts";
 import { BOARD_IDS, isBoardType } from "./boards.ts";
 import { negatesPartName } from "./negation.ts";
+import { isRobotArmRequest } from "./robot-arm.ts";
 
 export type GenerationTarget = "simulation";
 const essentials = ["arduino-uno", "ground", "resistor", "led"];
@@ -89,9 +90,14 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
     const explicit = group.filter(id => explicitlyRequested.has(id));
     const exactExplicit = group.filter(id => {
       const part = COMPONENT_CATALOG[id];
-      return part
-        && !isPartNegated(prompt, part)
-        && [id, part.displayName].some(name => containsPhrase(requested, name));
+      if (!part || isPartNegated(prompt, part)) return false;
+      if (![id, part.displayName].some(name => containsPhrase(requested, name))) return false;
+      // "MG996R servos" / "SG90 servos" mention the generic word "servos" too;
+      // keep only the named specific variant unless the prompt separately asks
+      // for a generic/auxiliary servo instance.
+      if (id === "servo" && /\b(?:mg996r|sg90)\b/.test(normalizedPrompt)
+        && !/\b(?:generic|auxiliary|extra|additional|spare)\s+servos?\b/.test(normalizedPrompt)) return false;
+      return true;
     });
     const existing = group.filter(id => currentTypes.includes(id));
     // A user can explicitly request multiple sibling variants in one build
@@ -120,7 +126,7 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
   if (pixelVariant) explicitlyRequested.add(pixelVariant);
   keepVariants(pixelVariants, pixelVariant ? [pixelVariant] : []);
 
-  const robotArmPrompt = /\b(?:robot(?:ic)?\s+arm|manipulator)\b/.test(normalizedPrompt);
+  const robotArmPrompt = isRobotArmRequest(prompt);
   let servoVariant: string | undefined;
   if (containsPhrase(normalizedPrompt, "mg996r")) servoVariant = "mg996r-servo";
   else if (containsPhrase(normalizedPrompt, "sg90")) servoVariant = "sg90-servo";
@@ -282,6 +288,14 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
   if (/\blcd\b|\bdisplay\b/.test(normalizedPrompt) && !hasSpecificDisplay) ids.add("lcd-16x2");
   if (/button|mute/i.test(prompt)) ids.add("push-button");
   if (/temperature/i.test(normalizedPrompt) && ![...explicitlyRequested, ...currentTypes].some(id => ["bme280", "bme280-gy-bme-p280", "bmp280", "sht31-dis", "dht11", "dht22", "ds18b20", "ds18b20-waterproof", "ntc-thermistor-10k", "temperature-sensor"].includes(id))) ids.add("temperature-sensor");
+  if (robotArmPrompt) {
+    // A robot-arm request focuses on the board and servos (plus anything
+    // explicitly requested); do not pollute a 6-DOF arm with the generic
+    // LED/resistor/ground demo essentials.
+    const wantsLed = explicitlyRequested.has("led") || currentTypes.includes("led");
+    if (!wantsLed) ids.delete("led");
+    if (!wantsLed && !explicitlyRequested.has("resistor") && !currentTypes.includes("resistor")) ids.delete("resistor");
+  }
   return [...ids]
     .map(id => COMPONENT_CATALOG[id])
     // Keep types already present in an edited project available to validation

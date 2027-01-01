@@ -1,6 +1,12 @@
 import { isBoardType } from "../../../../lib/circuit/boards.ts";
 import type { ComponentDefinition } from "../../../../lib/circuit/catalog.ts";
 import { negatesPartName } from "../../../../lib/circuit/negation.ts";
+import {
+  isRobotArmRequest,
+  requestedRobotArmJointCount,
+  requestedRobotArmServoCount,
+  ROBOT_ARM_SERVO_TYPES,
+} from "../../../../lib/circuit/robot-arm.ts";
 
 const GENERIC_ALIASES = new Set([
   "sensor", "sensors", "pressure", "temperature", "humidity", "mux", "multiplexer",
@@ -136,6 +142,37 @@ export function requestedComponentCounts(prompt: string, definitions: readonly C
     && (/\b(?:(?:separate|external|regulated|bench)\s+)*(?:5v|5\s+v|five\s+volt)(?:\s+dc)?\s+(?:power\s+)?supply\b|\b(?:separate|external|bench)\s+(?:dc|regulated)\s+power\s+supply\b/.test(normalizedPrompt)
       || explicitStandaloneMotorSupply)) {
     counts.set("dc-supply", Math.max(counts.get("dc-supply") ?? 0, 1));
+  }
+
+  if (isRobotArmRequest(prompt)) {
+    const availableServoIds = definitions
+      .map(definition => definition.id)
+      .filter(id => (ROBOT_ARM_SERVO_TYPES as readonly string[]).includes(id));
+    const mentionedSpecific = availableServoIds.filter(id =>
+      id === "mg996r-servo" ? /\bmg996r\b/.test(normalizedPrompt)
+        : id === "sg90-servo" ? /\bsg90\b/.test(normalizedPrompt)
+          : false,
+    );
+    if (availableServoIds.length && mentionedSpecific.length <= 1) {
+      const explicitServoCount = requestedRobotArmServoCount(prompt);
+      const jointCount = requestedRobotArmJointCount(prompt);
+      if (explicitServoCount !== undefined) {
+        const chosen = mentionedSpecific.length
+          ? mentionedSpecific
+          : availableServoIds.includes("servo")
+            ? ["servo"]
+            : [availableServoIds[0]!];
+        for (const id of chosen) counts.set(id, explicitServoCount);
+      } else if (jointCount !== undefined) {
+        const existingServoCounts = availableServoIds.filter(id => (counts.get(id) ?? 0) > 0);
+        const targets = existingServoCounts.length
+          ? existingServoCounts
+          : availableServoIds.includes("servo")
+            ? ["servo"]
+            : [availableServoIds[0]!];
+        for (const id of targets) counts.set(id, jointCount);
+      }
+    }
   }
   return counts;
 }

@@ -182,7 +182,19 @@ REFERENCE 4-DOF DESKTOP ARM LAYOUT (use this concrete recipe unless the user ask
 - Elbow: joint origin [0, 0, upperArm.length], axis [0,1,0], limits [-10,140], home 90. Forearm: one "link" at [0,0,0], length 0.11-0.15, width 0.032-0.045, thickness 0.016-0.024, lighteningHoles true.
 - Wrist roll (4-DOF): joint origin [0, 0, forearm.length], axis [0,0,1], limits [-90,90], home 0. Wrist link: at most one small flange disc (radius <= 0.022, thickness <= 0.008, origin z = thickness/2) plus the gripper. Never add a large puck disc.
 - Gripper: one "gripper" part at the forearm/wrist end (origin [0,0,length] for 3-DOF, origin [0,0,flangeThickness or 0] on the wrist link for 4-DOF), fingerLength 0.055-0.070, width 0.050-0.062, opening 0.028-0.040. Jaws point along +Z. If the circuit supplies an extra servo beyond the arm joints (for example 5 servos on a 4-joint arm, or when the user asks for a gripper that opens and closes), bind it on the gripper part: "actuator": {"componentId": "<spare servo id>", "servoModel": "<model>", "closedAngleDeg": 0, "openAngleDeg": 180}. Otherwise omit actuator so the jaws stay fixed.
-- Pitfalls that make an arm look wrong: thin ruler-like links, a wide flat base with no turret/tower, a bracket floating above the turret disc, a shoulder pivot on the bracket's outer top edge instead of inside the ears, U-bracket ears rotated 90 degrees away from the pitch axis, oversized wrist discs, disconnected decorative parts, or links that do not meet at a common pivot.`;
+- Pitfalls that make an arm look wrong: thin ruler-like links, a wide flat base with no turret/tower, a bracket floating above the turret disc, a shoulder pivot on the bracket's outer top edge instead of inside the ears, U-bracket ears rotated 90 degrees away from the pitch axis, oversized wrist discs, disconnected decorative parts, or links that do not meet at a common pivot.
+
+REFERENCE 6-DOF INDUSTRIAL ARM LAYOUT (use this concrete recipe for a 5-6 DOF / 6-axis robot arm)
+- Proportions: reuse the 4-DOF grounded base deck, slewing turret disc, and rotated U-bracket shoulder clevis; shoulder pivot 0.11-0.14 m above ground; upper arm 0.13-0.16 m; forearm 0.11-0.14 m; wrist cluster 0.05-0.075 m. Keep every link a broad rounded beam (upper arm width 0.040-0.052, forearm width 0.032-0.042) with circular hub bosses at the joints.
+- Seven links and six revolute joints in one connected chain:
+  1. waist: parent base -> turret, origin [0, 0, baseTopZ], axis [0, 0, 1], limits [-90, 90], home 0.
+  2. shoulder: parent turret -> upper_arm, origin inside the U-bracket ears (discTop + bracketHeight * 0.72), axis [0, 1, 0], limits [-100, 100], home 0.
+  3. elbow: parent upper_arm -> forearm, origin [0, 0, upperArm.length], axis [0, 1, 0], limits [-10, 140], home 90.
+  4. wrist_roll: parent forearm -> wrist_roll, origin [0, 0, forearm.length], axis [0, 0, 1], limits [-180, 180], home 0. Wrist_roll link parts: one compact hub disc (radius 0.022-0.028, thickness 0.020-0.024, origin z = thickness/2) and a short spindle/link of length 0.020-0.028 rising from the hub so the next pivot sits on solid geometry.
+  5. wrist_pitch: parent wrist_roll -> wrist_pitch, origin at the top of the wrist_roll spindle (e.g. [0, 0, 0.026]), axis [0, 1, 0], limits [-90, 90], home 0. Wrist_pitch link parts: one compact hub disc (radius 0.016-0.020, thickness 0.020-0.024, origin z = thickness/2) and one short link (length 0.024-0.032, width 0.026-0.032, thickness 0.018-0.022) extending to the tool roll pivot.
+  6. tool_roll: parent wrist_pitch -> tool, origin [0, 0, wristPitchLink.length], axis [0, 0, 1], limits [-180, 180], home 0. Tool link parts: one small flange disc (radius 0.018-0.022, thickness 0.006-0.010, origin z = thickness/2) and one fixed gripper part (origin [0, 0, flangeThickness], fingerLength 0.050-0.062, width 0.048-0.058, opening 0.028-0.036) with NO actuator because all six supplied servos drive the six arm joints.
+- Bind the six supplied circuit servos to the six joints in order waist, shoulder, elbow, wrist_roll, wrist_pitch, tool_roll, each with offsetDeg = homeDeg - direction * 90 and the servoModel matching its circuit component type. Do not add a seventh joint or a spare gripper actuator.
+- Every child link's geometry must touch its own origin (0,0,0), wrist joints must sit on actual hub/spindle geometry (no floating wrist), and the root base must rest on the floor at z=0.`;
 
 export const ROBOT_STRUCTURE_GUIDANCE = `GEOMETRY AND PHYSICS CONVENTIONS
 - NON-NEGOTIABLE DESIGN RULES:
@@ -226,7 +238,7 @@ export const ROBOT_BINDING_GUIDANCE = `ACTUATOR BINDINGS
 - Joint IDs and link IDs are lowercase slugs (a-z, 0-9, underscore); component IDs keep their exact supplied case.`;
 
 export const ROBOT_GRIPPER_GUIDANCE = `DEFAULT GRIPPER RULE
-- Arm-like robots (robot arm, manipulator, 3/4-DOF arm, servo arm) include exactly one mechanical gripper part on the end link unless the request explicitly excludes a gripper ("no gripper", "without a gripper", "no claw").
+- Arm-like robots (robot arm, manipulator, 3-6 DOF arm, servo arm) include exactly one mechanical gripper part on the end link unless the request explicitly excludes a gripper ("no gripper", "without a gripper", "no claw").
 - When the request explicitly excludes a gripper, include zero gripper parts and do not add a gripper joint.
 - If the circuit provides one spare servo beyond the arm joints or the user explicitly asks for the gripper to open/close, bind that spare servo on the gripper part's "actuator" (closedAngleDeg 0, openAngleDeg 180). Never bind a servo that already drives a joint.
 - Pan-tilt mounts do not need a gripper unless the request asks for one. Never add more than one gripper part.`;
