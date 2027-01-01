@@ -30,6 +30,14 @@ const normalize = (value: string) => value.toLowerCase()
   .replace(/[^a-z0-9]+/g, " ").trim();
 const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+/** True for requests like "add potentiometers for each servo". */
+export function requestsPotentiometerPerServo(prompt: string): boolean {
+  const normalized = ` ${normalize(prompt)} `;
+  return /\b(?:potentiometers?|pots?)\b[^.]{0,70}\b(?:for\s+)?(?:each|every|all)\b[^.]{0,40}\bservos?\b/.test(normalized)
+    || /\b(?:each|every|all)\b[^.]{0,30}\bservos?\b[^.]{0,50}\b(?:potentiometers?|pots?)\b/.test(normalized)
+    || /\b(?:potentiometer|pot)\s+per\s+servo\b/.test(normalized);
+}
+
 function explicitlyRequestsLogicGate(componentId: string, prompt: string): boolean {
   const operator = LOGIC_GATE_OPERATORS[componentId];
   if (!operator) return true;
@@ -138,6 +146,10 @@ export function requestedComponentCounts(prompt: string, definitions: readonly C
   }
 
   const explicitStandaloneMotorSupply = /\b(?:(?:separate|external|regulated|bench|adjustable|dedicated)\s+){1,3}(?:(?:dc|motor|fan|actuator|power)\s+){0,3}(?:power\s+)?supply\b|\b(?:motor|fan|actuator)\s+(?:power\s+)?supply\b/.test(normalizedPrompt);
+  if (requestsPotentiometerPerServo(prompt)) {
+    const explicitServoCounts = counts.get("servo") ?? counts.get("sg90-servo") ?? counts.get("mg996r-servo");
+    if (explicitServoCounts && explicitServoCounts > 1) counts.set("potentiometer", Math.max(counts.get("potentiometer") ?? 0, explicitServoCounts));
+  }
   if (definitions.some(definition => definition.id === "dc-supply")
     && (/\b(?:(?:separate|external|regulated|bench)\s+)*(?:5v|5\s+v|five\s+volt)(?:\s+dc)?\s+(?:power\s+)?supply\b|\b(?:separate|external|bench)\s+(?:dc|regulated)\s+power\s+supply\b/.test(normalizedPrompt)
       || explicitStandaloneMotorSupply)) {

@@ -82,6 +82,19 @@ test("6-DOF robot-arm discovery keeps only relevant parts and selects named serv
   assert.ok(auxiliary.has("servo"), "an explicitly requested generic auxiliary servo stays discoverable beside SG90 joints");
 });
 
+test("editing an existing variant project keeps its servo variant in the selected catalog", () => {
+  for (const servoType of ["sg90-servo", "mg996r-servo"]) {
+    const selected = new Set(selectGenerationComponents(
+      "add potentiometers for each servo bruh",
+      "simulation",
+      ["arduino-uno", servoType, "ground"],
+    ).map(part => part.id));
+    assert.ok(selected.has(servoType), `existing ${servoType} must stay selectable during an edit`);
+    assert.ok(selected.has("potentiometer"), "requested potentiometers must be in the edit catalog");
+    assert.ok(selected.has("arduino-uno"));
+  }
+});
+
 test("negated servo and motor requests exclude all servo variants and motors", () => {
   for (const prompt of [
     "Create a robot-themed LED blinker with one LED and one resistor, with no servos or motors.",

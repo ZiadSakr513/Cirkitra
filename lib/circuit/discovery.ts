@@ -92,21 +92,23 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
       const part = COMPONENT_CATALOG[id];
       if (!part || isPartNegated(prompt, part)) return false;
       if (![id, part.displayName].some(name => containsPhrase(requested, name))) return false;
-      // "MG996R servos" / "SG90 servos" mention the generic word "servos" too;
-      // keep only the named specific variant unless the prompt separately asks
-      // for a generic/auxiliary servo instance.
-      if (id === "servo" && /\b(?:mg996r|sg90)\b/.test(normalizedPrompt)
-        && !/\b(?:generic|auxiliary|extra|additional|spare)\s+servos?\b/.test(normalizedPrompt)) return false;
+      // "MG996R servos" / "SG90 servos" (or an existing project that already
+      // uses those variants) mention the generic word "servos" too; keep only
+      // the named specific variant unless the prompt separately asks for a new
+      // generic/auxiliary servo instance.
+      const explicitlyRequestsGenericServo = /\b(?:generic|auxiliary|extra|additional|spare)\s+servos?\b/.test(normalizedPrompt)
+        || /\b(?:add|include|need|want|mount|attach)\s+(?:(?:a|an|one|two|three|four|five|six|seven|eight|\d+)\s+)?(?:separate\s+|generic\s+|extra\s+|auxiliary\s+)?servos?\b/.test(normalizedPrompt);
+      const existingSpecificServo = group.some(other => other !== "servo" && currentTypes.includes(other));
+      if (id === "servo" && (/\b(?:mg996r|sg90)\b/.test(normalizedPrompt) || existingSpecificServo)
+        && !explicitlyRequestsGenericServo) return false;
       return true;
     });
     const existing = group.filter(id => currentTypes.includes(id));
-    // A user can explicitly request multiple sibling variants in one build
-    // (for example an 8-pixel strip and a 24-pixel ring). Variant inference
-    // should disambiguate a single generic request, not erase other exact
-    // hardware names the request also contains.
-    const keep = exactExplicit.length > 1 ? exactExplicit
-      : preferred.length ? [...new Set([...preferred, ...exactExplicit])]
-        : exactExplicit.length ? exactExplicit : existing.length ? existing : explicit;
+    // Keep every variant already used by the current project (edits may refer
+    // to generic words like "servo" while the circuit actually uses SG90 or
+    // MG996R servos), plus explicitly requested or preferred variants.
+    const keep = [...new Set([...existing, ...preferred, ...exactExplicit])];
+    if (!keep.length) keep.push(...explicit);
     if (!keep.length) return;
     for (const id of group) if (!keep.includes(id)) ids.delete(id);
     keep.forEach(id => ids.add(id));

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test, { after } from "node:test";
 
 import { createDefaultBlinkProject } from "../../../../lib/circuit/default-project.ts";
-import { applyCircuitEditOperations, configureGenerationTestLimitsForTests, dualBmeMuxProgramGuidance, encoderThresholdProbeProjects, encoderValidationPositions, generationOutputTokenBudget, generationRepairInstructions, GEMINI_PROVIDER_CALL_TIMEOUT_MS, hasObservableButtonEffect, hasObservableButtonEffectAfterRelease, hasObservableEncoderEffect, includeRequiredSupportingParts, ledSeriesResistorIssues, maxDuration, namedBoardTypes, normalizeGeneratedConnectionTuple, normalizeSimulatorUartSketch, normalizeSimulatorUartToWiredPort, peripheralPinConflictIssues, renderedDisplayOutputIssues, repairConflictedKy040SignalConnections, repairConflictedNeoPixelDataBranch, repairMissingLedCurrentLimiters, repairMissingNeoPixelBegin, repairStrayCommaBeforeStatement, repairUniquePeripheralPinAssignments, repairUnwiredPeripheralSignalConnections, requestedButtonBehaviorComponents, requestedRotaryControlAction, requestedWs2812DataResistorIssues, resolveUniqueComponentReference, sensorThresholdBehaviorIssues, sensorThresholdContract, sensorThresholdOutputStates, simulateButtonScenario, simulateEncoderScenario, structuredIssueDiagnostics, validatedProgramReferenceGuidance, validatedWiringReferenceGuidance, POST } from "./implementation.ts";
+import { applyCircuitEditOperations, configureGenerationTestLimitsForTests, dualBmeMuxProgramGuidance, encoderThresholdProbeProjects, encoderValidationPositions, generationOutputTokenBudget, generationRepairInstructions, GEMINI_PROVIDER_CALL_TIMEOUT_MS, hasObservableButtonEffect, hasObservableButtonEffectAfterRelease, hasObservableEncoderEffect, includeRequiredSupportingParts, ledSeriesResistorIssues, maxDuration, namedBoardTypes, normalizeGeneratedConnectionTuple, normalizeSimulatorUartSketch, normalizeSimulatorUartToWiredPort, peripheralPinConflictIssues, renderedDisplayOutputIssues, repairConflictedKy040SignalConnections, repairConflictedNeoPixelDataBranch, repairMissingLedCurrentLimiters, repairMissingNeoPixelBegin, repairStrayCommaBeforeStatement, repairUniquePeripheralPinAssignments, repairUnwiredPeripheralSignalConnections, requestedButtonBehaviorComponents, requestedRotaryControlAction, requestedWs2812DataResistorIssues, resolveUniqueComponentReference, sensorThresholdBehaviorIssues, sensorThresholdContract, sensorThresholdOutputStates, simulateButtonScenario, simulateEncoderScenario, structuredIssueDiagnostics, upgradeBoardForPerServoPotentiometers, validatedProgramReferenceGuidance, validatedWiringReferenceGuidance, POST } from "./implementation.ts";
 import { configureAiUsageAdapterForTests, type AiUsageAdapter } from "../../../../lib/billing/ai-usage.ts";
 import { configureAiChatRateLimitAdapterForTests } from "../../../../lib/billing/ai-chat-rate-limit.ts";
 import { configureAiGenerationRateLimitAdapterForTests } from "../../../../lib/billing/ai-generation-rate-limit.ts";
@@ -4827,6 +4827,28 @@ test("streamed Build generates a circuit and a bound 3-DOF robot, reports robot 
   assert.equal(finalization.succeeded, true);
   assert.equal(finalization.inputTokens, 250, "circuit and robot prompt tokens are both accounted");
   assert.equal(finalization.outputTokens, 400, "circuit and robot output tokens are both accounted");
+});
+
+test("per-servo potentiometer edits upgrade an Uno to Mega when needed and leave smaller servo counts alone", () => {
+  const eightServos = {
+    board: "arduino-uno",
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Arduino Uno" },
+      ...Array.from({ length: 8 }, (_, index) => ({ id: `servo_${index + 1}`, type: "sg90-servo", label: `Servo ${index + 1}` })),
+    ],
+    connections: [
+      { id: "signal", from: { componentId: "servo_1", pin: "SIG" }, to: { componentId: "uno", pin: "D2" } },
+      { id: "gnd", from: { componentId: "servo_1", pin: "GND" }, to: { componentId: "uno", pin: "GND" } },
+    ],
+  };
+  const upgraded = upgradeBoardForPerServoPotentiometers(eightServos, "add potentiometers for each servo bruh", 8);
+  assert.ok(upgraded);
+  assert.match(upgraded.note, /Arduino Mega 2560/);
+  const board = (upgraded.project as { components: Array<{ id: string; type: string }>; board: string }).components.find(component => component.id === "uno")!;
+  assert.equal(board.type, "arduino-mega-2560");
+  assert.equal((upgraded.project as { board: string }).board, "arduino-mega-2560");
+  assert.equal(upgradeBoardForPerServoPotentiometers(eightServos, "add potentiometers for each servo bruh", 6), null);
+  assert.equal(upgradeBoardForPerServoPotentiometers(eightServos, "add potentiometers for each servo on the Arduino Uno", 8), null);
 });
 
 test("make a 6dof robot arm requests six servos, avoids LED demo parts, and binds a 6-DOF robot", async (context) => {

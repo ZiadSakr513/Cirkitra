@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { COMPONENT_CATALOG } from "../../../../lib/circuit/catalog.ts";
 import { selectGenerationComponents } from "../../../../lib/circuit/discovery.ts";
-import { requestedComponentCounts } from "./component-requirements.ts";
+import { requestedComponentCounts, requestsPotentiometerPerServo } from "./component-requirements.ts";
 
 const definitions = Object.values(COMPONENT_CATALOG);
 
@@ -146,6 +146,20 @@ test("does not mistake ordinary conjunctions for requested logic gates", () => {
   const counts = requestedComponentCounts(prompt, definitions);
   assert.equal(counts.has("logic-and"), false);
   assert.equal(counts.has("logic-or"), false);
+});
+
+test("detects potentiometer-per-servo requests without matching ordinary single-pot requests", () => {
+  for (const prompt of [
+    "add potentiometers for each servo bruh",
+    "Add one potentiometer for every servo.",
+    "wire a pot per servo",
+    "add pots for all servos",
+  ]) assert.equal(requestsPotentiometerPerServo(prompt), true, prompt);
+  for (const prompt of [
+    "add one potentiometer",
+    "add a potentiometer for the LCD contrast",
+    "make a 6dof robot arm",
+  ]) assert.equal(requestsPotentiometerPerServo(prompt), false, prompt);
 });
 
 test("counts logic gates when explicitly requested", () => {

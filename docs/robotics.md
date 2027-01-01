@@ -954,3 +954,18 @@ A generated 2-DOF pan-tilt mount looked broken: the head plate/block hovered bet
 - **Fixture:** `PAN_TILT_2DOF` head now carries the steel axle rod + two bearing caps (rendered like proper hub caps through both ears). Visual QA in `/lab/robot`: head visibly mounted on the axle between both ears, no floating block.
 - **Test:** `validate.test.ts` strips the head hub hardware from a pan-tilt clone and verifies validation re-adds the axle + two bearing caps with the right alignment/warning; fixture validation/probe tests still pass. Live `"make a 2dof pan tilt robot"` returns a "2-DOF Pan-Tilt Mount" with the axle and bearing caps present.
 - **Verification:** full suite **930 tests** pass, `tsc --noEmit`, `eslint`, and production build pass.
+
+### Per-servo potentiometer edits & board auto-upgrade (2027-01-01)
+
+Editing a robot project with **"add potentiometers for each servo bruh"** failed with `project.components[N].type is outside the selected simulation catalog` for eight existing servos. Root causes:
+
+- **Variant loss during edits:** `selectGenerationComponents` saw the generic word "servo" in the prompt and exact-matched generic `servo`, replacing the project's existing `sg90-servo`/`mg996r-servo` variants in the selected catalog; validation then rejected every existing specific servo component.
+- **No per-servo pot contract:** the prompt only required 1 potentiometer, so the model added 2 pots + an extra generic servo; and an 8-servo Uno circuit only has 6 analog inputs (A0-A5), so 8 pots cannot fit on an Uno.
+
+Fixes:
+
+- **`lib/circuit/discovery.ts`:** `keepVariants` now always keeps every variant already present in the current project alongside explicitly requested variants; generic `servo` is suppressed when the project already uses SG90/MG996R servos unless the prompt explicitly asks for a generic/auxiliary/extra servo.
+- **`component-requirements.ts`:** added `requestsPotentiometerPerServo` (`potentiometers/pots for each/every/all servo`, `pot per servo`) and per-servo count inference.
+- **`implementation.ts`:** per-servo-pot requests now require exactly one potentiometer per servo and keep the existing servo count unchanged; every pot SIG must wire to a distinct analog-capable board pin; a `set_program` update with `analogRead()` is required and validated. The create/edit prompt gets a `POTENTIOMETER-PER-SERVO CONTRACT`. When servo count exceeds the current board's analog inputs (e.g., 8 servos on an Uno), the edit/create flow automatically upgrades the controller to Arduino Mega 2560 (preserving wiring only when existing board pin IDs remain valid) and reports the upgrade in assumptions/warnings.
+- **Live verification:** created a headless 8-servo SG90 quadruped, then edited with `"add potentiometers for each servo bruh"`: response succeeded with board `arduino-mega-2560` (upgrade notice shown), 8 SG90 servos unchanged, 8 potentiometers wired to A0-A7, VCC/GND connected, and sketch updated with 8 `analogRead` calls mapped to all 8 `Servo.write` joints.
+- **Tests:** `component-requirements.test.ts`, `discovery.test.ts` (variant preservation during edits), and `route.test.ts` (Uno→Mega upgrade helper) added; full suite **933 tests** pass, `tsc --noEmit`, `eslint`, production build pass.
