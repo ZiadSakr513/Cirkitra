@@ -93,6 +93,30 @@ test("real MuJoCo probe and validation accept the pan-tilt, 3-DOF, and 4-DOF gri
   }
 });
 
+test("pan-tilt heads without pivot hardware receive a hub disc that bridges both bracket ears", async () => {
+  const floating = structuredClone(PAN_TILT_2DOF);
+  const head = floating.links.find((link) => link.id === "head")!;
+  head.parts = head.parts.filter((part) => !(part.kind === "disc" && Math.abs((part.rotationDeg ?? [0, 0, 0])[1]) > 45));
+  const result = await validateGeneratedRobot(floating, {
+    circuitProject: panTiltCircuit,
+    prompt: "Build a 2-DOF pan-tilt mount with two servos",
+    skipPhysicsProbe: true,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result.ok ? [] : result.issues));
+  if (!result.ok) return;
+  const headParts = result.robot.links.find((link) => link.id === "head")!.parts;
+  const caps = headParts.filter((part) =>
+    part.kind === "disc"
+    && JSON.stringify(part.rotationDeg) === JSON.stringify([0, 90, 0])
+    && (part.origin?.[0] ?? 0) * (part.origin?.[0] ?? 0) > 0.0009
+  );
+  assert.equal(caps.length, 2, "head has bearing caps on both outer ear faces");
+  assert.ok(caps.some((part) => (part.origin?.[0] ?? 0) < -0.03) && caps.some((part) => (part.origin?.[0] ?? 0) > 0.03));
+  const axle = headParts.find((part) => part.kind === "rod" && JSON.stringify(part.rotationDeg) === JSON.stringify([0, 90, 0]));
+  assert.ok(axle && axle.kind === "rod" && axle.length >= 0.064 * 1.04 - 0.01, "head has a steel axle rod spanning the bracket width");
+  assert.ok(result.warnings.some((warning) => /pivot axle and bearing caps.*head/.test(warning)), JSON.stringify(result.warnings));
+});
+
 test("actuated gripper binds a spare fifth servo while static grippers keep the four-servo contract", async () => {
   const robot = structuredClone(ARM_4DOF_GRIPPER);
   const wrist = robot.links.find((link) => link.id === "wrist")!;

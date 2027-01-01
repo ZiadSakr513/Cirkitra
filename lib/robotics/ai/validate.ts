@@ -712,6 +712,77 @@ function alignClevisBrackets(robot: RoboticsProject, warnings: string[]): void {
   }
 }
 
+function axisAlignedRotationDeg(axis: Vec3): Vec3 {
+  const length = Math.hypot(axis[0], axis[1], axis[2]);
+  if (!(length > 1e-9)) return [0, 0, 0];
+  const unit: Vec3 = [axis[0] / length, axis[1] / length, axis[2] / length];
+  const pitch = (Math.acos(Math.max(-1, Math.min(1, unit[2]))) * 180) / Math.PI;
+  const yaw = Math.abs(unit[0]) < 1e-9 && Math.abs(unit[1]) < 1e-9 ? 0 : (Math.atan2(unit[1], unit[0]) * 180) / Math.PI;
+  return [0, Number(pitch.toFixed(4)), Number(yaw.toFixed(4))];
+}
+
+/**
+ * A pan-tilt head that is only positioned between the bracket ears can look
+ * suspended in mid-air when no hub or trunnion reaches the ears. Generated
+ * pan-tilt models frequently omit that axle, so add a centered hub disc along
+ * the horizontal tilt axis; it visually locks the head into both bracket ears.
+ */
+function repairPanTiltPivotHardware(robot: RoboticsProject, warnings: string[]): void {
+  const linksById = new Map(robot.links.map((link) => [link.id, link]));
+  for (const joint of robot.joints) {
+    const parent = linksById.get(joint.parentLinkId);
+    const child = linksById.get(joint.childLinkId);
+    if (!parent || !child) continue;
+    const axisLength = Math.hypot(joint.axis[0], joint.axis[1], joint.axis[2]);
+    if (!(axisLength > 1e-9)) continue;
+    const axis: Vec3 = [joint.axis[0] / axisLength, joint.axis[1] / axisLength, joint.axis[2] / axisLength];
+    if (Math.abs(axis[2]) > 0.5) continue;
+    const bracket = parent.parts.find((part) => part.kind === "bracket" && part.style === "pan-tilt");
+    if (!bracket || bracket.kind !== "bracket") continue;
+    const bracketWidth = bracket.width ?? 0.07;
+    if (bracketWidth <= 0) continue;
+    const capOffsets = child.parts.flatMap((part) => {
+      if (part.kind !== "disc") return [];
+      const rotatedZ = mat3Vec(mat3FromEulerDeg(part.rotationDeg ?? [0, 0, 0]), [0, 0, 1]);
+      if (Math.abs(rotatedZ[0] * axis[0] + rotatedZ[1] * axis[1] + rotatedZ[2] * axis[2]) <= 0.95) return [];
+      const origin = part.origin ?? [0, 0, 0];
+      return [origin[0] * axis[0] + origin[1] * axis[1] + origin[2] * axis[2]];
+    });
+    const hasBothCaps = capOffsets.some((offset) => offset >= bracketWidth * 0.35)
+      && capOffsets.some((offset) => offset <= -bracketWidth * 0.35);
+    if (hasBothCaps) continue;
+    const height = bracket.height ?? 0.06;
+    const hubRadius = Number(Math.max(0.009, Math.min(0.015, height * 0.22)).toFixed(4));
+    const axleLength = Number((bracketWidth * 1.04).toFixed(4));
+    const axleRotation = axisAlignedRotationDeg(axis);
+    if (!child.parts.some((part) => part.kind === "rod" && Math.abs(part.length - axleLength) < 0.01)) {
+      child.parts.push({
+        kind: "rod",
+        length: axleLength,
+        radius: 0.006,
+        material: "steel",
+        origin: [Number((-axis[0] * axleLength / 2).toFixed(4)), Number((-axis[1] * axleLength / 2).toFixed(4)), Number((-axis[2] * axleLength / 2).toFixed(4))],
+        rotationDeg: axleRotation,
+      });
+    }
+    for (const sign of [-1, 1]) {
+      const existingCap = capOffsets.some((offset) => sign > 0 ? offset >= bracketWidth * 0.35 : offset <= -bracketWidth * 0.35);
+      if (existingCap) continue;
+      const distance = bracketWidth / 2 + 0.002;
+      child.parts.push({
+        kind: "disc",
+        radius: hubRadius,
+        thickness: 0.008,
+        holes: "center",
+        material: "steel",
+        origin: [Number((axis[0] * distance * sign).toFixed(4)), Number((axis[1] * distance * sign).toFixed(4)), Number((axis[2] * distance * sign).toFixed(4))],
+        rotationDeg: axleRotation,
+      });
+    }
+    warnings.push(`Added a pivot axle and bearing caps to link "${child.id}" spanning the pan-tilt bracket ears on "${parent.id}" so the head is visibly attached at joint "${joint.id}".`);
+  }
+}
+
 function aabbGap(a: Aabb, b: Aabb): number {
   let squared = 0;
   for (let axis = 0; axis < 3; axis += 1) {
@@ -982,6 +1053,7 @@ export async function validateGeneratedRobot(
   // deterministic mounting repairs so callers' raw robots stay untouched.
   const robot = structuredClone(parsed.data);
   alignClevisBrackets(robot, warnings);
+  repairPanTiltPivotHardware(robot, warnings);
   snapSmallJointGaps(robot, warnings);
   repairMobileWheelHeights(robot, warnings);
   repairVerticalPrismaticForce(robot, warnings);
