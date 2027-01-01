@@ -34,6 +34,8 @@ interface ProbeRuntime {
   mj_step(model: MjModel, data: MjData): void;
   mj_forward(model: MjModel, data: MjData): void;
   mj_resetDataKeyframe(model: MjModel, data: MjData, keyframe: number): void;
+  mj_name2id(model: MjModel, type: number, name: string): number;
+  mjtObj: { mjOBJ_BODY: { value: number } };
 }
 
 let mujocoRuntimePromise: Promise<ProbeRuntime> | null = null;
@@ -117,7 +119,15 @@ export async function probeRobotPhysics(robot: RoboticsProject): Promise<RobotPh
     // 1) Powered hold at home with the rated servo controller.
     runtime.mj_resetDataKeyframe(model, data, 0);
     runtime.mj_forward(model, data);
-    const holdSteps = 250;
+    const rootBody = metadata.bodies.find((body) => body.parentLinkId === null) ?? metadata.bodies[0];
+    const rootMuJoCoId = rootBody
+      ? runtime.mj_name2id(model, runtime.mjtObj.mjOBJ_BODY.value, rootBody.bodyName)
+      : -1;
+    const rootInitialZ = rootMuJoCoId >= 0 ? data!.xpos[rootMuJoCoId * 3 + 2] : 0;
+    const rootInitialQuat = rootMuJoCoId >= 0
+      ? [data!.xquat[rootMuJoCoId * 4], data!.xquat[rootMuJoCoId * 4 + 1], data!.xquat[rootMuJoCoId * 4 + 2], data!.xquat[rootMuJoCoId * 4 + 3]] as const
+      : [1, 0, 0, 0] as const;
+    const holdSteps = 500;
     for (let step = 0; step < holdSteps; step += 1) {
       for (const joint of metadata.joints) {
         const actuator = joint.actuator;
@@ -151,6 +161,34 @@ export async function probeRobotPhysics(robot: RoboticsProject): Promise<RobotPh
       }
     }
     if (!issues.length) checkLimits("powered hold", 0.08);
+
+    // Mobile robots must actually support their own weight with the rated
+    // servos. A valid home pose, limits, and finite state are not enough: an
+    // under-torqued quadruped can pass those checks while slowly collapsing
+    // onto its belly. Catch the drop/tilt here so the robot stage repairs the
+    // sizing instead of publishing a robot that falls on startup.
+    if (!issues.length && robot.mobile === true && rootMuJoCoId >= 0) {
+      const rootFinalZ = data!.xpos[rootMuJoCoId * 3 + 2];
+      const dropM = rootInitialZ - rootFinalZ;
+      const finalQuat = [
+        data!.xquat[rootMuJoCoId * 4],
+        data!.xquat[rootMuJoCoId * 4 + 1],
+        data!.xquat[rootMuJoCoId * 4 + 2],
+        data!.xquat[rootMuJoCoId * 4 + 3],
+      ] as const;
+      const initialTilt = 2 * Math.acos(Math.min(1, Math.abs(rootInitialQuat[0])));
+      const finalTilt = 2 * Math.acos(Math.min(1, Math.abs(finalQuat[0])));
+      const tiltDelta = Math.abs(finalTilt - initialTilt);
+      if (dropM > 0.03) {
+        issues.push(
+          `Mobile robot did not hold its home pose under rated servo torque: root link "${rootBody?.linkId ?? "root"}" dropped ${dropM.toFixed(3)} m after ${holdSteps} ms (limit 0.030 m). The ${metadata.totalMassKg.toFixed(2)} kg mechanism is too heavy for its servos: reduce chassis plate footprint/thickness and leg link lengths (for SG90 micro servos use the micro-quadruped recipe: 0.14x0.08x0.02 m plastic body, 0.055 m legs, ~0.4 kg total) or use higher-torque servos.`,
+        );
+      } else if (tiltDelta > 0.2) {
+        issues.push(
+          `Mobile robot did not hold its home pose under rated servo torque: root link "${rootBody?.linkId ?? "root"}" tilted ${tiltDelta.toFixed(2)} rad after ${holdSteps} ms (limit 0.20 rad). The ${metadata.totalMassKg.toFixed(2)} kg mechanism is too heavy or unbalanced for its servos; reduce part sizes/thicknesses/leg lengths or use higher-torque servos.`,
+        );
+      }
+    }
 
     // 2) Limp fall / collision stability.
     if (!issues.length) {

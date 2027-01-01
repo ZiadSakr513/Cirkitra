@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createRoboticsArmDemoProject } from "../demo-project.ts";
-import { ARM_3DOF } from "../fixtures.ts";
+import { ARM_3DOF, QUADRUPED_8DOF } from "../fixtures.ts";
 import { MATERIAL_IDS } from "../materials.ts";
 import { ROBOT_PART_KINDS } from "../schema.ts";
 import {
@@ -40,6 +40,8 @@ test("robot prompt covers the mechanical catalog, archetypes, bindings, gripper 
   assert.match(instruction, /all parts within one link must touch/i);
   assert.match(instruction, /width is the beam breadth along X/i);
   assert.match(instruction, /root link is fixed to the world and must rest on the floor z=0 within 0\.005 m/i);
+  assert.match(instruction, /Actuator torque sizing \(physics probe enforced\)/);
+  assert.match(instruction, /SG90 micro servos \(0\.18 N·m\)/);
   assert.match(instruction, /NO HEADS, EVER/);
   assert.match(instruction, /REFERENCES FIRST/);
   assert.match(instruction, /Quadrupeds, hexapods and all robots are headless/);
@@ -234,6 +236,27 @@ test("empty servo schema still compiles and user content carries design data as 
   assert.match(String(eightDofContent.armBindingRule), /Build exactly 8 actuated arm joints/);
   assert.match(String(eightDofContent.armBindingRule), /gripper MUST be static with NO actuator/i);
   assert.match(String(eightDofContent.armBindingRule), /never bind the same servo componentId to both a joint and a gripper/i);
+
+  const microQuadrupedCircuit = {
+    components: [
+      { id: "uno", type: "arduino-uno", label: "Arduino Uno" },
+      ...Array.from({ length: 8 }, (_, index) => ({ id: `servo_${index + 1}`, type: "sg90-servo", label: `Leg ${index + 1} servo` })),
+    ],
+  } as unknown as Parameters<typeof listCircuitServoComponents>[0];
+  const quadrupedContent = JSON.parse(buildRobotUserContent({
+    prompt: "make the robot move forward",
+    mode: "edit",
+    reason: "explicit-robot-edit",
+    gripperRequirement: "optional",
+    servoComponents: listCircuitServoComponents(microQuadrupedCircuit),
+    previousRobot: QUADRUPED_8DOF,
+    priorValidationIssues: ["Mobile robot did not hold its home pose under rated servo torque: root link \"body\" dropped 0.050 m; the 2.44 kg mechanism is too heavy for its servos."],
+  })) as Record<string, unknown>;
+  assert.match(String(quadrupedContent.quadrupedRule), /QUADRUPED SIZING RULE/);
+  assert.match(String(quadrupedContent.quadrupedRule), /0\.14,0\.08,0\.02/);
+  assert.match(String(quadrupedContent.quadrupedRule), /0\.055/);
+  assert.match(String(quadrupedContent.quadrupedRule), /SG90 micro servos/i);
+  assert.ok((quadrupedContent.priorRepairInstructions as string[]).some((line) => /Torque\/sizing repair/.test(line)));
 });
 
 test("repair instructions target each validation failure class", () => {
@@ -248,6 +271,11 @@ test("repair instructions target each validation failure class", () => {
 
   const geometry = robotRepairInstructions(["$.joints[1].origin is 0.090 m from the geometry of parent link \"turret\""]);
   assert.ok(geometry.some((line) => /Geometry repair:/.test(line)));
+
+  const torque = robotRepairInstructions([
+    "Mobile robot did not hold its home pose under rated servo torque: root link \"body\" dropped 0.050 m after 500 ms; the 2.44 kg mechanism is too heavy for its servos.",
+  ]);
+  assert.ok(torque.some((line) => /Torque\/sizing repair:/.test(line) && /micro-quadruped recipe/.test(line)));
 
   const structure = robotRepairInstructions(["Robot must have exactly one root link; found 2. Connect every link into one tree."]);
   assert.ok(structure.some((line) => /Structure repair:/.test(line)));

@@ -7,6 +7,11 @@ import {
   requestedRobotArmServoCount,
   ROBOT_ARM_SERVO_TYPES,
 } from "../../../../lib/circuit/robot-arm.ts";
+import {
+  isQuadrupedRequest,
+  requestedQuadrupedServoCount,
+  QUADRUPED_SERVO_TYPES,
+} from "../../../../lib/circuit/quadruped.ts";
 
 const GENERIC_ALIASES = new Set([
   "sensor", "sensors", "pressure", "temperature", "humidity", "mux", "multiplexer",
@@ -156,7 +161,33 @@ export function requestedComponentCounts(prompt: string, definitions: readonly C
     counts.set("dc-supply", Math.max(counts.get("dc-supply") ?? 0, 1));
   }
 
-  if (isRobotArmRequest(prompt)) {
+  if (isQuadrupedRequest(prompt)) {
+    const availableServoIds = definitions
+      .map(definition => definition.id)
+      .filter(id => (QUADRUPED_SERVO_TYPES as readonly string[]).includes(id));
+    const mentionedSpecific = availableServoIds.filter(id =>
+      id === "mg996r-servo" ? /\bmg996r\b/.test(normalizedPrompt)
+        : id === "sg90-servo" ? /\bsg90\b/.test(normalizedPrompt)
+          : false,
+    );
+    if (availableServoIds.length && mentionedSpecific.length <= 1) {
+      const servoCount = requestedQuadrupedServoCount(prompt);
+      const existingCounts = availableServoIds.filter(id => (counts.get(id) ?? 0) > 0);
+      const chosen = mentionedSpecific.length
+        ? mentionedSpecific
+        : existingCounts.length === 1
+          ? existingCounts
+          : availableServoIds.includes("servo")
+            ? ["servo"]
+            : [availableServoIds[0]!];
+      for (const id of availableServoIds) {
+        if (!chosen.includes(id)) counts.delete(id);
+      }
+      if (servoCount !== undefined) {
+        for (const id of chosen) counts.set(id, servoCount);
+      }
+    }
+  } else if (isRobotArmRequest(prompt)) {
     const availableServoIds = definitions
       .map(definition => definition.id)
       .filter(id => (ROBOT_ARM_SERVO_TYPES as readonly string[]).includes(id));

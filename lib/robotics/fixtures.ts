@@ -1383,6 +1383,124 @@ function buildQuadruped(): RoboticsProject {
 const QUADRUPED_8DOF: RoboticsProject = buildQuadruped();
 
 /**
+ * Lightweight SG90-compatible quadruped used as the torque-safe reference for
+ * generated micro quadrupeds. Same 8-DOF headless topology as QUADRUPED_8DOF
+ * but scaled down so eight 0.18 Nm SG90 servos can carry its ~0.4 kg mass.
+ */
+function buildMicroQuadruped(): RoboticsProject {
+  const legLength = 0.055;
+  const hipHomeDeg = 35;
+  const kneeHomeDeg = -70;
+  const footRadius = 0.006;
+  const hipZ = 2 * legLength * Math.cos((35 * Math.PI) / 180) + footRadius;
+  const bodyCenterZ = hipZ + 0.006;
+  const sensorHeight = 0.008;
+  const sensorTopZ = bodyCenterZ + 0.02 / 2 + sensorHeight / 2;
+  const corners: Array<[string, number, number]> = [
+    ["front_left", 0.05, 0.032],
+    ["front_right", 0.05, -0.032],
+    ["rear_left", -0.05, 0.032],
+    ["rear_right", -0.05, -0.032],
+  ];
+  const legs = corners.map(([tag, x, y]) => {
+    const upper: RoboticsProject["links"][number] = {
+      id: `upper_${tag}`,
+      name: `Upper leg ${tag}`,
+      parts: [{
+        kind: "link",
+        length: legLength,
+        width: 0.012,
+        thickness: 0.008,
+        lighteningHoles: false,
+        material: "plastic",
+        rotationDeg: [180, 0, 0],
+      }],
+    };
+    const lower: RoboticsProject["links"][number] = {
+      id: `lower_${tag}`,
+      name: `Lower leg ${tag}`,
+      parts: [
+        {
+          kind: "link",
+          length: legLength,
+          width: 0.010,
+          thickness: 0.007,
+          lighteningHoles: false,
+          material: "plastic",
+          rotationDeg: [180, 0, 0],
+        },
+        {
+          kind: "fastener",
+          style: "foot",
+          radius: footRadius,
+          length: 0.006,
+          material: "rubber",
+          origin: [0, 0, -legLength],
+        },
+      ],
+    };
+    const hip: RoboticsProject["joints"][number] = {
+      id: `hip_${tag}`,
+      name: `Hip ${tag}`,
+      type: "revolute",
+      parentLinkId: "body",
+      childLinkId: `upper_${tag}`,
+      origin: [x, y, Number(hipZ.toFixed(4))],
+      axis: [0, 1, 0],
+      limits: { minDeg: -70, maxDeg: 70 },
+      homeDeg: hipHomeDeg,
+      actuator: { componentId: `servo_hip_${tag}`, direction: 1, offsetDeg: hipHomeDeg - 90, servoModel: "sg90" },
+    };
+    const knee: RoboticsProject["joints"][number] = {
+      id: `knee_${tag}`,
+      name: `Knee ${tag}`,
+      type: "revolute",
+      parentLinkId: `upper_${tag}`,
+      childLinkId: `lower_${tag}`,
+      origin: [0, 0, -legLength],
+      axis: [0, 1, 0],
+      limits: { minDeg: -130, maxDeg: 5 },
+      homeDeg: kneeHomeDeg,
+      actuator: { componentId: `servo_knee_${tag}`, direction: 1, offsetDeg: kneeHomeDeg - 90, servoModel: "sg90" },
+    };
+    return { upper, lower, hip, knee };
+  });
+  return {
+    schemaVersion: ROBOTICS_SCHEMA_VERSION,
+    name: "Micro Quadruped 8-DOF (SG90)",
+    mobile: true,
+    links: [
+      {
+        id: "body",
+        name: "Micro quadruped body",
+        parts: [
+          {
+            kind: "plate",
+            size: [0.14, 0.08, 0.02],
+            cornerRadius: 0.012,
+            holes: "corners",
+            material: "plastic",
+            origin: [0, 0, Number(bodyCenterZ.toFixed(4))],
+          },
+          {
+            kind: "plate",
+            size: [0.05, 0.03, sensorHeight],
+            cornerRadius: 0.003,
+            holes: "none",
+            material: "aluminum",
+            origin: [0.035, 0, Number(sensorTopZ.toFixed(4))],
+          },
+        ],
+      },
+      ...legs.flatMap((leg) => [leg.upper, leg.lower]),
+    ],
+    joints: legs.flatMap((leg) => [leg.hip, leg.knee]),
+  };
+}
+
+const QUADRUPED_MICRO_8DOF: RoboticsProject = buildMicroQuadruped();
+
+/**
  * Phase 9C proof fixture: three-finger articulated hand (three fingers at
  * 120 degrees, each with proximal and distal hinge joints) on a vertical
  * test-stand lift, grasping a rubber ball prop.
@@ -2066,6 +2184,7 @@ export {
   MOBILE_MANIPULATOR,
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
+  QUADRUPED_MICRO_8DOF,
   ROBOT_HAND_3FINGER,
   DELTA_3DOF,
   HEXAPOD_12DOF,

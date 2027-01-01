@@ -10,6 +10,7 @@ import {
   validateGeneratedRobot,
   type RobotProbe,
 } from "./validate.ts";
+import { QUADRUPED_8DOF, QUADRUPED_MICRO_8DOF } from "../fixtures.ts";
 
 function circuitFrom(servos: Array<[id: string, type: string]>): CircuitProject {
   return {
@@ -74,7 +75,7 @@ function removeGripper(robot: RoboticsProject): void {
 test("real MuJoCo probe and validation accept the pan-tilt, 3-DOF, and 4-DOF gripper fixtures", async () => {
   const panTiltProbe = await probeRobotPhysics(PAN_TILT_2DOF);
   assert.equal(panTiltProbe.ok, true, JSON.stringify(panTiltProbe.issues));
-  assert.equal(panTiltProbe.steps, 400);
+  assert.equal(panTiltProbe.steps, 650);
   assert.deepEqual(panTiltProbe.issues, []);
 
   for (const [robot, circuitProject, prompt] of [
@@ -91,6 +92,41 @@ test("real MuJoCo probe and validation accept the pan-tilt, 3-DOF, and 4-DOF gri
       assert.deepEqual(result.issues, []);
     }
   }
+});
+
+const quadrupedMicroCircuit = circuitFrom([
+  ["servo_hip_front_left", "sg90-servo"],
+  ["servo_knee_front_left", "sg90-servo"],
+  ["servo_hip_front_right", "sg90-servo"],
+  ["servo_knee_front_right", "sg90-servo"],
+  ["servo_hip_rear_left", "sg90-servo"],
+  ["servo_knee_rear_left", "sg90-servo"],
+  ["servo_hip_rear_right", "sg90-servo"],
+  ["servo_knee_rear_right", "sg90-servo"],
+]);
+
+test("powered home hold rejects an under-torqued SG90 quadruped and accepts the micro quadruped", async () => {
+  const heavy = structuredClone(QUADRUPED_8DOF);
+  for (const joint of heavy.joints) {
+    if (joint.actuator) joint.actuator.servoModel = "sg90";
+  }
+  const heavyProbe = await probeRobotPhysics(heavy);
+  assert.equal(heavyProbe.ok, false, "the large 2.4 kg body collapses SG90 servos");
+  assert.ok(heavyProbe.issues.some((issue) => /did not hold its home pose.*too heavy for its servos/i.test(issue)), JSON.stringify(heavyProbe.issues));
+  const heavyValidation = await validateGeneratedRobot(heavy, {
+    circuitProject: quadrupedMicroCircuit,
+    prompt: "Make a headless quadruped robot with 8 SG90 servos.",
+  });
+  assert.equal(heavyValidation.ok, false);
+  assert.ok(heavyValidation.issues.some((issue) => /too heavy for its servos/i.test(issue)), JSON.stringify(heavyValidation.issues));
+
+  const micro = structuredClone(QUADRUPED_MICRO_8DOF);
+  const microValidation = await validateGeneratedRobot(micro, {
+    circuitProject: quadrupedMicroCircuit,
+    prompt: "Make a headless quadruped robot with 8 SG90 servos and make it walk forward.",
+  });
+  assert.equal(microValidation.ok, true, microValidation.ok ? "" : JSON.stringify(microValidation.issues));
+  if (microValidation.ok) assert.equal(microValidation.robot.name, "Micro Quadruped 8-DOF (SG90)");
 });
 
 test("pan-tilt heads without pivot hardware receive a hub disc that bridges both bracket ears", async () => {

@@ -45,6 +45,8 @@ export interface RobotGenerationOptions {
   motorComponents?: readonly RobotMotorComponent[];
   stepperComponents?: readonly RobotStepperComponent[];
   previousRobot?: RoboticsProject;
+  /** Validation failures from the kept robot so the first edit request already repairs them. */
+  priorValidationIssues?: string[];
   provider: RobotJsonProvider;
   probe?: RobotProbe;
   skipPhysicsProbe?: boolean;
@@ -125,6 +127,9 @@ export async function generateRobotForCircuit(options: RobotGenerationOptions): 
     ...(options.motorComponents ? { motorComponents: options.motorComponents } : {}),
     ...(options.stepperComponents ? { stepperComponents: options.stepperComponents } : {}),
     ...(options.previousRobot ? { previousRobot: options.previousRobot } : {}),
+    ...(options.priorValidationIssues && options.priorValidationIssues.length > 0
+      ? { priorValidationIssues: options.priorValidationIssues.slice(0, 30) }
+      : {}),
   };
   let userContent = buildRobotUserContent(baseContent);
   let rejectedResponse = "";

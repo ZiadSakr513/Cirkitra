@@ -162,6 +162,24 @@ test("detects potentiometer-per-servo requests without matching ordinary single-
   ]) assert.equal(requestsPotentiometerPerServo(prompt), false, prompt);
 });
 
+test("quadruped robot builds default to eight servos and keep unrelated demo parts out", () => {
+  const walk = requestedComponentCounts("make a quadruped robot that walks forward", definitions);
+  assert.deepEqual([...walk.entries()], [["servo", 8]]);
+  const selected = selectGenerationComponents("make a quadruped robot that walks forward", "simulation").map((part) => part.id);
+  assert.ok(selected.includes("servo"));
+  assert.ok(selected.includes("arduino-uno"));
+  assert.equal(selected.includes("led"), false);
+  assert.equal(selected.includes("resistor"), false);
+  assert.equal(selected.includes("bh1750-sen0097"), false);
+
+  const micro = requestedComponentCounts("make a headless quadruped robot with 8 sg90 servos and make it walk forward", definitions);
+  assert.deepEqual([...micro.entries()], [["sg90-servo", 8]]);
+  const microSelected = selectGenerationComponents("make a headless quadruped robot with 8 sg90 servos and make it walk forward", "simulation").map((part) => part.id);
+  assert.ok(microSelected.includes("sg90-servo"));
+  assert.equal(microSelected.includes("servo"), false);
+  assert.equal(microSelected.includes("led"), false);
+});
+
 test("counts logic gates when explicitly requested", () => {
   const counts = requestedComponentCounts("Add an AND gate and one OR gate to combine the two sensor inputs.", definitions);
   assert.equal(counts.get("logic-and"), 1);

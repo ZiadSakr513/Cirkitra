@@ -4,7 +4,7 @@ import test from "node:test";
 import type { CircuitProject } from "../../circuit/types.ts";
 import { createDefaultBlinkProject } from "../../circuit/default-project.ts";
 import { createRoboticsArmDemoProject } from "../demo-project.ts";
-import { ARM_3DOF, ROVER_2WD } from "../fixtures.ts";
+import { ARM_3DOF, QUADRUPED_8DOF, ROVER_2WD } from "../fixtures.ts";
 import { buildRobotOutputSchema } from "./design.ts";
 import {
   decideRoboticsStage,
@@ -143,6 +143,18 @@ test("DC-motor-only rover circuits generate robots and expose dc-motor actuator 
     schema.properties.robot.properties.joints.items.properties.actuator.properties.componentId.enum,
     ["left_motor", "right_motor"],
   );
+});
+
+test("forward-walk commands edit the existing quadruped robot", () => {
+  const circuit = armCircuitWithoutRobot();
+  const currentProject = { ...circuit, robotics: structuredClone(QUADRUPED_8DOF) };
+  for (const prompt of ["make the robot move forward", "walk forward", "make it walk forward", "make the quadruped walk"]) {
+    assert.equal(explicitlyRequestsRobotEdit(prompt), true, prompt);
+    const decision = decideRoboticsStage({ prompt, mode: "edit", circuitProject: circuit, currentProject });
+    assert.equal(decision.action, "edit", prompt);
+    assert.equal(decision.reason, "explicit-robot-edit", prompt);
+    assert.deepEqual(decision.previousRobot, QUADRUPED_8DOF, prompt);
+  }
 });
 
 test("unrelated edits keep the previous robot and control-only edits do not trigger regeneration", () => {

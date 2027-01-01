@@ -14,7 +14,7 @@ import { ArduinoSimulator } from "../../../../lib/simulator/index.ts";
 import { MultiBoardSimulator } from "../../../../lib/simulator/index.ts";
 import { validationCandidateWithBoardPrograms } from "./implementation.ts";
 import { createRoboticsArmDemoProject, ROBOTICS_ARM_DEMO_SKETCH } from "../../../../lib/robotics/demo-project.ts";
-import { ARM_3DOF, ARM_6DOF, PAN_TILT_2DOF } from "../../../../lib/robotics/fixtures.ts";
+import { ARM_3DOF, ARM_6DOF, PAN_TILT_2DOF, QUADRUPED_8DOF, QUADRUPED_MICRO_8DOF } from "../../../../lib/robotics/fixtures.ts";
 
 let testReservationId = 0;
 let testAiReservations = 0;
@@ -4753,6 +4753,104 @@ function parseGenerationBody(init?: RequestInit): Record<string, unknown> {
   return JSON.parse(body.contents?.[0]?.parts?.[0]?.text ?? "{}") as Record<string, unknown>;
 }
 
+const QUADRUPED_PIN_BY_COMPONENT: Record<string, string> = {
+  servo_hip_front_left: "D2",
+  servo_hip_front_right: "D3",
+  servo_hip_rear_left: "D4",
+  servo_hip_rear_right: "D5",
+  servo_knee_front_left: "D9",
+  servo_knee_front_right: "D10",
+  servo_knee_rear_left: "D11",
+  servo_knee_rear_right: "D12",
+};
+
+const BAD_QUADRUPED_MODEL_SKETCH = `#include <Servo.h>
+
+Servo hipFL;
+Servo kneeFL;
+Servo hipFR;
+Servo kneeFR;
+Servo hipBL;
+Servo kneeBL;
+Servo hipBR;
+Servo kneeBR;
+
+void setup() {
+  hipFL.attach(2);
+  hipFR.attach(3);
+  hipBL.attach(4);
+  hipBR.attach(5);
+  kneeFL.attach(9);
+  kneeFR.attach(10);
+  kneeBL.attach(11);
+  kneeBR.attach(12);
+}
+
+void loop() {
+  hipFL.write(75);
+  hipFR.write(105);
+  hipBL.write(105);
+  hipBR.write(75);
+  kneeFL.write(70);
+  kneeFR.write(110);
+  kneeBL.write(110);
+  kneeBR.write(70);
+  delay(300);
+  hipFL.write(105);
+  hipFR.write(75);
+  hipBL.write(75);
+  hipBR.write(105);
+  kneeFL.write(110);
+  kneeFR.write(70);
+  kneeBL.write(70);
+  kneeBR.write(110);
+  delay(300);
+}
+`;
+
+function sg90QuadrupedCircuit(robot: typeof QUADRUPED_8DOF, code: string) {
+  const actuatorIds = robot.joints.map((joint) => joint.actuator!.componentId);
+  const components = [
+    { id: "uno", type: "arduino-uno", label: "Arduino Uno", x: 0, y: 0 },
+    ...actuatorIds.map((id, index) => ({
+      id,
+      type: "sg90-servo",
+      label: `${id} servo`,
+      x: 100 + index * 20,
+      y: 100,
+      properties: { angle: 90 },
+    })),
+  ];
+  const connections: Array<{ id: string; from: { componentId: string; pin: string }; to: { componentId: string; pin: string }; color?: string }> = [];
+  let wireIndex = 1;
+  for (const id of actuatorIds) {
+    const signalPin = QUADRUPED_PIN_BY_COMPONENT[id];
+    assert.ok(signalPin, `pin for ${id}`);
+    connections.push({ id: `wire_${wireIndex++}`, from: { componentId: "uno", pin: signalPin }, to: { componentId: id, pin: "SIG" } });
+    connections.push({ id: `wire_${wireIndex++}`, from: { componentId: "uno", pin: "5V" }, to: { componentId: id, pin: "VCC" } });
+    connections.push({ id: `wire_${wireIndex++}`, from: { componentId: "uno", pin: wireIndex % 2 === 0 ? "GND" : "GND2" }, to: { componentId: id, pin: "GND" } });
+  }
+  return {
+    schemaVersion: 1,
+    id: "sg90-quadruped-test",
+    name: "Quadruped Robot",
+    description: "Headless quadruped robot with eight SG90 servos.",
+    board: "arduino-uno",
+    components,
+    connections,
+    code,
+    robotics: robot,
+  } as unknown as ReturnType<typeof createRoboticsArmDemoProject>;
+}
+
+function heavySg90QuadrupedRobot() {
+  const robot = structuredClone(QUADRUPED_8DOF);
+  for (const joint of robot.joints) {
+    if (joint.actuator) joint.actuator.servoModel = "sg90";
+  }
+  return robot;
+}
+
 const ROBOT_PROMPT_SUPPLY = "Create a 3-DOF robot arm with three MG996R servos, three potentiometers, and a 5V power supply.";
 
 test("streamed Build generates a circuit and a bound 3-DOF robot, reports robot progress, and accounts for both provider stages", async (context) => {
@@ -4849,6 +4947,104 @@ test("per-servo potentiometer edits upgrade an Uno to Mega when needed and leave
   assert.equal((upgraded.project as { board: string }).board, "arduino-mega-2560");
   assert.equal(upgradeBoardForPerServoPotentiometers(eightServos, "add potentiometers for each servo bruh", 6), null);
   assert.equal(upgradeBoardForPerServoPotentiometers(eightServos, "add potentiometers for each servo on the Arduino Uno", 8), null);
+});
+
+test("a forward-walk edit upgrades a heavy SG90 quadruped robot and installs a physics-tested walk sketch", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  const currentProject = sg90QuadrupedCircuit(heavySg90QuadrupedRobot(), BAD_QUADRUPED_MODEL_SKETCH);
+  let circuitCalls = 0;
+  const robotRequests: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (_input, init) => {
+    if (isRobotDesignRequest(init)) {
+      robotRequests.push(parseGenerationBody(init));
+      return modelResponse(JSON.stringify({
+        robot: structuredClone(QUADRUPED_MICRO_8DOF),
+        explanation: "Lightweight SG90-compatible micro quadruped.",
+        warnings: [],
+      }));
+    }
+    circuitCalls += 1;
+    return modelResponse(JSON.stringify({
+      operations: [{ type: "set_program", boardId: "uno", code: BAD_QUADRUPED_MODEL_SKETCH }],
+      explanation: "Updated the walk cycle.",
+      assumptions: [],
+      warnings: [],
+    }));
+  };
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      prompt: "make the robot move forward",
+      currentProject,
+      generationModeOverride: "edit",
+    }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(circuitCalls, 1);
+  assert.equal(robotRequests.length, 1);
+  const priorIssues = robotRequests[0]!.priorValidationIssues as string[] | undefined;
+  assert.ok(priorIssues?.some((issue) => /did not hold its home pose|too heavy for its servos/i.test(issue)), JSON.stringify(robotRequests[0]));
+  assert.ok(Array.isArray(robotRequests[0]!.priorRepairInstructions) && (robotRequests[0]!.priorRepairInstructions as string[]).some((line) => /Torque\/sizing repair/.test(line)));
+  assert.deepEqual(body.project.robotics, QUADRUPED_MICRO_8DOF);
+  assert.equal(body.project.components.filter((component: { type: string }) => component.type === "sg90-servo").length, 8);
+  assert.notEqual(body.project.code, BAD_QUADRUPED_MODEL_SKETCH, "the weak two-pose model sketch is replaced");
+  assert.equal((body.project.code.match(/\.write\(/g) ?? []).length, 16 * 8);
+  assert.ok((body.project.code.match(/delay\(20\);/g) ?? []).length === 16);
+  assert.equal((body.project.code.match(/\.attach\(/g) ?? []).length, 8);
+  assert.ok(body.assumptions.some((assumption: string) => /walk cycle/i.test(assumption)));
+});
+
+test("a forward-walk edit on a valid micro quadruped skips robot redesign and installs the tested gait", async (context) => {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  context.after(() => {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = originalKey;
+  });
+  process.env.GEMINI_API_KEY = "test-secret";
+  const microRobot = structuredClone(QUADRUPED_MICRO_8DOF);
+  const currentProject = sg90QuadrupedCircuit(microRobot, BAD_QUADRUPED_MODEL_SKETCH);
+  let circuitCalls = 0;
+  let robotCalls = 0;
+  globalThis.fetch = async (_input, init) => {
+    if (isRobotDesignRequest(init)) {
+      robotCalls += 1;
+      return modelResponse(JSON.stringify({ robot: microRobot, explanation: "unused", warnings: [] }));
+    }
+    circuitCalls += 1;
+    return modelResponse(JSON.stringify({
+      operations: [{ type: "set_program", boardId: "uno", code: BAD_QUADRUPED_MODEL_SKETCH }],
+      explanation: "Updated the walk cycle.",
+      assumptions: [],
+      warnings: [],
+    }));
+  };
+  const response = await POST(new Request("http://localhost/api/ai/generate", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      prompt: "make it walk forward",
+      currentProject,
+      generationModeOverride: "edit",
+    }),
+  }));
+  const body = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(body));
+  assert.equal(circuitCalls, 1);
+  assert.equal(robotCalls, 0, "an already-valid quadruped does not need robot regeneration");
+  assert.deepEqual(body.project.robotics, microRobot);
+  assert.notEqual(body.project.code, BAD_QUADRUPED_MODEL_SKETCH);
+  assert.equal((body.project.code.match(/\.write\(/g) ?? []).length, 16 * 8);
 });
 
 test("make a 6dof robot arm requests six servos, avoids LED demo parts, and binds a 6-DOF robot", async (context) => {

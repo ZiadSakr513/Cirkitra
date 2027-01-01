@@ -1,5 +1,6 @@
 import type { CircuitProject } from "../../circuit/types.ts";
 import { isServoComponentType, isStepperComponentType } from "../bindings.ts";
+import { requestsForwardLocomotion } from "../quadruped-gait.ts";
 import {
   safeParseRoboticsProject,
   type RoboticsProject,
@@ -141,6 +142,7 @@ const GEOMETRY_CHANGE = "(?:longer|shorter|taller|wider|heavier|lighter|bigger|s
 
 /** True when the request changes the robot's mechanics/configuration rather than just circuit wiring. */
 export function explicitlyRequestsRobotEdit(prompt: string): boolean {
+  if (requestsForwardLocomotion(prompt)) return true;
   if (explicitlyExcludesGripper(prompt) || explicitlyRequestsGripper(prompt)) return true;
   if (/\b(?:dof|degrees?\s+of\s+freedom)\b/i.test(prompt)) return true;
   if (new RegExp(`\\b(?:${ARM_OR_MECHANISM})\\b[^.]{0,90}\\b(?:${GEOMETRY_CHANGE})\\b`, "i").test(prompt)) return true;

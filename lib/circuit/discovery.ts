@@ -2,6 +2,7 @@ import { COMPONENT_CATALOG, componentMatchesSearch, simulationCapability, type C
 import { BOARD_IDS, isBoardType } from "./boards.ts";
 import { negatesPartName } from "./negation.ts";
 import { isRobotArmRequest } from "./robot-arm.ts";
+import { isQuadrupedRequest } from "./quadruped.ts";
 
 export type GenerationTarget = "simulation";
 const essentials = ["arduino-uno", "ground", "resistor", "led"];
@@ -129,10 +130,12 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
   keepVariants(pixelVariants, pixelVariant ? [pixelVariant] : []);
 
   const robotArmPrompt = isRobotArmRequest(prompt);
+  const quadrupedPrompt = isQuadrupedRequest(prompt);
+  const robotMechanismPrompt = robotArmPrompt || quadrupedPrompt;
   let servoVariant: string | undefined;
   if (containsPhrase(normalizedPrompt, "mg996r")) servoVariant = "mg996r-servo";
   else if (containsPhrase(normalizedPrompt, "sg90")) servoVariant = "sg90-servo";
-  else if (robotArmPrompt && !servoVariants.some(id => currentTypes.includes(id))) servoVariant = "servo";
+  else if (robotMechanismPrompt && !servoVariants.some(id => currentTypes.includes(id))) servoVariant = "servo";
   if (servoVariant) explicitlyRequested.add(servoVariant);
   keepVariants(servoVariants, servoVariant ? [servoVariant] : []);
 
@@ -290,9 +293,9 @@ export function selectGenerationComponents(prompt: string, target: GenerationTar
   if (/\blcd\b|\bdisplay\b/.test(normalizedPrompt) && !hasSpecificDisplay) ids.add("lcd-16x2");
   if (/button|mute/i.test(prompt)) ids.add("push-button");
   if (/temperature/i.test(normalizedPrompt) && ![...explicitlyRequested, ...currentTypes].some(id => ["bme280", "bme280-gy-bme-p280", "bmp280", "sht31-dis", "dht11", "dht22", "ds18b20", "ds18b20-waterproof", "ntc-thermistor-10k", "temperature-sensor"].includes(id))) ids.add("temperature-sensor");
-  if (robotArmPrompt) {
-    // A robot-arm request focuses on the board and servos (plus anything
-    // explicitly requested); do not pollute a 6-DOF arm with the generic
+  if (robotMechanismPrompt) {
+    // Robot arm/quadruped requests focus on the board and servos (plus
+    // anything explicitly requested); do not pollute them with generic
     // LED/resistor/ground demo essentials.
     const wantsLed = explicitlyRequested.has("led") || currentTypes.includes("led");
     if (!wantsLed) ids.delete("led");
