@@ -247,30 +247,47 @@ export default function RobotFixturePreview() {
     const at = (ms: number, action: () => void) => {
       timersRef.current.push(setTimeout(action, ms));
     };
-    const tags = ["front_left", "front_right", "mid_left", "mid_right", "rear_left", "rear_right"] as const;
-    const tripods = [
-      ["front_left", "mid_right", "rear_left"],
-      ["front_right", "mid_left", "rear_right"],
-    ] as const;
-    const drivesFor = (lifted: readonly string[]): Record<string, PreviewDrive> => {
-      const liftedSet = new Set(lifted);
+    const tripodA = ["front_left", "mid_right", "rear_left"] as const;
+    const tripodB = ["front_right", "mid_left", "rear_right"] as const;
+    // Front/back hip and matching knee angles keep the planted tripod feet at
+    // floor height through each sweep; the lifted tripod swings forward.
+    const frontHip = 22;
+    const backHip = 42;
+    const frontKnee = -67;
+    const backKnee = -68;
+    const liftKnee = -95;
+    const pose = (a: [number, number], b: [number, number]): Record<string, PreviewDrive> => {
       const drives: Record<string, PreviewDrive> = {};
-      for (const tag of tags) {
-        drives[`hip_${tag}`] = { targetDeg: 35, enabled: true };
-        drives[`knee_${tag}`] = { targetDeg: liftedSet.has(tag) ? -95 : -70, enabled: true };
+      for (const tag of tripodA) {
+        drives[`hip_${tag}`] = { targetDeg: a[0], enabled: true };
+        drives[`knee_${tag}`] = { targetDeg: a[1], enabled: true };
+      }
+      for (const tag of tripodB) {
+        drives[`hip_${tag}`] = { targetDeg: b[0], enabled: true };
+        drives[`knee_${tag}`] = { targetDeg: b[1], enabled: true };
       }
       return drives;
     };
-    setGraspDrives(drivesFor([]));
-    let t = 300;
-    for (let cycle = 0; cycle < 2; cycle += 1) {
-      for (const tripod of tripods) {
-        at(t, () => setGraspDrives(drivesFor(tripod)));
-        t += 500;
-        at(t, () => setGraspDrives(drivesFor([])));
-        t += 250;
-      }
-    }
+    const homePose: [number, number] = [35, -70];
+    setGraspDrives(pose(homePose, homePose));
+    let t = 150;
+    const schedule = (durationMs: number, a: [number, number], b: [number, number]) => {
+      at(t, () => setGraspDrives(pose(a, b)));
+      t += durationMs;
+    };
+    // Two alternating-tripod stride cycles walk the chassis forward (+X).
+    schedule(800, [frontHip, liftKnee], [backHip, backKnee]);
+    schedule(200, [frontHip, frontKnee], [backHip, backKnee]);
+    schedule(250, [frontHip, frontKnee], [backHip, liftKnee]);
+    schedule(800, [backHip, backKnee], [frontHip, liftKnee]);
+    schedule(200, [backHip, backKnee], [frontHip, frontKnee]);
+    schedule(250, [backHip, liftKnee], [frontHip, frontKnee]);
+    schedule(800, [frontHip, liftKnee], [backHip, backKnee]);
+    schedule(200, [frontHip, frontKnee], [backHip, backKnee]);
+    schedule(250, [frontHip, frontKnee], [backHip, liftKnee]);
+    schedule(800, [backHip, backKnee], [frontHip, liftKnee]);
+    schedule(200, [backHip, backKnee], [frontHip, frontKnee]);
+    schedule(320, homePose, homePose);
     at(t, () => setGraspPlaying(false));
   };
 
@@ -448,7 +465,7 @@ export default function RobotFixturePreview() {
               data-hexapod-demo={graspPlaying ? "playing" : "idle"}
               style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
             >
-              {graspPlaying ? "Gait running…" : "Show gait"}
+              {graspPlaying ? "Walking…" : "Walk forward"}
             </button>
           )}
           {isStewartFixture && (

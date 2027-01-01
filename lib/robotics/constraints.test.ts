@@ -602,7 +602,7 @@ test("stewart 6-DOF platform raises, tilts, yaws and stays attached through line
   }
 });
 
-test("headless hexapod stands on six feet and cycles an alternating tripod gait", () => {
+test("headless hexapod stands on six feet and walks forward with an alternating tripod gait", () => {
   const session = new RobotPhysicsSession(runtime, HEXAPOD_12DOF);
   try {
     for (let step = 0; step < 600; step += 1) session.step();
@@ -612,39 +612,72 @@ test("headless hexapod stands on six feet and cycles an alternating tripod gait"
     const standingTilt = 2 * Math.acos(Math.min(1, Math.abs(body.quaternion[0])));
     assert.ok(standingTilt < 0.05, `hexapod body is level (tilt ${standingTilt.toFixed(3)} rad)`);
     assert.ok(Math.abs(body.position[2]) < 0.02, `hexapod stands at floor height (${body.position[2].toFixed(3)})`);
+    assert.ok(Math.abs(body.position[0]) < 0.02, "hexapod starts near the origin");
 
-    const allTags = ["front_left", "front_right", "mid_left", "mid_right", "rear_left", "rear_right"] as const;
-    const tripods = [
-      ["front_left", "mid_right", "rear_left"],
-      ["front_right", "mid_left", "rear_right"],
-    ] as const;
-    let maxTilt = standingTilt;
-    for (let cycle = 0; cycle < 2; cycle += 1) {
-      for (const tripod of tripods) {
-        const lifted = new Set<string>(tripod);
-        const drives: Record<string, { targetDeg: number; enabled: boolean }> = {};
-        for (const tag of allTags) {
-          drives[`hip_${tag}`] = { targetDeg: 35, enabled: true };
-          drives[`knee_${tag}`] = { targetDeg: lifted.has(tag) ? -95 : -70, enabled: true };
-        }
-        session.setJointDrives(drives);
-        for (let step = 0; step < 260; step += 1) {
-          session.step();
-          const q = session.getSnapshot().bodies.body!.quaternion;
-          maxTilt = Math.max(maxTilt, 2 * Math.acos(Math.min(1, Math.abs(q[0]))));
-        }
-        snapshot = session.getSnapshot();
-        assert.ok(snapshot.contacts >= 2, `tripod stance keeps feet planted (contacts ${snapshot.contacts})`);
-        assert.ok(snapshot.bodies.body!.position[2] > -0.03 && snapshot.bodies.body!.position[2] < 0.03, "body stays at standing height");
-        for (const tag of tripod) {
-          assert.ok(snapshot.joints[`knee_${tag}`]!.angleDeg < -88, `lifted tripod knee ${tag} reaches target (${snapshot.joints[`knee_${tag}`]!.angleDeg.toFixed(1)})`);
-        }
+    const tripodA = ["front_left", "mid_right", "rear_left"] as const;
+    const tripodB = ["front_right", "mid_left", "rear_right"] as const;
+    const frontHip = 22;
+    const backHip = 42;
+    const frontKnee = -67;
+    const backKnee = -68;
+    const liftKnee = -95;
+    const drivesFor = (a: [number, number], b: [number, number]): Record<string, { targetDeg: number; enabled: boolean }> => {
+      const drives: Record<string, { targetDeg: number; enabled: boolean }> = {};
+      for (const tag of tripodA) {
+        drives[`hip_${tag}`] = { targetDeg: a[0], enabled: true };
+        drives[`knee_${tag}`] = { targetDeg: a[1], enabled: true };
       }
-    }
-    assert.ok(maxTilt < 0.12, `tripod gait keeps body upright (max tilt ${maxTilt.toFixed(3)} rad)`);
+      for (const tag of tripodB) {
+        drives[`hip_${tag}`] = { targetDeg: b[0], enabled: true };
+        drives[`knee_${tag}`] = { targetDeg: b[1], enabled: true };
+      }
+      return drives;
+    };
+    let maxTilt = standingTilt;
+    const runPhase = (
+      a: [number, number],
+      b: [number, number],
+      steps: number,
+      minContacts: number,
+      label: string,
+      liftedTags: readonly string[] = [],
+    ) => {
+      session.setJointDrives(drivesFor(a, b));
+      for (let step = 0; step < steps; step += 1) {
+        session.step();
+        const q = session.getSnapshot().bodies.body!.quaternion;
+        maxTilt = Math.max(maxTilt, 2 * Math.acos(Math.min(1, Math.abs(q[0]))));
+      }
+      snapshot = session.getSnapshot();
+      assert.ok(snapshot.contacts >= minContacts, `${label} keeps feet planted (contacts ${snapshot.contacts})`);
+      assert.ok(snapshot.bodies.body!.position[2] > -0.03 && snapshot.bodies.body!.position[2] < 0.03, `${label} body height stays stable`);
+      for (const tag of liftedTags) {
+        assert.ok(snapshot.joints[`knee_${tag}`]!.angleDeg < -88, `${label} lifts ${tag} (${snapshot.joints[`knee_${tag}`]!.angleDeg.toFixed(1)})`);
+      }
+    };
+
+    // Two full alternating-tripod stride cycles: each half lifts one tripod,
+    // sweeps the planted tripod from front to back (driving the body +X), and
+    // lands the swinging tripod forward before the next half.
+    runPhase([frontHip, liftKnee], [backHip, backKnee], 800, 2, "swing A", tripodA);
+    runPhase([frontHip, frontKnee], [backHip, backKnee], 200, 4, "land A");
+    runPhase([frontHip, frontKnee], [backHip, liftKnee], 250, 2, "lift B", tripodB);
+    runPhase([backHip, backKnee], [frontHip, liftKnee], 800, 2, "swing B", tripodB);
+    runPhase([backHip, backKnee], [frontHip, frontKnee], 200, 4, "land B");
+    runPhase([backHip, liftKnee], [frontHip, frontKnee], 250, 2, "lift A", tripodA);
+    runPhase([frontHip, liftKnee], [backHip, backKnee], 800, 2, "swing A 2", tripodA);
+    runPhase([frontHip, frontKnee], [backHip, backKnee], 200, 4, "land A 2");
+    runPhase([frontHip, frontKnee], [backHip, liftKnee], 250, 2, "lift B 2", tripodB);
+    runPhase([backHip, backKnee], [frontHip, liftKnee], 800, 2, "swing B 2", tripodB);
+    runPhase([backHip, backKnee], [frontHip, frontKnee], 200, 4, "land B 2");
+
+    assert.ok(maxTilt < 0.2, `tripod gait keeps body upright (max tilt ${maxTilt.toFixed(3)} rad)`);
     const finalBody = snapshot.bodies.body!;
-    assert.ok(Math.abs(finalBody.position[0]) < 0.05 && Math.abs(finalBody.position[1]) < 0.05, "stepping in place keeps body near the origin");
+    assert.ok(finalBody.position[0] > 0.12, `hexapod walks forward (+X advance ${finalBody.position[0].toFixed(3)} m)`);
+    assert.ok(finalBody.position[0] < 0.5, "forward walk stays within the test floor");
+    assert.ok(Math.abs(finalBody.position[1]) < 0.04, `forward walk tracks straight (${finalBody.position[1].toFixed(3)} m lateral drift)`);
     assert.ok(Number.isFinite(finalBody.position[0]));
+    assert.ok(snapshot.contacts >= 4, `hexapod finishes on planted feet (contacts ${snapshot.contacts})`);
   } finally {
     session.dispose();
   }
