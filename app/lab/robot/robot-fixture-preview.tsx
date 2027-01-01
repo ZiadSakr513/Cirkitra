@@ -7,7 +7,9 @@ import {
   ARM_3DOF,
   ARM_4DOF_GRIPPER,
   CARTESIAN_3DOF,
+  DELTA_3DOF,
   GRIPPER_GRASP_TEST,
+  HEXAPOD_12DOF,
   IMPORTED_MESH_BRACKET,
   MOBILE_MANIPULATOR,
   PAN_TILT_2DOF,
@@ -17,6 +19,8 @@ import {
   ROVER_2WD,
   ROVER_4WD,
   SCARA_4DOF,
+  STEWART_6DOF,
+  stewartLegTargets,
   TWIN_ARM_TURRET,
 } from "../../../lib/robotics/fixtures.ts";
 import type { RoboticsProject } from "../../../lib/robotics/schema.ts";
@@ -41,6 +45,9 @@ const FIXTURES: ReadonlyArray<{ id: string; label: string; model: RoboticsProjec
   { id: "parallelogram-arm", label: "Parallelogram Arm", model: PARALLELOGRAM_ARM_4DOF },
   { id: "quadruped", label: "Quadruped 8-DOF", model: QUADRUPED_8DOF },
   { id: "three-finger-hand", label: "3-Finger Hand", model: ROBOT_HAND_3FINGER },
+  { id: "delta-3dof", label: "Delta 3-DOF", model: DELTA_3DOF },
+  { id: "hexapod-12dof", label: "Hexapod 12-DOF", model: HEXAPOD_12DOF },
+  { id: "stewart-6dof", label: "Stewart 6-DOF", model: STEWART_6DOF },
   { id: "imported-mesh", label: "Imported Mesh", model: IMPORTED_MESH_BRACKET },
 ];
 
@@ -193,6 +200,80 @@ export default function RobotFixturePreview() {
     at(t, () => setGraspPlaying(false));
   };
 
+  const playDeltaDemo = () => {
+    clearGraspDemo();
+    setGraspPlaying(true);
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    const at = (ms: number, action: () => void) => {
+      timersRef.current.push(setTimeout(action, ms));
+    };
+    const drivesFor = (a: number, b: number, c: number): Record<string, PreviewDrive> => ({
+      carriage_a: { targetDeg: a, enabled: true },
+      carriage_b: { targetDeg: b, enabled: true },
+      carriage_c: { targetDeg: c, enabled: true },
+    });
+    setGraspDrives(drivesFor(0, 0, 0));
+    at(1000, () => setGraspDrives(drivesFor(0.04, 0.04, 0.04)));
+    at(2300, () => setGraspDrives(drivesFor(0.05, 0.015, 0.015)));
+    at(3700, () => setGraspDrives(drivesFor(0.01, 0.045, 0.025)));
+    at(5000, () => setGraspDrives(drivesFor(0, 0, 0)));
+    at(6200, () => setGraspPlaying(false));
+  };
+
+  const playStewartDemo = () => {
+    clearGraspDemo();
+    setGraspPlaying(true);
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    const at = (ms: number, action: () => void) => {
+      timersRef.current.push(setTimeout(action, ms));
+    };
+    const drivesFor = (targets: Record<string, number>): Record<string, PreviewDrive> =>
+      Object.fromEntries(Object.entries(targets).map(([jointId, value]) => [jointId, { targetDeg: value, enabled: true }]));
+    setGraspDrives(drivesFor(stewartLegTargets()));
+    at(900, () => setGraspDrives(drivesFor(stewartLegTargets([0, 0, 0.02], [0, 0, 0]))));
+    at(2700, () => setGraspDrives(drivesFor(stewartLegTargets([0, 0, 0.005], [6, -4, 0]))));
+    at(4600, () => setGraspDrives(drivesFor(stewartLegTargets([0, 0, 0.015], [0, 0, 10]))));
+    at(6500, () => setGraspDrives(drivesFor(stewartLegTargets())));
+    at(7900, () => setGraspPlaying(false));
+  };
+
+  const playHexapodDemo = () => {
+    clearGraspDemo();
+    setGraspPlaying(true);
+    setRunning(true);
+    setResetToken((token) => token + 1);
+    const at = (ms: number, action: () => void) => {
+      timersRef.current.push(setTimeout(action, ms));
+    };
+    const tags = ["front_left", "front_right", "mid_left", "mid_right", "rear_left", "rear_right"] as const;
+    const tripods = [
+      ["front_left", "mid_right", "rear_left"],
+      ["front_right", "mid_left", "rear_right"],
+    ] as const;
+    const drivesFor = (lifted: readonly string[]): Record<string, PreviewDrive> => {
+      const liftedSet = new Set(lifted);
+      const drives: Record<string, PreviewDrive> = {};
+      for (const tag of tags) {
+        drives[`hip_${tag}`] = { targetDeg: 35, enabled: true };
+        drives[`knee_${tag}`] = { targetDeg: liftedSet.has(tag) ? -95 : -70, enabled: true };
+      }
+      return drives;
+    };
+    setGraspDrives(drivesFor([]));
+    let t = 300;
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      for (const tripod of tripods) {
+        at(t, () => setGraspDrives(drivesFor(tripod)));
+        t += 500;
+        at(t, () => setGraspDrives(drivesFor([])));
+        t += 250;
+      }
+    }
+    at(t, () => setGraspPlaying(false));
+  };
+
   const lifecycle = useMemo(
     () => ({
       running,
@@ -213,7 +294,10 @@ export default function RobotFixturePreview() {
   const isParallelogramFixture = active.id === "parallelogram-arm";
   const isQuadrupedFixture = active.id === "quadruped";
   const isHandFixture = active.id === "three-finger-hand";
-  const usesDemoDrives = isGraspFixture || isParallelogramFixture || isQuadrupedFixture || isHandFixture;
+  const isDeltaFixture = active.id === "delta-3dof";
+  const isHexapodFixture = active.id === "hexapod-12dof";
+  const isStewartFixture = active.id === "stewart-6dof";
+  const usesDemoDrives = isGraspFixture || isParallelogramFixture || isQuadrupedFixture || isHandFixture || isDeltaFixture || isHexapodFixture || isStewartFixture;
   const isRover = activeModel.joints.some((joint) => (joint.actuator?.drive ?? "servo") === "dcMotor");
   const roverDrives = useMemo(() => {
     if (!isRover || driveMode === "stop") return undefined;
@@ -343,6 +427,39 @@ export default function RobotFixturePreview() {
               style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
             >
               {graspPlaying ? "Hand grasp running…" : "Play grasp demo"}
+            </button>
+          )}
+          {isDeltaFixture && (
+            <button
+              type="button"
+              onClick={playDeltaDemo}
+              disabled={graspPlaying}
+              data-delta-demo={graspPlaying ? "playing" : "idle"}
+              style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
+            >
+              {graspPlaying ? "Platform moving…" : "Move platform"}
+            </button>
+          )}
+          {isHexapodFixture && (
+            <button
+              type="button"
+              onClick={playHexapodDemo}
+              disabled={graspPlaying}
+              data-hexapod-demo={graspPlaying ? "playing" : "idle"}
+              style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
+            >
+              {graspPlaying ? "Gait running…" : "Show gait"}
+            </button>
+          )}
+          {isStewartFixture && (
+            <button
+              type="button"
+              onClick={playStewartDemo}
+              disabled={graspPlaying}
+              data-stewart-demo={graspPlaying ? "playing" : "idle"}
+              style={{ padding: "7px 10px", border: "1px solid #7c5c1d", borderRadius: "7px", background: graspPlaying ? "#3a2a0e" : "#241a08", color: "#f6c177", fontSize: "11px", fontWeight: 700, cursor: graspPlaying ? "default" : "pointer" }}
+            >
+              {graspPlaying ? "Platform moving…" : "Raise & tilt platform"}
             </button>
           )}
           {isRover && (["forward", "reverse", "spin"] as const).map((mode) => (

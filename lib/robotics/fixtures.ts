@@ -3,6 +3,7 @@ import {
   ROBOTICS_SCHEMA_VERSION,
   type RoboticsProject,
   type RobotPart,
+  type Vec3,
 } from "./schema.ts";
 
 function foot(parts: RobotPart[], x: number, y: number, radius = 0.009, height = 0.004): void {
@@ -1285,6 +1286,456 @@ function buildThreeFingerHand(): RoboticsProject {
 
 const ROBOT_HAND_3FINGER: RoboticsProject = buildThreeFingerHand();
 
+/**
+ * Phase 9C stretch fixture: headless 12-DOF hexapod (six 2-joint legs around a
+ * rigid body). Proportions follow RHex / Genghis / PhantomX-class hexapods:
+ * three leg pairs along a low wide chassis, two-segment legs, no head/neck.
+ * Static body with fixed root; legs step in a stable six-leg gait.
+ */
+function buildHexapod(): RoboticsProject {
+  const legs: Array<[string, number, number]> = [
+    ["front_left", 0.115, 0.075],
+    ["front_right", 0.115, -0.075],
+    ["mid_left", 0.0, 0.085],
+    ["mid_right", 0.0, -0.085],
+    ["rear_left", -0.115, 0.075],
+    ["rear_right", -0.115, -0.075],
+  ];
+  const built = legs.map(([tag, x, y]) => quadrupedLeg(tag, x, y));
+  return {
+    schemaVersion: ROBOTICS_SCHEMA_VERSION,
+    name: "Headless Hexapod 12-DOF",
+    mobile: true,
+    links: [
+      {
+        id: "body",
+        name: "Headless hexapod body",
+        parts: [
+          { kind: "plate", size: [0.30, 0.19, 0.04], cornerRadius: 0.015, holes: "grid", material: "plastic", origin: [0, 0, 0.158] },
+          { kind: "plate", size: [0.12, 0.08, 0.012], cornerRadius: 0.004, holes: "corners", material: "aluminum", origin: [0.04, 0, 0.184] },
+        ],
+      },
+      ...built.flatMap((leg) => [leg.upper, leg.lower]),
+    ],
+    joints: built.flatMap((leg) => [leg.hip, leg.knee]),
+  };
+}
+
+const HEXAPOD_12DOF: RoboticsProject = buildHexapod();
+
+/** Euler XYZ rotation mapping local +Z onto the given vector (x/yaw, y/pitch, z/roll=0). */
+function alignZRotation(vector: Vec3): Vec3 {
+  const length = Math.hypot(vector[0], vector[1], vector[2]);
+  if (!(length > 1e-12)) return [0, 0, 0];
+  const uz = Math.max(-1, Math.min(1, vector[2] / length));
+  const pitch = (Math.acos(uz) * 180) / Math.PI;
+  const yaw = Math.abs(vector[0]) < 1e-12 && Math.abs(vector[1]) < 1e-12 ? 0 : (Math.atan2(vector[1], vector[0]) * 180) / Math.PI;
+  return [0, Number(pitch.toFixed(6)), Number(yaw.toFixed(6))];
+}
+
+/**
+ * Phase 9C stretch fixture: linear-drive Delta 3-DOF parallel robot.
+ * References: Clavel Delta parallel robot (three arms at 120 degrees around a
+ * common moving platform) and linear-drive Delta variants that replace the
+ * rotating upper arms with three radial linear carriages. Three active radial
+ * prismatic carriages drive three passive rods (two-axis universal gimbals)
+ * whose tips close on the moving platform through ball constraints. The
+ * platform has a passive X/Y/Z translational suspension so it keeps fixed
+ * orientation while the three carriages move it in X/Y/Z.
+ */
+const DELTA_3DOF: RoboticsProject = (() => {
+  const tags = ["a", "b", "c"] as const;
+  const anglesDeg = [0, 120, 240] as const;
+  const carriageRadius = 0.12;
+  const platformAnchorRadius = 0.09;
+  const carriageZ = 0.252;
+  const platformAnchorZ = 0.12;
+  const suspensionZ = 0.25;
+  const dropZ = platformAnchorZ - carriageZ;
+  const rodLength = Math.hypot(carriageRadius - platformAnchorRadius, dropZ);
+  const links: RoboticsProject["links"] = [
+    {
+      id: "base",
+      name: "Delta overhead frame",
+      parts: [
+        { kind: "plate", size: [0.44, 0.44, 0.014], cornerRadius: 0.012, holes: "corners", material: "plastic", origin: [0, 0, 0.007] },
+        ...[[-0.195, -0.195], [-0.195, 0.195], [0.195, -0.195], [0.195, 0.195]].map(([x, y]): RobotPart => ({
+          kind: "plate", size: [0.03, 0.03, 0.27], cornerRadius: 0.004, holes: "none", material: "aluminum", origin: [x, y, 0.149],
+        })),
+        { kind: "plate", size: [0.44, 0.44, 0.016], cornerRadius: 0.012, holes: "grid", material: "aluminum", origin: [0, 0, 0.278] },
+      ],
+    },
+    {
+      id: "stage_x",
+      name: "Platform X slide",
+      parts: [{ kind: "disc", radius: 0.016, thickness: 0.012, holes: "center", material: "steel", origin: [0, 0, 0] }],
+    },
+    {
+      id: "stage_y",
+      name: "Platform Y slide",
+      parts: [{ kind: "disc", radius: 0.014, thickness: 0.010, holes: "center", material: "steel", origin: [0, 0, 0] }],
+    },
+    {
+      id: "platform",
+      name: "Moving delta platform",
+      parts: [
+        {
+          kind: "disc", radius: 0.125, thickness: 0.012, holes: "boltCircle", material: "plastic",
+          origin: [0, 0, platformAnchorZ - 0.006 - suspensionZ],
+        },
+      ],
+    },
+  ];
+  const joints: RoboticsProject["joints"] = [
+    {
+      id: "platform_x", name: "Platform X (passive)", type: "prismatic", parentLinkId: "base", childLinkId: "stage_x",
+      origin: [0, 0, suspensionZ], axis: [1, 0, 0], limits: { minMeters: -0.04, maxMeters: 0.04 }, homeMeters: 0,
+      damping: 0.06, armature: 0.01, frictionLoss: 0.005,
+    },
+    {
+      id: "platform_y", name: "Platform Y (passive)", type: "prismatic", parentLinkId: "stage_x", childLinkId: "stage_y",
+      origin: [0, 0, 0], axis: [0, 1, 0], limits: { minMeters: -0.04, maxMeters: 0.04 }, homeMeters: 0,
+      damping: 0.06, armature: 0.01, frictionLoss: 0.005,
+    },
+    {
+      id: "platform_z", name: "Platform Z (passive)", type: "prismatic", parentLinkId: "stage_y", childLinkId: "platform",
+      origin: [0, 0, 0], axis: [0, 0, 1], limits: { minMeters: -0.04, maxMeters: 0.04 }, homeMeters: 0,
+      damping: 0.06, armature: 0.01, frictionLoss: 0.005,
+    },
+  ];
+  const constraints: NonNullable<RoboticsProject["constraints"]> = [];
+  tags.forEach((tag, index) => {
+    const angleDeg = anglesDeg[index]!;
+    const rad = (angleDeg * Math.PI) / 180;
+    const radial: Vec3 = [Math.cos(rad), Math.sin(rad), 0];
+    const tangent: Vec3 = [-Math.sin(rad), Math.cos(rad), 0];
+    const rodVector: Vec3 = [
+      Number(((platformAnchorRadius - carriageRadius) * radial[0]).toFixed(9)),
+      Number(((platformAnchorRadius - carriageRadius) * radial[1]).toFixed(9)),
+      dropZ,
+    ];
+    const rodAxis2: Vec3 = [
+      Number(((-dropZ * radial[0]) / rodLength).toFixed(9)),
+      Number(((-dropZ * radial[1]) / rodLength).toFixed(9)),
+      Number((((carriageRadius - platformAnchorRadius)) / rodLength).toFixed(9)),
+    ];
+    const carriageLinkId = `carriage_${tag}`;
+    const gimbalLinkId = `gimbal_${tag}`;
+    const rodLinkId = `rod_${tag}`;
+    links.push(
+      {
+        id: carriageLinkId,
+        name: `Radial carriage ${tag}`,
+        parts: [{
+          kind: "plate", size: [0.052, 0.038, 0.016], cornerRadius: 0.004, holes: "none", material: "steel",
+          rotationDeg: [0, 0, angleDeg], origin: [0, 0, 0],
+        }],
+      },
+      {
+        id: gimbalLinkId,
+        name: `Rod gimbal ${tag}`,
+        parts: [{ kind: "disc", radius: 0.014, thickness: 0.014, holes: "center", material: "brass", origin: [0, 0, 0] }],
+      },
+      {
+        id: rodLinkId,
+        name: `Delta rod ${tag}`,
+        parts: [{
+          kind: "rod", length: Number(rodLength.toFixed(9)), radius: 0.006, material: "steel",
+          rotationDeg: alignZRotation(rodVector), origin: [0, 0, 0],
+        }],
+      },
+    );
+    joints.push(
+      {
+        id: `carriage_${tag}`, name: `Radial carriage ${tag}`, type: "prismatic", parentLinkId: "base", childLinkId: carriageLinkId,
+        origin: [carriageRadius * radial[0], carriageRadius * radial[1], carriageZ],
+        axis: radial,
+        limits: { minMeters: 0, maxMeters: 0.05 },
+        homeMeters: 0,
+        damping: 0.04, armature: 0.02, frictionLoss: 0.01,
+        actuator: {
+          componentId: `servo_carriage_${tag}`, direction: 1, offsetDeg: 0,
+          metersPerDeg: 0.001, offsetMeters: -0.09, servoModel: "generic", maxTorqueNm: 100,
+        },
+      },
+      {
+        id: `gimbal_${tag}_a`, name: `Rod gimbal ${tag} A`, type: "revolute",
+        parentLinkId: carriageLinkId, childLinkId: gimbalLinkId, origin: [0, 0, 0], axis: tangent,
+        limits: { minDeg: -45, maxDeg: 45 }, homeDeg: 0, damping: 0.02, armature: 0.004, frictionLoss: 0.002,
+      },
+      {
+        id: `gimbal_${tag}_b`, name: `Rod gimbal ${tag} B`, type: "revolute",
+        parentLinkId: gimbalLinkId, childLinkId: rodLinkId, origin: [0, 0, 0], axis: rodAxis2,
+        limits: { minDeg: -45, maxDeg: 45 }, homeDeg: 0, damping: 0.02, armature: 0.004, frictionLoss: 0.002,
+      },
+    );
+    constraints.push({
+      id: `rod_${tag}_closure`, type: "ball", linkA: rodLinkId, linkB: "platform",
+      anchorA: rodVector,
+      anchorB: [
+        Number((platformAnchorRadius * radial[0]).toFixed(9)),
+        Number((platformAnchorRadius * radial[1]).toFixed(9)),
+        platformAnchorZ - suspensionZ,
+      ],
+    });
+  });
+  return {
+    schemaVersion: ROBOTICS_SCHEMA_VERSION,
+    name: "Delta 3-DOF Parallel Robot",
+    links,
+    joints,
+    constraints,
+  };
+})();
+
+const STEWART_BASE_RADIUS_M = 0.18;
+const STEWART_PLATFORM_RADIUS_M = 0.16;
+const STEWART_BASE_Z_M = 0.058;
+const STEWART_PLATFORM_Z_M = 0.198;
+const STEWART_BASE_ANGLES_DEG = [-30, 30, 90, 150, 210, 270] as const;
+const STEWART_PLATFORM_ANGLES_DEG = [90, 30, 210, 150, 330, 270] as const;
+const STEWART_CENTER: Vec3 = [0, 0, STEWART_PLATFORM_Z_M];
+
+/**
+ * Solve the six linear leg actuator targets (meters of extension from home)
+ * for a Stewart platform center offset and XYZ tilt (degrees).
+ */
+export function stewartLegTargets(offset: Vec3 = [0, 0, 0], rotationDeg: Vec3 = [0, 0, 0]): Record<string, number> {
+  const [rx, ry, rz] = rotationDeg.map((value) => (value * Math.PI) / 180) as [number, number, number];
+  const cosX = Math.cos(rx), sinX = Math.sin(rx);
+  const cosY = Math.cos(ry), sinY = Math.sin(ry);
+  const cosZ = Math.cos(rz), sinZ = Math.sin(rz);
+  const rotate = (v: Vec3): Vec3 => {
+    const x1 = v[0];
+    const y1 = v[1] * cosX - v[2] * sinX;
+    const z1 = v[1] * sinX + v[2] * cosX;
+    const x2 = x1 * cosY + z1 * sinY;
+    const z2 = -x1 * sinY + z1 * cosY;
+    return [x2 * cosZ - y1 * sinZ, x2 * sinZ + y1 * cosZ, z2];
+  };
+  const targets: Record<string, number> = {};
+  STEWART_BASE_ANGLES_DEG.forEach((angleDeg, index) => {
+    const baseAngle = (angleDeg * Math.PI) / 180;
+    const platformAngle = (STEWART_PLATFORM_ANGLES_DEG[index]! * Math.PI) / 180;
+    const base: Vec3 = [
+      STEWART_BASE_RADIUS_M * Math.cos(baseAngle),
+      STEWART_BASE_RADIUS_M * Math.sin(baseAngle),
+      STEWART_BASE_Z_M,
+    ];
+    const platformHome: Vec3 = [
+      STEWART_PLATFORM_RADIUS_M * Math.cos(platformAngle),
+      STEWART_PLATFORM_RADIUS_M * Math.sin(platformAngle),
+      STEWART_PLATFORM_Z_M,
+    ];
+    const homeLength = Math.hypot(
+      platformHome[0] - base[0],
+      platformHome[1] - base[1],
+      platformHome[2] - base[2],
+    );
+    const relative = rotate([
+      platformHome[0] - STEWART_CENTER[0],
+      platformHome[1] - STEWART_CENTER[1],
+      platformHome[2] - STEWART_CENTER[2],
+    ]);
+    const platformPoint: Vec3 = [
+      STEWART_CENTER[0] + offset[0] + relative[0],
+      STEWART_CENTER[1] + offset[1] + relative[1],
+      STEWART_CENTER[2] + offset[2] + relative[2],
+    ];
+    targets[`leg_${index + 1}_slide`] = Number((Math.hypot(
+      platformPoint[0] - base[0],
+      platformPoint[1] - base[1],
+      platformPoint[2] - base[2],
+    ) - homeLength).toFixed(9));
+  });
+  return targets;
+}
+
+/**
+ * Phase 9C stretch fixture: 6-DOF Stewart platform with six linear legs.
+ * References: Stewart-Gough platform (hexapod motion platform with six
+ * extensible legs between fixed base and moving platform). Six servos drive
+ * the prismatic leg pistons; each leg has passive yaw/pitch gimbals at the
+ * base and its piston tip closes on the moving platform through a ball
+ * constraint (leg 1 carries the platform's passive roll/pitch/yaw gimbals).
+ * Driving the six linear legs together moves/tilts the platform in 6 DOF.
+ *
+ * Passive gimbal home angles are 0 and each leg's nominal length lives in the
+ * piston's static joint offset, so the MuJoCo zero-joint reference pose equals
+ * the home pose and closure anchors resolve exactly. Slide coordinates are
+ * extensions relative to home (homeMeters 0, +/-35 mm travel).
+ */
+const STEWART_6DOF: RoboticsProject = (() => {
+  const legTags = ["leg_1", "leg_2", "leg_3", "leg_4", "leg_5", "leg_6"] as const;
+  const platformOriginAngle = (STEWART_PLATFORM_ANGLES_DEG[0] * Math.PI) / 180;
+  const platformOrigin: Vec3 = [
+    STEWART_PLATFORM_RADIUS_M * Math.cos(platformOriginAngle),
+    STEWART_PLATFORM_RADIUS_M * Math.sin(platformOriginAngle),
+    STEWART_PLATFORM_Z_M,
+  ];
+  const links: RoboticsProject["links"] = [
+    {
+      id: "base",
+      name: "Stewart base frame",
+      parts: [
+        { kind: "plate", size: [0.44, 0.44, 0.04], cornerRadius: 0.02, holes: "grid", material: "plastic", origin: [0, 0, 0.02] },
+        ...STEWART_BASE_ANGLES_DEG.map((angleDeg): RobotPart => {
+          const rad = (angleDeg * Math.PI) / 180;
+          return {
+            kind: "disc", radius: 0.02, thickness: 0.01, holes: "center", material: "steel",
+            origin: [STEWART_BASE_RADIUS_M * Math.cos(rad), STEWART_BASE_RADIUS_M * Math.sin(rad), 0.045],
+          };
+        }),
+      ],
+    },
+    {
+      id: "leg_1_gimbal_x",
+      name: "Platform roll gimbal",
+      parts: [{ kind: "disc", radius: 0.014, thickness: 0.010, holes: "center", material: "aluminum", origin: [0, 0, 0] }],
+    },
+    {
+      id: "leg_1_gimbal_y",
+      name: "Platform pitch gimbal",
+      parts: [{ kind: "disc", radius: 0.013, thickness: 0.008, holes: "center", material: "aluminum", origin: [0, 0, 0] }],
+    },
+    {
+      id: "platform",
+      name: "Stewart moving platform",
+      parts: [
+        {
+          kind: "plate", size: [0.34, 0.34, 0.006], cornerRadius: 0.02, holes: "grid", material: "plastic",
+          origin: [-platformOrigin[0], -platformOrigin[1], 0.003],
+        },
+        {
+          kind: "disc", radius: 0.018, thickness: 0.004, holes: "center", material: "brass",
+          origin: [-platformOrigin[0], -platformOrigin[1], 0.008],
+        },
+      ],
+    },
+  ];
+  const joints: RoboticsProject["joints"] = [
+    {
+      id: "platform_roll", name: "Platform roll (passive)", type: "revolute",
+      parentLinkId: "leg_1_piston", childLinkId: "leg_1_gimbal_x", origin: [0, 0, 0], axis: [1, 0, 0],
+      limits: { minDeg: -25, maxDeg: 25 }, homeDeg: 0, damping: 0.03, armature: 0.006, frictionLoss: 0.004,
+    },
+    {
+      id: "platform_pitch", name: "Platform pitch (passive)", type: "revolute",
+      parentLinkId: "leg_1_gimbal_x", childLinkId: "leg_1_gimbal_y", origin: [0, 0, 0], axis: [0, 1, 0],
+      limits: { minDeg: -25, maxDeg: 25 }, homeDeg: 0, damping: 0.03, armature: 0.006, frictionLoss: 0.004,
+    },
+    {
+      id: "platform_yaw", name: "Platform yaw (passive)", type: "revolute",
+      parentLinkId: "leg_1_gimbal_y", childLinkId: "platform", origin: [0, 0, 0], axis: [0, 0, 1],
+      limits: { minDeg: -25, maxDeg: 25 }, homeDeg: 0, damping: 0.03, armature: 0.006, frictionLoss: 0.004,
+    },
+  ];
+  const constraints: NonNullable<RoboticsProject["constraints"]> = [];
+  legTags.forEach((tag, index) => {
+    const baseAngle = (STEWART_BASE_ANGLES_DEG[index]! * Math.PI) / 180;
+    const platformAngle = (STEWART_PLATFORM_ANGLES_DEG[index]! * Math.PI) / 180;
+    const base: Vec3 = [
+      STEWART_BASE_RADIUS_M * Math.cos(baseAngle),
+      STEWART_BASE_RADIUS_M * Math.sin(baseAngle),
+      STEWART_BASE_Z_M,
+    ];
+    const platformPoint: Vec3 = [
+      STEWART_PLATFORM_RADIUS_M * Math.cos(platformAngle),
+      STEWART_PLATFORM_RADIUS_M * Math.sin(platformAngle),
+      STEWART_PLATFORM_Z_M,
+    ];
+    const offset: Vec3 = [
+      platformPoint[0] - base[0],
+      platformPoint[1] - base[1],
+      platformPoint[2] - base[2],
+    ];
+    const length = Math.hypot(offset[0], offset[1], offset[2]);
+    const unit: Vec3 = [
+      Number((offset[0] / length).toFixed(9)),
+      Number((offset[1] / length).toFixed(9)),
+      Number((offset[2] / length).toFixed(9)),
+    ];
+    const yawLinkId = `${tag}_yaw_link`;
+    const pitchLinkId = `${tag}_pitch_link`;
+    const pistonLinkId = `${tag}_piston`;
+    links.push(
+      {
+        id: yawLinkId,
+        name: `${tag} yaw gimbal`,
+        parts: [{ kind: "disc", radius: 0.015, thickness: 0.010, holes: "center", material: "plastic", origin: [0, 0, 0] }],
+      },
+      {
+        id: pitchLinkId,
+        name: `${tag} pitch gimbal and barrel`,
+        parts: [
+          { kind: "disc", radius: 0.012, thickness: 0.012, holes: "center", material: "plastic", origin: [0, 0, 0.006] },
+          { kind: "rod", length: Number((length * 0.6).toFixed(9)), radius: 0.008, material: "plastic", rotationDeg: alignZRotation(unit), origin: [0, 0, 0] },
+        ],
+      },
+      {
+        id: pistonLinkId,
+        name: `${tag} linear piston`,
+        parts: [{
+          kind: "rod", length: Number((length - 0.07).toFixed(9)), radius: 0.005, material: "aluminum",
+          rotationDeg: alignZRotation([-unit[0], -unit[1], -unit[2]]), origin: [0, 0, 0],
+        }],
+      },
+    );
+    joints.push(
+      {
+        id: `${tag}_yaw`, name: `${tag} base yaw (passive)`, type: "revolute",
+        parentLinkId: "base", childLinkId: yawLinkId, origin: base, axis: [0, 0, 1],
+        limits: { minDeg: -45, maxDeg: 45 },
+        homeDeg: 0,
+        damping: 0.03, armature: 0.006, frictionLoss: 0.004,
+      },
+      {
+        id: `${tag}_pitch`, name: `${tag} base pitch (passive)`, type: "revolute",
+        parentLinkId: yawLinkId, childLinkId: pitchLinkId, origin: [0, 0, 0], axis: [0, 1, 0],
+        limits: { minDeg: -45, maxDeg: 45 },
+        homeDeg: 0,
+        damping: 0.03, armature: 0.006, frictionLoss: 0.004,
+      },
+      {
+        id: `${tag}_slide`, name: `${tag} linear actuator`, type: "prismatic",
+        parentLinkId: pitchLinkId, childLinkId: pistonLinkId,
+        origin: [
+          Number((platformPoint[0] - base[0]).toFixed(9)),
+          Number((platformPoint[1] - base[1]).toFixed(9)),
+          Number((platformPoint[2] - base[2]).toFixed(9)),
+        ],
+        axis: unit,
+        limits: { minMeters: -0.035, maxMeters: 0.035 },
+        homeMeters: 0,
+        damping: 0.08, armature: 0.02, frictionLoss: 0.01,
+        actuator: {
+          componentId: `servo_${tag}`, direction: 1, offsetDeg: 0,
+          metersPerDeg: 0.001, offsetMeters: -0.09,
+          servoModel: "generic", maxTorqueNm: 80,
+        },
+      },
+    );
+    if (index > 0) {
+      constraints.push({
+        id: `${tag}_closure`, type: "ball", linkA: pistonLinkId, linkB: "platform",
+        anchorA: [0, 0, 0],
+        anchorB: [
+          Number((platformPoint[0] - platformOrigin[0]).toFixed(9)),
+          Number((platformPoint[1] - platformOrigin[1]).toFixed(9)),
+          Number((platformPoint[2] - platformOrigin[2]).toFixed(9)),
+        ],
+      });
+    }
+  });
+  return {
+    schemaVersion: ROBOTICS_SCHEMA_VERSION,
+    name: "Stewart 6-DOF Hexapod Platform",
+    links,
+    joints,
+    constraints,
+  };
+})();
+
 function objBox(min: [number, number, number], max: [number, number, number], start: number): string {
   const [x0, y0, z0] = min;
   const [x1, y1, z1] = max;
@@ -1310,6 +1761,9 @@ export const PHASE9C_FIXTURES: readonly RoboticsProject[] = [
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
   ROBOT_HAND_3FINGER,
+  DELTA_3DOF,
+  HEXAPOD_12DOF,
+  STEWART_6DOF,
 ];
 
 /**
@@ -1360,6 +1814,9 @@ export {
   PARALLELOGRAM_ARM_4DOF,
   QUADRUPED_8DOF,
   ROBOT_HAND_3FINGER,
+  DELTA_3DOF,
+  HEXAPOD_12DOF,
+  STEWART_6DOF,
   IMPORTED_MESH_BRACKET,
   TWO_ARM_WORKCELL_SCENE,
 };

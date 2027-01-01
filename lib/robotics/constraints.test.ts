@@ -4,7 +4,15 @@ import loadMujoco from "@mujoco/mujoco";
 
 import { validateGeneratedRobot } from "./ai/validate.ts";
 import { compileRobotToMjcf } from "./compiler.ts";
-import { PARALLELOGRAM_ARM_4DOF, QUADRUPED_8DOF, ROBOT_HAND_3FINGER } from "./fixtures.ts";
+import {
+  DELTA_3DOF,
+  HEXAPOD_12DOF,
+  PARALLELOGRAM_ARM_4DOF,
+  QUADRUPED_8DOF,
+  ROBOT_HAND_3FINGER,
+  STEWART_6DOF,
+  stewartLegTargets,
+} from "./fixtures.ts";
 import { mat3FromQuat, mat3Vec, vecAdd, type Quat } from "./math.ts";
 import { safeParseRoboticsProject, type Vec3 } from "./schema.ts";
 import { RobotPhysicsSession, type MujocoRuntime } from "./simulation.ts";
@@ -399,4 +407,245 @@ test("quadruped fixture stays headless and reference-grounded", () => {
   assert.equal(QUADRUPED_8DOF.mobile, true);
   const requiredIds = new Set(QUADRUPED_8DOF.joints.flatMap((joint) => joint.actuator ? [joint.actuator.componentId] : []));
   assert.equal(requiredIds.size, 8);
+});
+
+function constraintResidual(
+  robot: typeof DELTA_3DOF,
+  snapshot: ReturnType<RobotPhysicsSession["getSnapshot"]>,
+): number {
+  let max = 0;
+  for (const constraint of robot.constraints ?? []) {
+    if (constraint.type === "gear") continue;
+    const a = worldPoint(snapshot.bodies[constraint.linkA]!, constraint.anchorA);
+    const b = worldPoint(snapshot.bodies[constraint.linkB]!, constraint.anchorB);
+    max = Math.max(max, Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]));
+  }
+  return max;
+}
+
+test("stretch fixtures parse, compile with expected DOF and stay headless", () => {
+  const expectations = [
+    { robot: DELTA_3DOF, name: "Delta 3-DOF Parallel Robot", links: 13, joints: 12, servos: 3, constraints: 3 },
+    { robot: HEXAPOD_12DOF, name: "Headless Hexapod 12-DOF", links: 13, joints: 12, servos: 12, constraints: 0 },
+    { robot: STEWART_6DOF, name: "Stewart 6-DOF Hexapod Platform", links: 22, joints: 21, servos: 6, constraints: 5 },
+  ];
+  for (const expectation of expectations) {
+    const parsed = safeParseRoboticsProject(expectation.robot);
+    assert.equal(parsed.success, true, `${expectation.name}: ${parsed.success ? "" : JSON.stringify(parsed.issues)}`);
+    const compiled = compileRobotToMjcf(expectation.robot);
+    assert.equal(expectation.robot.name, expectation.name);
+    assert.equal(expectation.robot.links.length, expectation.links, `${expectation.name} links`);
+    assert.equal(expectation.robot.joints.length, expectation.joints, `${expectation.name} joints`);
+    assert.equal(compiled.metadata.joints.length, expectation.joints);
+    assert.equal(expectation.robot.constraints?.length ?? 0, expectation.constraints, `${expectation.name} constraints`);
+    assert.equal(compiled.metadata.constraints.length, expectation.constraints);
+    const servoIds = new Set(expectation.robot.joints.flatMap((joint) => joint.actuator ? [joint.actuator.componentId] : []));
+    assert.equal(servoIds.size, expectation.servos, `${expectation.name} servo count`);
+    const names = expectation.robot.links.flatMap((link) => [link.id, link.name, ...link.parts.flatMap((part) => [part.kind])]);
+    const normalized = names.map((name) => name.toLowerCase().replaceAll("headless", ""));
+    assert.ok(!normalized.some((name) => /\b(head|neck|face)\b/.test(name)), `${expectation.name} has no head/neck/face geometry`);
+  }
+  const stewart = compileRobotToMjcf(STEWART_6DOF);
+  assert.equal(stewart.metadata.constraints.filter((constraint) => constraint.type === "ball").length, 5);
+  assert.match(stewart.xml, /<connect name="constraint_leg_2_closure"/);
+  assert.match(compileRobotToMjcf(HEXAPOD_12DOF).xml, /<freejoint name="free_root"\/>/);
+  const delta = compileRobotToMjcf(DELTA_3DOF);
+  assert.ok(delta.metadata.joints.filter((joint) => joint.jointType === "prismatic" && joint.actuator).length === 3);
+});
+
+test("linear-drive delta moves its platform through the full carriage range without collisions", () => {
+  const session = new RobotPhysicsSession(runtime, DELTA_3DOF);
+  try {
+    for (let step = 0; step < 500; step += 1) session.step();
+    let snapshot = session.getSnapshot();
+    assert.equal(snapshot.contacts, 0);
+    assert.ok(constraintResidual(DELTA_3DOF, snapshot) < 5e-4);
+    const home = snapshot.bodies.platform!.position;
+    assert.ok(Math.abs(home[0]) < 0.01 && Math.abs(home[1]) < 0.01, `platform centered at home (${home.map((value) => value.toFixed(3)).join(",")})`);
+    assert.ok(Math.abs(home[2] - 0.25) < 0.01, `platform rests near nominal height (${home[2].toFixed(3)})`);
+
+    session.setJointDrives({
+      carriage_a: { targetDeg: 0.04, enabled: true },
+      carriage_b: { targetDeg: 0.04, enabled: true },
+      carriage_c: { targetDeg: 0.04, enabled: true },
+    });
+    for (let step = 0; step < 1200; step += 1) session.step();
+    snapshot = session.getSnapshot();
+    const raised = snapshot.bodies.platform!.position;
+    assert.equal(snapshot.contacts, 0);
+    assert.ok(constraintResidual(DELTA_3DOF, snapshot) < 5e-4);
+    assert.ok(raised[2] > home[2] + 0.01, `delta platform rises with all carriages (${raised[2].toFixed(4)} vs ${home[2].toFixed(4)})`);
+    assert.ok(Math.abs(raised[0]) < 0.01 && Math.abs(raised[1]) < 0.01, "symmetric drive keeps platform centered");
+    const orientation = mat3FromQuat(snapshot.bodies.platform!.quaternion as Quat);
+    assert.ok(Math.abs(mat3Vec(orientation, [0, 0, 1])[2] - 1) < 0.01, "platform stays level");
+    for (const carriage of ["carriage_a", "carriage_b", "carriage_c"]) {
+      assert.ok(Math.abs(snapshot.joints[carriage]!.positionMeters! - 0.0368) < 0.012, `${carriage} tracks target`);
+    }
+
+    const radialDirections: Record<string, [number, number]> = {
+      carriage_a: [1, 0],
+      carriage_b: [-0.5, 0.866],
+      carriage_c: [-0.5, -0.866],
+    };
+    for (const [carriage, direction] of Object.entries(radialDirections)) {
+      for (const target of [0, 0.025, 0.05]) {
+        session.reset();
+        for (let step = 0; step < 180; step += 1) session.step();
+        session.setJointDrives({ [carriage]: { targetDeg: target, enabled: true } });
+        for (let step = 0; step < 800; step += 1) session.step();
+        snapshot = session.getSnapshot();
+        assert.equal(snapshot.contacts, 0, `${carriage} at ${target} m has no collisions`);
+        assert.ok(constraintResidual(DELTA_3DOF, snapshot) < 5e-4, `${carriage} closure stays attached at ${target} m`);
+        const q = snapshot.joints[carriage]!.positionMeters!;
+        assert.ok(Number.isFinite(q) && Math.abs(q - target) < 0.013, `${carriage} reaches ${target} m (got ${q.toFixed(4)})`);
+        if (target === 0.05) {
+          const center = snapshot.bodies.platform!.position;
+          const radial = center[0] * direction[0] + center[1] * direction[1];
+          assert.ok(radial > 0.018, `${carriage} pushes platform radially (${radial.toFixed(4)})`);
+          assert.ok(radial < 0.05, `${carriage} platform displacement stays bounded`);
+        }
+      }
+    }
+  } finally {
+    session.dispose();
+  }
+});
+
+test("stewart 6-DOF platform raises, tilts, yaws and stays attached through linear leg sweeps", () => {
+  const parsed = safeParseRoboticsProject(STEWART_6DOF);
+  assert.equal(parsed.success, true, parsed.success ? "" : JSON.stringify(parsed.issues));
+  const homeTargets = stewartLegTargets();
+  assert.deepEqual(Object.keys(homeTargets).sort(), ["leg_1_slide", "leg_2_slide", "leg_3_slide", "leg_4_slide", "leg_5_slide", "leg_6_slide"]);
+  assert.ok(Object.values(homeTargets).every((value) => Math.abs(value) < 1e-9), "home targets are zero extension");
+  assert.ok(Object.values(stewartLegTargets([0, 0, 0.02], [0, 0, 0])).every((value) => value > 0.005), "heave extends every leg");
+
+  const yawJoint = STEWART_6DOF.joints.find((joint) => joint.id === "leg_1_yaw")!;
+  const slideJoint = STEWART_6DOF.joints.find((joint) => joint.id === "leg_1_slide")!;
+  const platformOrigin: Vec3 = [
+    yawJoint.origin[0] + slideJoint.origin[0],
+    yawJoint.origin[1] + slideJoint.origin[1],
+    yawJoint.origin[2] + slideJoint.origin[2],
+  ];
+  const centerLocal: Vec3 = [-platformOrigin[0], -platformOrigin[1], 0];
+  const platformCenter = (snapshot: ReturnType<RobotPhysicsSession["getSnapshot"]>) => worldPoint(snapshot.bodies.platform!, centerLocal);
+  const orientationMetrics = (snapshot: ReturnType<RobotPhysicsSession["getSnapshot"]>) => {
+    const rotation = mat3FromQuat(snapshot.bodies.platform!.quaternion as Quat);
+    const tilt = Math.acos(Math.max(-1, Math.min(1, rotation[8])));
+    const xAxis = mat3Vec(rotation, [1, 0, 0]);
+    return { tilt, yaw: Math.atan2(xAxis[1], xAxis[0]) };
+  };
+
+  const session = new RobotPhysicsSession(runtime, STEWART_6DOF);
+  try {
+    for (let step = 0; step < 700; step += 1) session.step();
+    let snapshot = session.getSnapshot();
+    assert.equal(snapshot.contacts, 0);
+    assert.ok(constraintResidual(STEWART_6DOF, snapshot) < 1e-3, `home closure residual ${constraintResidual(STEWART_6DOF, snapshot).toFixed(5)}`);
+    const homeCenter = platformCenter(snapshot);
+    const homeOrientation = orientationMetrics(snapshot);
+    assert.ok(Math.abs(homeCenter[0]) < 0.01 && Math.abs(homeCenter[1]) < 0.01, "platform centered at home");
+    assert.ok(homeOrientation.tilt < 0.03, `platform level at home (${homeOrientation.tilt.toFixed(3)} rad)`);
+
+    const drive = (targets: Record<string, number>) => {
+      session.setJointDrives(Object.fromEntries(Object.entries(targets).map(([jointId, value]) => [jointId, { targetDeg: value, enabled: true }])));
+    };
+
+    drive(stewartLegTargets([0, 0, 0.02], [0, 0, 0]));
+    for (let step = 0; step < 1600; step += 1) session.step();
+    snapshot = session.getSnapshot();
+    let center = platformCenter(snapshot);
+    let orientation = orientationMetrics(snapshot);
+    assert.equal(snapshot.contacts, 0);
+    assert.ok(constraintResidual(STEWART_6DOF, snapshot) < 1e-3);
+    assert.ok(center[2] > homeCenter[2] + 0.012, `six legs raise the platform (${(center[2] - homeCenter[2]).toFixed(4)} m)`);
+    assert.ok(orientation.tilt < 0.03, `heave stays level (${orientation.tilt.toFixed(3)} rad)`);
+
+    drive(stewartLegTargets([0, 0, 0.005], [6, -4, 0]));
+    for (let step = 0; step < 1600; step += 1) session.step();
+    snapshot = session.getSnapshot();
+    orientation = orientationMetrics(snapshot);
+    center = platformCenter(snapshot);
+    assert.equal(snapshot.contacts, 0);
+    assert.ok(constraintResidual(STEWART_6DOF, snapshot) < 1e-3);
+    assert.ok(orientation.tilt > 0.06, `targeted roll/pitch tilts the platform (${orientation.tilt.toFixed(3)} rad)`);
+    assert.ok(orientation.tilt < 0.3, `targeted tilt stays plausible (${orientation.tilt.toFixed(3)} rad)`);
+    assert.ok(center[2] > homeCenter[2], "tilting pose stays raised");
+
+    drive(stewartLegTargets([0, 0, 0.02], [0, 0, 10]));
+    for (let step = 0; step < 1600; step += 1) session.step();
+    snapshot = session.getSnapshot();
+    center = platformCenter(snapshot);
+    orientation = orientationMetrics(snapshot);
+    const yawDelta = Math.abs(orientation.yaw - homeOrientation.yaw);
+    assert.equal(snapshot.contacts, 0);
+    assert.ok(constraintResidual(STEWART_6DOF, snapshot) < 1e-3);
+    assert.ok(yawDelta > 0.06 && yawDelta < 0.35, `targeted yaw rotates the platform (${yawDelta.toFixed(3)} rad)`);
+    assert.ok(center[2] > homeCenter[2] + 0.01, "yaw pose stays raised");
+
+    for (const jointId of Object.keys(homeTargets)) {
+      for (const target of [-0.03, 0.03]) {
+        session.reset();
+        for (let step = 0; step < 150; step += 1) session.step();
+        session.setJointDrives({ [jointId]: { targetDeg: target, enabled: true } });
+        for (let step = 0; step < 650; step += 1) session.step();
+        snapshot = session.getSnapshot();
+        assert.equal(snapshot.contacts, 0, `${jointId} at ${target} m stays collision free`);
+        assert.ok(constraintResidual(STEWART_6DOF, snapshot) < 1e-3, `${jointId} closure at ${target} m`);
+        assert.ok(Number.isFinite(snapshot.joints[jointId]!.positionMeters), `${jointId} finite at ${target} m`);
+        for (const body of Object.values(snapshot.bodies)) {
+          assert.ok(body.position.every(Number.isFinite) && body.quaternion.every(Number.isFinite));
+        }
+      }
+    }
+  } finally {
+    session.dispose();
+  }
+});
+
+test("headless hexapod stands on six feet and cycles an alternating tripod gait", () => {
+  const session = new RobotPhysicsSession(runtime, HEXAPOD_12DOF);
+  try {
+    for (let step = 0; step < 600; step += 1) session.step();
+    let snapshot = session.getSnapshot();
+    assert.ok(snapshot.contacts >= 5, `hexapod stands on six feet (contacts ${snapshot.contacts})`);
+    const body = snapshot.bodies.body!;
+    const standingTilt = 2 * Math.acos(Math.min(1, Math.abs(body.quaternion[0])));
+    assert.ok(standingTilt < 0.05, `hexapod body is level (tilt ${standingTilt.toFixed(3)} rad)`);
+    assert.ok(Math.abs(body.position[2]) < 0.02, `hexapod stands at floor height (${body.position[2].toFixed(3)})`);
+
+    const allTags = ["front_left", "front_right", "mid_left", "mid_right", "rear_left", "rear_right"] as const;
+    const tripods = [
+      ["front_left", "mid_right", "rear_left"],
+      ["front_right", "mid_left", "rear_right"],
+    ] as const;
+    let maxTilt = standingTilt;
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      for (const tripod of tripods) {
+        const lifted = new Set<string>(tripod);
+        const drives: Record<string, { targetDeg: number; enabled: boolean }> = {};
+        for (const tag of allTags) {
+          drives[`hip_${tag}`] = { targetDeg: 35, enabled: true };
+          drives[`knee_${tag}`] = { targetDeg: lifted.has(tag) ? -95 : -70, enabled: true };
+        }
+        session.setJointDrives(drives);
+        for (let step = 0; step < 260; step += 1) {
+          session.step();
+          const q = session.getSnapshot().bodies.body!.quaternion;
+          maxTilt = Math.max(maxTilt, 2 * Math.acos(Math.min(1, Math.abs(q[0]))));
+        }
+        snapshot = session.getSnapshot();
+        assert.ok(snapshot.contacts >= 2, `tripod stance keeps feet planted (contacts ${snapshot.contacts})`);
+        assert.ok(snapshot.bodies.body!.position[2] > -0.03 && snapshot.bodies.body!.position[2] < 0.03, "body stays at standing height");
+        for (const tag of tripod) {
+          assert.ok(snapshot.joints[`knee_${tag}`]!.angleDeg < -88, `lifted tripod knee ${tag} reaches target (${snapshot.joints[`knee_${tag}`]!.angleDeg.toFixed(1)})`);
+        }
+      }
+    }
+    assert.ok(maxTilt < 0.12, `tripod gait keeps body upright (max tilt ${maxTilt.toFixed(3)} rad)`);
+    const finalBody = snapshot.bodies.body!;
+    assert.ok(Math.abs(finalBody.position[0]) < 0.05 && Math.abs(finalBody.position[1]) < 0.05, "stepping in place keeps body near the origin");
+    assert.ok(Number.isFinite(finalBody.position[0]));
+  } finally {
+    session.dispose();
+  }
 });
